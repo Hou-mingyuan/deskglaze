@@ -29,6 +29,8 @@
 > [!NOTE]
 > The app's interface and the plugin guide are currently in Chinese only.
 
+https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
+
 ## 💎 Highlights
 
 | | |
