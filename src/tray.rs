@@ -155,6 +155,26 @@ fn broadcast() {
     *SELF_CAST.lock().unwrap() = Some(Instant::now());
     unsafe { let _ = SendNotifyMessageW(HWND_BROADCAST, created(), WPARAM(0), LPARAM(0)); }
 }
+/// 位置稳定后再请所有应用登记一次
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// 请所有应用登记图标：马上请一次，让图标尽快出现；等位置稳定了再请一次，补上漏掉的。
+/// 启动和 Explorer 重启后的头一两秒，Explorer 会反复抢回第一位，这期间应用发的消息直接到了它那里：
+/// 漏掉登记就没有图标，漏掉协议版本就弹不出右键菜单
+fn gather(h: HWND) {
+    AGAIN.store(true, Ordering::Relaxed);
+    unsafe { let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0)); }
+    broadcast();
+}
+/// 单独请一个应用重新登记。同一个窗口短时间内只请一次，免得它每次都只来「更新」时没完没了
+fn ask(h: isize) {
+    static LAST: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+    {
+        let mut l = LAST.lock().unwrap();
+        if l.is_some_and(|(w, t)| w == h && t.elapsed() < BURST) { return; }
+        *l = Some((h, Instant::now()));
+    }
+    unsafe { let _ = SendNotifyMessageW(HWND(h as _), created(), WPARAM(0), LPARAM(0)); }
+}
 
 pub fn start(ui: HWND) {
     UI.store(ui.0 as isize, Ordering::Relaxed);
@@ -182,8 +202,7 @@ unsafe fn host() {
     OWN.store(h.0 as isize, Ordering::SeqCst);
     raise();
     let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_fg), 0, 0, WINEVENT_OUTOFCONTEXT);
-    let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0));
-    broadcast();
+    gather(h);
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
     let _ = UnhookWinEvent(hook);
@@ -388,6 +407,9 @@ fn record(d: &TrayData) -> bool {
         _ => return false,
     }
     l.retain(live);
+    drop(l);
+    // 没登记过却来「更新」：它登记时我们没收到，图标画得出来，点击却不知道发给谁
+    if fresh && d.msg == 1 { ask(hwnd); }
     // 重新登记时 Explorer 里已经有这个图标，会回答「失败」；照搬的话应用就不再声明协议版本，
     // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键
     matches!(d.msg, 0 | 4)
@@ -476,7 +498,10 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let b = BOOST.load(Ordering::Relaxed);
             if b > 0 {
                 BOOST.store(b - 1, Ordering::Relaxed);
-                if b == 1 { SetTimer(Some(h), 1, 2500, None); }
+                if b == 1 {
+                    SetTimer(Some(h), 1, 2500, None);
+                    if AGAIN.swap(false, Ordering::Relaxed) { broadcast(); }
+                }
             }
             LRESULT(0)
         }
@@ -494,7 +519,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let old = std::mem::take(&mut *ICONS.lock().unwrap());
                 KEPT.lock().unwrap().extend(old.iter().map(Kept::of));
                 raise();
-                broadcast();
+                gather(h);
                 tell_ui(crate::NOTE_EXPLORER);
             }
             LRESULT(0)
@@ -617,6 +642,38 @@ mod tests {
         let (t, mut s) = (Instant::now(), None);
         assert!(!blink(&mut s, t) && !blink(&mut s, t + Duration::from_secs(9)) && blink(&mut s, t + Duration::from_secs(10)));
         ICONS.lock().unwrap().retain(|i| i.uid != 77);
+    }
+    #[test]
+    fn missed_add() {
+        let _one = ONE.lock().unwrap();
+        // 应用登记时 Explorer 恰好占着第一位，我们只收到后来的「更新」：图标画得出来，点击却不知道发给谁
+        fn send(h: HWND, msg: u32, flags: u32) {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.msg, d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.cbmsg) = (msg, h.0 as isize as u32, 78, flags, if flags & 1 != 0 { 0x8385 } else { 0 });
+            d.nid.hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize as u32;
+            record(&d);
+        }
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        // 和微信一样：听说任务栏重建了就重新登记
+        unsafe extern "system" fn app(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == created() { ASKED.fetch_add(1, Ordering::SeqCst); send(h, 0, 3); }
+            DefWindowProcW(h, m, w, l)
+        }
+        let h = unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app), hInstance: hi, lpszClassName: w!("DeskGlazeTestApp"), ..Default::default() });
+            CreateWindowExW(Default::default(), w!("DeskGlazeTestApp"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi), None)
+        }.unwrap();
+        let now = || (ICONS.lock().unwrap().iter().find(|i| i.uid == 78).map(|i| i.cbmsg), ASKED.load(Ordering::SeqCst));
+        send(h, 1, 2);
+        assert_eq!(now(), (Some(0x8385), 1));
+        // 补齐之后不再问；短时间里又只来「更新」的，也不反复打扰
+        send(h, 1, 2);
+        send(h, 2, 0);
+        send(h, 1, 2);
+        assert_eq!(now(), (Some(0), 1));
+        unsafe { let _ = DestroyWindow(h); }
+        ICONS.lock().unwrap().retain(|i| i.uid != 78);
     }
     #[test]
     fn clicks() {
