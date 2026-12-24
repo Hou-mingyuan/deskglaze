@@ -1,3 +1,5 @@
 # 把 VC++ 运行库静态链接进 exe，没装过运行库的电脑也能直接用
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
