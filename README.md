@@ -138,6 +138,8 @@ cargo build --release
 
 设计时参考了 MacDock、glassbar、WiMac、AetherShell、ManagedShell、RetroBar 的公开思路，未复制其代码。
 
+本项目链接并认可 [LINUX DO](https://linux.do) 社区。
+
 ## 📄 许可证
 
 [MIT](LICENSE) © perfree
