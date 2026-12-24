@@ -569,9 +569,16 @@ impl crate::config::Config {
     /// (直接显示的, 收进「更多」的)，都是 tray 里的下标
     pub fn tray_split(&self, tray: &[tray::Icon]) -> (Vec<usize>, Vec<usize>) {
         let vis: Vec<usize> = (0..tray.len()).filter(|&i| shown(&tray[i])).collect();
-        let want: Vec<_> = vis.iter().map(|&i| { let k = tray[i].key(); self.trays.iter().find(|t| t.0 == k).map(|t| t.1) }).collect();
+        // 单独指定过这个图标的照办，否则按整个程序的
+        let set = |k: String| self.trays.iter().find(|t| t.0 == k).map(|t| t.1);
+        let want: Vec<_> = vis.iter().map(|&i| set(tray[i].own()).or_else(|| set(tray[i].key()))).collect();
         let (a, b) = tray::split(&want, &vis.iter().map(|&i| tray[i].promoted).collect::<Vec<_>>(), self.tray_max as usize);
         (a.into_iter().map(|k| vis[k]).collect(), b.into_iter().map(|k| vis[k]).collect())
+    }
+    /// 改这个图标时记在哪个键下：程序有几个图标、或者单独指定过它，就只改它；否则记程序名
+    pub fn tray_key(&self, i: &tray::Icon, all: &[tray::Icon]) -> String {
+        let own = i.own();
+        if tray::twin(i, all) || self.trays.iter().any(|t| t.0 == own) { own } else { i.key() }
     }
 }
 pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 &&!i.exe.to_lowercase().ends_with("\\explorer.exe") }

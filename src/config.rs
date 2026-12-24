@@ -166,7 +166,7 @@ pub struct Config {
     pub kinds: Vec<(String, u8)>,
     /// 不弹横幅的应用
     pub mutes: Vec<String>,
-    /// 托盘图标：(程序, 常驻显示 / 收进「更多」)
+    /// 托盘图标：(程序，或「程序:第几个」单独指定其中一个, 常驻显示 / 收进「更多」)
     pub trays: Vec<(String, bool)>,
     /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
     pub control: Vec<u8>,
@@ -401,10 +401,10 @@ mod tests {
     }
     #[test]
     fn roundtrip() {
-        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe:2|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
         assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
-        assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe".to_string(), false)]);
+        assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe:2".to_string(), false)]);
         assert_eq!(Config::parse(&c.text()).trays, c.trays);
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
