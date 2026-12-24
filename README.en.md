@@ -42,11 +42,12 @@
 
 - 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin, auto-hide
 - 🎨 **Styles**: 4 materials and 6 presets; light, dark, follow system or automatic at night; accent color, opacity and blur strength
-- 🔍 **App list**: all apps, with search
+- 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, grid, list and full-screen layouts; lists apps only, without uninstallers, documents or URLs
+- 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
 - 📏 **Top bar**: menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops
 - 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls
 - 🏝️ **Dynamic island**: provided by a plugin; shows the current track, lyrics, and volume or charging alerts
-- 🔔 **Notifications**: banners, notification list and calendar. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
+- 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app). Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
 
 ## 🚀 Usage
@@ -85,6 +86,7 @@ Click the leftmost top bar icon and open Settings (设置), or right-click an em
 - **Icons**: can be unified into rounded squares, with a backing plate behind irregular shapes
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
 - **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, number of tray icons
+- **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
 - **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`
 
@@ -119,6 +121,7 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 - The Dock can only sit at the bottom of the screen
 - With multiple monitors, it only appears on the primary one
 - Notification banners do not support buttons or quick replies; use the system notification center for those
+- The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation
 - Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
 - Minimizing, maximizing, restoring and closing windows that run as administrator requires 允许控制管理员窗口 (Allow controlling administrator windows). Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click 移除管理员助手 (Remove administrator helper). Standard (non-administrator) accounts are not supported
 - Explorer keeps running (the desktop and file management need it), so its memory use does not go away

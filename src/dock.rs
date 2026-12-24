@@ -176,9 +176,7 @@ impl App {
         let live: Vec<String> = v.iter().map(|i| i.icon_key().into_owned()).collect();
         self.dock.items = v;
         // 释放已关闭应用的图标
-        if self.pop.as_ref().is_none_or(|p| !matches!(p.kind, Kind::Apps)) {
-            self.icons.retain(|k| k.starts_with("bin:") || live.iter().any(|l| l == k));
-        }
+        self.icons.retain(|k| k.starts_with("bin:") || live.iter().any(|l| l == k));
         self.layout_dock();
     }
 
@@ -442,7 +440,7 @@ impl App {
                 match self.cfg.middle {
                     _ if it.k != K::App => {}
                     0 => self.start_app(&it),
-                    1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { tasks::close(*h) },
+                    1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { self.win_close(*h) },
                     _ => {}
                 }
             }
@@ -472,7 +470,7 @@ impl App {
         let n = w.len();
         let to = match w.iter().position(|h| *h == self.fg) { Some(k) => (k + if d < 0 { 1 } else { n - 1 }) % n, None => 0 };
         self.dock.wheel = Instant::now();
-        tasks::activate(w[to]);
+        self.win_show(w[to]);
     }
 
     pub fn start_app(&mut self, it: &Item) {
@@ -492,17 +490,26 @@ impl App {
                 self.close_pop();
                 if it.wins.is_empty() || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { return self.start_app(&it); }
                 let act = it.wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
-                if act && it.wins.len() == 1 { if self.cfg.click_min { tasks::minimize(self.fg); } }
+                if act && it.wins.len() == 1 { if self.cfg.click_min { self.win_min(self.fg); } }
                 else if act {
                     // 多窗口：依次切换
                     let k = it.wins.iter().position(|h| *h == self.fg).unwrap_or(0);
-                    tasks::activate(it.wins[(k + 1) % it.wins.len()]);
+                    self.win_show(it.wins[(k + 1) % it.wins.len()]);
                 } else {
                     let h = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()).copied();
-                    if let Some(h) = h { tasks::activate(h); }
+                    if let Some(h) = h { self.win_show(h); }
                 }
             }
         }
+    }
+
+    /// 窗口对应的 Dock 图标中心（屏幕物理像素）；没有图标时用 Dock 中间，Dock 隐藏时用屏幕底边
+    pub fn spot(&self, h: isize) -> crate::fx::Spot {
+        let s = self.scale;
+        let i = self.dock.items.iter().position(|i| i.wins.contains(&h));
+        let r = i.and_then(|i| self.dock.rects.get(i)).copied().unwrap_or(R::new(self.dock.plate.x + self.dock.plate.w / 2.0 - 20.0, self.dock.plate.y, 40.0, self.dock.plate.h));
+        let y = if self.dock.hide > 0.5 { self.screen.bottom as f32 } else { self.dock.surf.y as f32 + (r.y + r.h / 2.0) * s };
+        crate::fx::Spot { x: self.dock.surf.x as f32 + (r.x + r.w / 2.0) * s, y, w: r.w * s * 0.8 }
     }
 
     pub fn dock_drop(&mut self, files: Vec<String>, x: i32) {

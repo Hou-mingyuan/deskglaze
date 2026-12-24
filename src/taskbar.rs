@@ -150,6 +150,7 @@ pub fn watchdog(pid: u32) {
             let _ = CloseHandle(h);
         }
     }
+    crate::fx::rescue();
     // Explorer 可能正在重启，多试几次
     for _ in 0..40 {
         if !state_file().exists() { return; }

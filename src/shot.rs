@@ -119,7 +119,7 @@ pub fn run() {
                 let state = || { let mut s = String::new(); with(|a| s = format!("窗口={:?} Dock图标={}", a.prefs.as_ref().map(|p| (p.min, p.zoom, p.tab, p.page.clone())), a.dock.items.iter().any(|i| i.k == dock::K::Prefs))); s };
                 with(|a| a.open_prefs());
                 say(format!("打开: {}", state()));
-                click(&|a| matches!(a, popup::Act::Tab(5)));
+                click(&|a| matches!(a, popup::Act::Tab(6)));
                 say(format!("点插件页={} {}", click(&|a| matches!(a, popup::Act::PlugPage(p) if p == "links")), state()));
                 say(format!("点输入框={}", click(&|a| matches!(a, popup::Act::PlugFocus(_)))));
                 let mut h = 0;
@@ -138,6 +138,89 @@ pub fn run() {
                 say(format!("点别处: {}", state()));
                 click(&|a| matches!(a, popup::Act::Win(0)));
                 say(format!("关闭: {}", state()));
+            }
+            // 改设置：set:apps_view=2
+            "set" => { let (k, v) = v.split_once('=').unwrap_or((v, "1")); with(|a| { let old = a.cfg.clone(); if let Some(x) = a.cfg.pick(k) { *x.0 = v.parse().unwrap_or(0); } if let Some(x) = a.cfg.num(k) { *x.0 = v.parse().unwrap_or(0.0); } if let Some(x) = a.cfg.flag(k) { *x = v == "1"; } a.apply(&old); }); pump(200); }
+            // 激活面板后键盘焦点应在面板上，输入应进入搜索框
+            "type" => {
+                let mut h = 0;
+                with(|a| h = a.pop.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
+                unsafe { SendMessageW(HWND(h as _), WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))); say(format!("键盘焦点在面板上: {}", GetFocus().0 as isize == h)); }
+                for c in v.encode_utf16() { unsafe { SendMessageW(HWND(h as _), WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(0))); } }
+                pump(200);
+                with(|a| { let q = a.pop.as_ref().map(|p| p.query.clone()).unwrap_or_default(); say(format!("搜索 {q:?} → {:?}", a.apps_first(&q))); });
+            }
+            // 在第一个应用上点右键：菜单打开，面板仍在
+            "rclick" => {
+                let mut p = None;
+                with(|a| if let Some(w) = &a.pop { if let Some(r) = w.find(&|a| matches!(a, popup::Act::App(_) | popup::Act::NoteOpen(..) | popup::Act::NoteGroup(_))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
+                let Some((h, x, y)) = p else { say("没有可点的项目".into()); continue };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 1, x, y)); emit(Ev::Up(h, 1, x, y));
+                pump(200);
+                with(|a| {
+                    say(format!("右键后: 面板={:?} 菜单={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some()));
+                    if let Some(p) = &a.sub { p.surf.save(&out.join("sub.bmp")); }
+                });
+                emit(Ev::Down(h, 0, 30, 30)); emit(Ev::Up(h, 0, 30, 30));
+                with(|a| say(format!("点面板别处: 面板={:?} 菜单={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some())));
+            }
+            // 动画自检，只作用于标题为 DeskGlazeProbe 的测试窗口：fx:min fx:restore fx:drag fx:close
+            "fx" => {
+                let Ok(h) = (unsafe { FindWindowW(None, windows::core::w!("DeskGlazeProbe")) }) else { say("没有测试窗口".into()); continue };
+                let id = h.0 as isize;
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0 };
+                let v = if let Some(x) = v.strip_suffix('!') { crate::fx::probe::EVERY.store(4, std::sync::atomic::Ordering::Relaxed); x } else { crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed); v };
+                *crate::fx::probe::NAME.lock().unwrap() = v.into();
+                crate::fx::probe::TIMES.lock().unwrap().clear();
+                let t0 = Instant::now();
+                let test = windows::core::w!("DeskGlaze.Test");
+                if v == "drag" { unsafe { let _ = SetPropW(h, test, Some(HANDLE(1 as _))); } }
+                let _ = crate::fx::send(match v { "min" => crate::fx::Cmd::Min(id, s), "restore" => crate::fx::Cmd::Restore(id, s), "open" => crate::fx::Cmd::Open(id, s), "drag" => crate::fx::Cmd::Drag(id), _ => crate::fx::Cmd::Close(id, s) });
+                if v == "drag" {
+                    // 左右快速拖动，再停下
+                    pump(120);
+                    let mut r = RECT::default();
+                    unsafe { let _ = GetWindowRect(h, &mut r); }
+                    for i in 0..60 {
+                        let x = (i as f32 / 60.0 * std::f32::consts::TAU).sin() * 400.0;
+                        unsafe { let _ = SetWindowPos(h, None, r.left + x as i32, r.top + (x / 8.0) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+                        pump(16);
+                    }
+                    unsafe { let _ = RemovePropW(h, test); }
+                }
+                pump(1100);
+                let t = crate::fx::probe::TIMES.lock().unwrap().clone();
+                if let (Some(a), Some(b)) = (t.first(), t.last()) {
+                    let gaps: Vec<f32> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
+                    say(format!("{v}: 首帧 {:.0}ms, {} 帧 {:.0}ms, 平均间隔 {:.1}ms, 最长 {:.1}ms", (*a - t0).as_secs_f32() * 1000.0, t.len(), (*b - *a).as_secs_f32() * 1000.0, gaps.iter().sum::<f32>() / gaps.len().max(1) as f32, gaps.iter().fold(0.0f32, |a, b| a.max(*b))));
+                }
+                unsafe { say(format!("{v} 后: 存在={} 最小化={} 仍透明={}", IsWindow(Some(h)).as_bool(), IsIconic(h).as_bool(), !GetPropW(h, windows::core::w!("DeskGlaze.Fade")).0.is_null())); }
+            }
+            // 只清除标题为 DeskGlazeProbe 的测试通知
+            "clear" => {
+                notify::send(notify::Cmd::Sync);
+                pump(800);
+                let n = |t: &str| notify::LIST.lock().unwrap().iter().filter(|n| n.title == t).map(|n| n.id).collect::<Vec<_>>();
+                let (ids, all) = (n("DeskGlazeProbe"), notify::LIST.lock().unwrap().len());
+                notify::send(notify::Cmd::RemoveMany(ids.clone()));
+                pump(800);
+                say(format!("清除测试通知: 找到 {}，清除后剩 {}；总数 {all} → {}", ids.len(), n("DeskGlazeProbe").len(), notify::LIST.lock().unwrap().len()));
+            }
+            // 只统计数量，不输出内容
+            "count" => { pump(800); say(format!("通知权限={} 数量={}", notify::allowed(), notify::LIST.lock().unwrap().len())); }
+            // 用编造的通知检查界面，不碰真实通知
+            "notes" => {
+                let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 11_644_473_600) * 10_000_000;
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                with(|a| a.open_notes());
+                pump(400);
+                *notify::LIST.lock().unwrap() = vec![
+                    n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0), n(2, "示例聊天", "Chrome", "小红", "好的", 3), n(3, "示例聊天", "Chrome", "项目群", "[图片]", 9),
+                    n(4, "示例邮件", "Microsoft.Office.WINWORD.EXE.15", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！", 42),
+                    n(5, "旧程序", "", "下载完成", "", 130),
+                ];
+                with(|a| { a.wraps.borrow_mut().clear(); if v == "open" { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });
+                pump(500);
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
             "wait" => { pump(v.parse().unwrap_or(1000)); }

@@ -15,8 +15,8 @@ const W: f32 = 520.0;
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
-const TABS: [(&str, u32, u32); 6] = [("风格", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
-const PLUG: usize = 5;
+const TABS: [(&str, u32, u32); 7] = [("风格", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("面板", 0xE71D, 0xFF9F0A), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
+const PLUG: usize = 6;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm", "yyyy-MM-dd HH:mm", "M/d ddd tth:mm"];
 const APP_KEYS: [(&str, &str); 4] = [("关闭", ""), ("Alt+空格", "alt+space"), ("Ctrl+`", "ctrl+`"), ("Ctrl+Alt+空格", "ctrl+alt+space")];
@@ -242,8 +242,9 @@ impl App {
             (0, _) => self.tab_style(&mut r),
             (1, _) => self.tab_dock(&mut r),
             (2, _) => self.tab_bar(&mut r),
-            (3, _) => self.tab_note(&mut r),
-            (4, _) => self.tab_sys(&mut r),
+            (3, _) => self.tab_panel(&mut r),
+            (4, _) => self.tab_note(&mut r),
+            (5, _) => self.tab_sys(&mut r),
             _ => self.tab_plug(&mut r),
         }
         r.end();
@@ -275,7 +276,7 @@ impl App {
         r.pick("模式", "theme", &["跟随系统", "浅色", "深色", "夜间自动"]);
         r.dots("强调色", &ACCENTS.map(Some), Some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(0)));
         r.flip("统一图标形状（圆角方块）", "tile");
-        r.head("Dock 与面板材质");
+        r.head("Dock 材质");
         r.pick("材质", "style", &["毛玻璃", "液态玻璃", "透明", "纯色"]);
         r.slide("底色浓度", "alpha", pc);
         if self.cfg.needs_glass() { r.slide("模糊强度", "blur", pc); }
@@ -388,12 +389,40 @@ impl App {
         r.head("图标");
         r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星"]);
         r.flip("电池", "st_battery");
-        if self.cfg.st_battery { r.flip("电池百分比", "st_percent"); }
+        if self.cfg.st_battery { r.flip("在电池旁显示电量百分比", "st_percent"); }
         r.flip("网络", "st_net");
         r.flip("音量", "st_volume");
         r.flip("控制中心", "st_control");
         r.slide("托盘图标上限", "tray_max", px);
         r.note("超出上限时，Windows 中设为「始终显示」的图标优先，其余收进「更多」");
+    }
+
+    fn tab_panel(&self, r: &mut Rows) {
+        let auto = |v: f32| if v == 0.0 { "自动".into() } else { px(v) };
+        r.head("顶栏弹出的面板与菜单");
+        r.pick("材质", "panel_style", &["跟随 Dock", "毛玻璃", "液态", "透明", "纯色"]);
+        if self.cfg.panel_style != 0 { r.slide("底色浓度", "panel_alpha", pc); }
+        r.slide("圆角", "panel_radius", auto);
+        r.note("用于控制中心、通知中心、日历、托盘、右键菜单和通知横幅");
+        r.head("应用面板");
+        r.pick("布局", "apps_view", &["网格", "列表", "全屏"]);
+        r.pick("材质", "apps_style", &["跟随面板", "毛玻璃", "液态", "透明", "纯色"]);
+        if self.cfg.apps_style != 0 { r.slide("底色浓度", "apps_alpha", pc); }
+        if self.cfg.apps_view != 2 {
+            r.slide("圆角", "apps_radius", auto);
+            r.slide("宽度", "apps_w", px);
+            r.slide("高度", "apps_h", px);
+        }
+        if self.cfg.apps_view != 1 {
+            r.slide("图标大小", "apps_icon", px);
+            r.flip("显示应用名称", "apps_names");
+        }
+        r.head("应用面板的内容");
+        r.pick("默认分类", "apps_tab", &["常用", "全部", "字母", "类型"]);
+        r.flip("列出系统管理工具（关闭时仍可搜到）", "apps_tools");
+        r.flip("列出卸载程序、帮助文档和网址", "apps_junk");
+        if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&format!("恢复 {} 个已隐藏的应用", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
+        r.note("右键应用可以更改分类或不在面板中显示");
     }
 
     fn tab_note(&self, r: &mut Rows) {
@@ -403,7 +432,7 @@ impl App {
         r.pick("位置", "toast_pos", &["右上", "中上", "左上", "右下"]);
         r.slide("停留时间", "toast_secs", |v| format!("{v:.0} 秒"));
         if !notify::allowed() { r.note("还需要在 Windows 隐私设置中授权，未授权时使用系统通知"); }
-        r.note("顶栏的「通知铃铛」模块默认隐藏，可在「顶栏 → 模块位置」中打开");
+        r.note("点顶栏的铃铛打开通知中心；没看到铃铛时，在「顶栏 → 模块位置」中打开");
     }
 
     fn tab_sys(&self, r: &mut Rows) {
@@ -416,6 +445,9 @@ impl App {
             r.btns(vec![("移除管理员助手", fg, Act::Launch(me, "--admin-remove".into()))]);
         }
         r.switch("登录时自动启动", "", sys::autostart(), Act::Toggle("autostart"));
+        r.head("窗口动画");
+        r.switch("神奇效果", "打开、关闭、最小化、还原窗口时，从 Dock 图标展开或收进去", self.cfg.genie, Act::Toggle("genie"));
+        r.switch("拖动窗口时晃动", "窗口像果冻一样跟着鼠标摆动", self.cfg.wobble, Act::Toggle("wobble"));
         r.head("快捷键");
         let key = self.cfg.apps_key();
         r.seg("打开应用列表", CX + 140.0, &APP_KEYS.map(|k| k.0), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
@@ -610,8 +642,12 @@ impl App {
                 // 换材质时给一个合适的起始浓度，之后可再细调
                 let a = |s: u8| match s { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 };
                 if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
+                let b = |s: u8| match s { LIQUID => 0.70, CLEAR => 0.45, SOLID => 1.0, _ => 0.80 };
+                if k == "panel_style" && i > 0 { self.cfg.panel_alpha = b(i - 1); }
+                if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
                 if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
             }
+            Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(c) => self.cfg.accent = c,
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }

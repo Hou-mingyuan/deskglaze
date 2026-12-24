@@ -35,6 +35,7 @@ pub struct Icon {
     /// 主人在 Windows 设置里选择了「始终显示」
     pub promoted: bool,
     pub px: Option<(u32, Vec<u8>)>,
+    /// 图像版本号，0 表示还没有收到过图像
     pub rev: u64,
     pub exe: String,
     pub rect: RECT,
@@ -414,6 +415,16 @@ mod tests {
         assert_eq!(pick(&p, 8), (vec![0, 1, 2, 3, 4, 5, 8], true));
         assert_eq!(pick(&[true; 10], 8), ((0..10).collect(), false));
         assert_eq!(pick(&[false, true], 0), (vec![1], true));
+    }
+    #[test]
+    fn cached_icon_stays_shown() {
+        let icon = |uid, rev, px| Icon { hwnd: 1, uid, guid: None, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: false,
+            px, rev, exe: "c:\\a.exe".into(), rect: RECT::default() };
+        *ICONS.lock().unwrap() = vec![icon(1, 7, Some((1, vec![0; 4]))), icon(2, 0, None)];
+        // 位图已缓存时快照不带像素，图标仍要显示；从没收到过图像的不显示
+        let v = snap(|_| true);
+        assert!(v[0].px.is_none() && crate::bar::shown(&v[0]));
+        assert!(!crate::bar::shown(&v[1]));
     }
     #[test]
     fn saved_path() {

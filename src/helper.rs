@@ -1,6 +1,7 @@
 //! 应用列表的临时子进程：枚举应用、取图标会把 Shell 和第三方扩展加载进进程且不再释放，
 //! 放到子进程里，面板关闭即结束，内存全部归还；扩展崩溃也不影响 Dock。
 //! 协议（管道，小端）：子 → 父先发应用列表，再按请求逐个发图标；父 → 子每行一个目标。
+use crate::launcher::Item;
 use crate::tasks::{self, Pixels};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -27,16 +28,13 @@ fn get(i: &mut impl Read) -> std::io::Result<Vec<u8>> {
 }
 fn text(i: &mut impl Read) -> std::io::Result<String> { get(i).map(|b| String::from_utf8_lossy(&b).into_owned()) }
 
-fn put_list(o: &mut impl Write, v: &[(String, String)]) -> std::io::Result<()> {
+fn put_list(o: &mut impl Write, v: &[Item]) -> std::io::Result<()> {
     o.write_all(&(v.len() as u32).to_le_bytes())?;
-    for (n, t) in v {
-        put(o, n.as_bytes())?;
-        put(o, t.as_bytes())?;
-    }
+    for i in v { for s in i.pack() { put(o, s.as_bytes())?; } }
     o.flush()
 }
-fn get_list(i: &mut impl Read) -> std::io::Result<Vec<(String, String)>> {
-    (0..num(i)?).map(|_| Ok((text(i)?, text(i)?))).collect()
+fn get_list(i: &mut impl Read) -> std::io::Result<Vec<Item>> {
+    (0..num(i)?).map(|_| Ok(Item::unpack(text(i)?, text(i)?, &text(i)?))).collect()
 }
 fn put_icon(o: &mut impl Write, key: &str, p: &Option<Pixels>) -> std::io::Result<()> {
     put(o, key.as_bytes())?;
@@ -51,14 +49,30 @@ fn get_icon(i: &mut impl Read) -> std::io::Result<(String, Option<Pixels>)> {
     Ok((k, (n > 0 && px.len() as u64 == n as u64 * n as u64 * 4).then_some((n, px))))
 }
 
-/// 子进程入口；父进程退出或关闭管道后自行结束
-pub fn child(size: i32) {
-    let mut o = std::io::BufWriter::new(std::io::stdout().lock());
-    if put_list(&mut o, &tasks::all_apps()).is_err() { return; }
-    for t in std::io::stdin().lock().lines() {
-        let Ok(t) = t else { return };
-        if put_icon(&mut o, &t, &tasks::shell_icon(&t, size)).is_err() { return; }
-    }
+/// 子进程入口；父进程退出或关闭管道后自行结束。
+/// 图标由几个线程同时取：慢在等待磁盘和 Shell 扩展，不是计算。缩放和底板也在这里做完，界面线程拿到就能画
+pub fn child(size: i32, tile: bool) {
+    use windows::Win32::System::Com::*;
+    crate::tile::ON.store(tile, std::sync::atomic::Ordering::Relaxed);
+    let o = Mutex::new(std::io::BufWriter::new(std::io::stdout()));
+    if put_list(&mut *o.lock().unwrap(), &tasks::all_apps()).is_err() { return; }
+    let (tx, rx) = channel::<String>();
+    let rx = Mutex::new(rx);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+                loop {
+                    let Ok(t) = rx.lock().unwrap().recv() else { return };
+                    // Shell 同时应付多个请求时偶尔会失败，稍等再试
+                    let p = (0..4).find_map(|k| { if k > 0 { std::thread::sleep(std::time::Duration::from_millis(40 << k)); } tasks::shell_icon(&t, size) }).map(|p| crate::tile::apply(crate::launcher::shrink(p, size as u32)));
+                    if put_icon(&mut *o.lock().unwrap(), &t, &p).is_err() { std::process::exit(0); }
+                }
+            });
+        }
+        for t in std::io::stdin().lock().lines() { let Ok(t) = t else { break }; let _ = tx.send(t); }
+        drop(tx);
+    });
 }
 
 /// 子进程由工作线程启动，界面线程不等待。(已关闭, 进程)
@@ -95,13 +109,13 @@ fn end(mut c: Child) {
 }
 
 impl Helper {
-    pub fn start(on_list: impl FnOnce(Vec<(String, String)>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            let c = std::env::current_exe().and_then(|e| Command::new(e).arg("--apps").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn());
+            let c = std::env::current_exe().and_then(|e| Command::new(e).args(["--apps", if tile { "1" } else { "0" }]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn());
             let mut c = match c { Ok(c) => c, Err(e) => return crate::config::log(&format!("应用列表进程启动失败: {e}")) };
             let (i, o) = (c.stdin.take(), c.stdout.take());
             {
@@ -135,7 +149,7 @@ mod tests {
     use super::*;
     #[test]
     fn protocol() {
-        let v = vec![("画图".to_string(), "shell:AppsFolder\\a!b".to_string()), (String::new(), "x".into())];
+        let v = vec![Item::new("画图", "a!b", "", ""), Item::default()];
         let mut b = vec![];
         put_list(&mut b, &v).unwrap();
         put_icon(&mut b, "k", &Some((2, vec![7; 16]))).unwrap();

@@ -339,6 +339,8 @@ fn env_path(s: &str) -> String {
 }
 
 pub fn launch(target: &str, args: &str) {
+    // runas: 前缀表示以管理员身份运行，由系统弹出确认
+    let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
     let (t, a) = (env_path(target), args.to_string());
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
@@ -346,7 +348,7 @@ pub fn launch(target: &str, args: &str) {
         let (f, p) = (HSTRING::from(&t), HSTRING::from(&a));
         let dir = std::path::Path::new(&t).parent().filter(|_| t.contains(":\\")).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
         let mut i = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()),
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()), lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
             lpParameters: if a.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) },
             lpDirectory: if dir.is_empty() { PCWSTR::null() } else { PCWSTR(dir.as_ptr()) },
             nShow: SW_SHOWNORMAL.0, ..Default::default()
@@ -378,25 +380,31 @@ pub fn keys(ks: &[VIRTUAL_KEY]) {
     unsafe { SendInput(&v, size_of::<INPUT>() as i32); }
 }
 
-/// 开始菜单全部应用：(名称, shell:AppsFolder\...)
-pub fn all_apps() -> Vec<(String, String)> {
+/// 开始菜单全部应用，已标好分类
+pub fn all_apps() -> Vec<crate::launcher::Item> {
     let mut v = vec![];
     unsafe {
-        let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return v };
-        let Ok(e): windows::core::Result<IEnumShellItems> = f.BindToHandler(None, &BHID_EnumItems) else { return v };
+        let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return vec![] };
+        let Ok(e): windows::core::Result<IEnumShellItems> = f.BindToHandler(None, &BHID_EnumItems) else { return vec![] };
+        let own = |p: PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
         loop {
             let mut it = [None];
             if e.Next(&mut it, None).is_err() { break; }
             let Some(it) = it[0].take() else { break };
-            let get = |k| it.GetDisplayName(k).ok().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
-            if let (Some(n), Some(id)) = (get(SIGDN_NORMALDISPLAY), get(SIGDN_PARENTRELATIVEPARSING)) {
-                let l = id.to_lowercase();
-                if l.starts_with("http") || l.ends_with(".url") || l.ends_with(".chm") || l.ends_with(".txt") { continue; }
-                v.push((n, format!("shell:AppsFolder\\{id}")));
-            }
+            let get = |k| it.GetDisplayName(k).ok().map(own);
+            let (Some(n), Some(id)) = (get(SIGDN_NORMALDISPLAY), get(SIGDN_PARENTRELATIVEPARSING)) else { continue };
+            let i2 = it.cast::<IShellItem2>().ok();
+            let prop = |k: &PROPERTYKEY| i2.as_ref().and_then(|i| i.GetString(k).ok()).map(own).unwrap_or_default();
+            let (path, args) = (prop(&PKEY_Link_TargetParsingPath), prop(&PKEY_Link_Arguments));
+            let mut i = crate::launcher::Item::new(&n, &id, &path, &args);
+            // 程序已经删掉、只剩快捷方式的失效入口
+            if path.as_bytes().get(1) == Some(&b':') && !std::path::Path::new(&path).exists() { i.tier = 2; }
+            v.push((i, path, args));
         }
     }
-    v.sort_by_key(|a| a.0.to_lowercase());
-    v.dedup_by(|a, b| a.1 == b.1);
+    crate::launcher::demote(&mut v);
+    let mut v: Vec<_> = v.into_iter().map(|x| x.0).collect();
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v.dedup_by(|a, b| a.target == b.target);
     v
 }

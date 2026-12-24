@@ -51,7 +51,7 @@ macro_rules! opts {
 opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
-        apps_button = true, show_bin = true, show_running = true, labels = true, bounce = true, click_min = true, wheel = false,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
     }
     num {
@@ -60,9 +60,12 @@ opts! {
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
+        panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
+        apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 4; toast_pos = 0, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 3; apps_tab = 1, 4;
     }
 }
 
@@ -79,7 +82,7 @@ impl Opts {
     /// 顶栏实际材质：(风格, 不透明度)
     pub fn bar_look(&self) -> (u8, f32) { if self.bar_style == 0 { (self.style, self.alpha) } else { (self.bar_style - 1, self.bar_alpha) } }
     /// 是否有任何地方用到系统模糊；都不用时不创建合成器，最省内存
-    pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR }
+    pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR || [self.panel_style, self.apps_style].iter().any(|s| (1..=2).contains(s)) }
     /// 顶栏占用的总高度
     pub fn bar_total(&self) -> f32 { if self.bar { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
 }
@@ -97,6 +100,11 @@ pub struct Config {
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
+    /// 应用面板里不显示的应用、改过的分类
+    pub hidden: Vec<String>,
+    pub kinds: Vec<(String, u8)>,
+    /// 不弹横幅的应用
+    pub mutes: Vec<String>,
     pub first_run: bool,
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
@@ -127,8 +135,8 @@ fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|
 impl Default for Config {
     fn default() -> Config {
         Config {
-            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], first_run: true,
+            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], first_run: true,
         }
     }
 }
@@ -172,6 +180,9 @@ impl Config {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
                     if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
                 }
+                "hide" => c.hidden.push(v.into()),
+                "mute" => c.mutes.push(v.into()),
+                "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
                     let mut p = v.splitn(4, '|').map(|s| s.to_string());
                     if let (Some(name), Some(target)) = (p.next(), p.next()) {
@@ -197,6 +208,9 @@ impl Config {
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
+        for t in &self.hidden { s += &format!("hide={t}\n"); }
+        for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
+        for t in &self.mutes { s += &format!("mute={t}\n"); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
@@ -240,6 +254,7 @@ impl Config {
         self.clock = self.clock.replace(":ss", "");
         if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
     }
+    pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
     pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
 }
 
@@ -275,9 +290,10 @@ mod tests {
     }
     #[test]
     fn roundtrip() {
-        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
         assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
+        assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
         c.place(9, 0);
         c.shift(9, -1);

@@ -293,7 +293,13 @@ impl App {
             self.tray_click(hw, uid, btn);
             return;
         }
-        if btn == 1 && h == Hit::Clock { self.close_pop(); tasks::keys(&[VK_LWIN, VK_N]); return; }
+        if btn == 1 && h == Hit::Clock { return self.open_notes(); }
+        if btn == 1 && h == Hit::Control {
+            let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
+            let c = &self.cfg;
+            let m = vec![f("显示电池", "st_battery", c.st_battery), f("显示电量百分比", "st_percent", c.st_percent), f("显示网络", "st_net", c.st_net), f("显示音量", "st_volume", c.st_volume), mi("Dock 与顶栏设置…", Act::Settings)];
+            return self.toggle(Kind::Menu(m), At::Below(r.x));
+        }
         match h {
             Hit::Logo => self.toggle(Kind::Menu(self.system_menu()), At::Below(r.x)),
             Hit::App => self.toggle(Kind::Menu(self.app_menu()), At::Below(r.x)),
@@ -304,8 +310,8 @@ impl App {
             Hit::Ime => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
             Hit::Desk => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_TAB]); }
             Hit::Control => { self.info_async(); self.toggle(Kind::Control, At::BelowRight(r.x + r.w)) }
-            Hit::Clock => { notify::send(notify::Cmd::Sync); self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)) }
-            Hit::Bell => { notify::send(notify::Cmd::Sync); self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)) }
+            Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
+            Hit::Bell => self.open_notes(),
             Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::Tray(..) | Hit::Gap => {}
         }
@@ -320,7 +326,8 @@ impl App {
 }
 
 /// explorer 自己的音量 / 网络图标由控制中心代替
-pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.px.is_some() && !i.exe.to_lowercase().ends_with("\\explorer.exe") }
+/// 用 rev 判断有没有图：快照会省去已缓存图标的像素，px 为空不代表没有图
+pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 &&!i.exe.to_lowercase().ends_with("\\explorer.exe") }
 
 /// 自绘标志：四格圆角方块
 fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C) {

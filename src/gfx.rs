@@ -357,7 +357,7 @@ fn vivid(c: &Compositor) -> Result<CompositionBrush> {
     match mk() { Ok(b) => Ok(b), Err(e) => { crate::config::log(&format!("增强饱和度不可用: {e}")); back.cast() } }
 }
 
-struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32> }
+struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
 
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
 pub struct Surface {
@@ -425,11 +425,12 @@ impl Surface {
         let target = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
         let s = c.CreateSpriteVisual()?;
         s.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        s.SetBrush(&vivid(c)?)?;
+        let brush = vivid(c)?;
+        s.SetBrush(&brush)?;
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0) })
+        Ok(Glass { hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -473,6 +474,42 @@ impl Surface {
         let _ = c.SetTopRightRadius(v);
         let _ = c.SetBottomLeftRadius(v);
         let _ = c.SetBottomRightRadius(v);
+    }
+
+    /// 多块互相分离的玻璃：底层透明，每块是一个带圆角裁剪的子图层
+    pub fn glass_cards(&self, v: &[(R, f32)], op: f32) {
+        let Some(gl) = &self.glass else { return };
+        let s = self.scale;
+        let clip = |k: &RectangleClip, r: R, rad: f32| -> Result<()> {
+            k.SetLeft(r.x * s)?;
+            k.SetTop(r.y * s)?;
+            k.SetRight((r.x + r.w) * s)?;
+            k.SetBottom((r.y + r.h) * s)?;
+            let q = Vector2 { X: rad * s, Y: rad * s };
+            k.SetTopLeftRadius(q)?;
+            k.SetTopRightRadius(q)?;
+            k.SetBottomLeftRadius(q)?;
+            k.SetBottomRightRadius(q)
+        };
+        let set = || -> Result<()> {
+            gl.visual.SetBrush(None)?;
+            clip(&gl.clip, R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s), 0.0)?;
+            let kids = gl.visual.Children()?;
+            let mut c = gl.cards.borrow_mut();
+            while c.len() > v.len() { if let Some(x) = c.pop() { kids.Remove(&x.0)?; } }
+            while c.len() < v.len() {
+                let m = gl.visual.Compositor()?;
+                let (x, k) = (m.CreateSpriteVisual()?, m.CreateRectangleClip()?);
+                x.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+                x.SetBrush(&gl.brush)?;
+                x.SetClip(&k)?;
+                kids.InsertAtTop(&x)?;
+                c.push((x, k));
+            }
+            for ((x, k), (r, rad)) in c.iter().zip(v) { x.SetOpacity(op)?; clip(k, *r, *rad)?; }
+            Ok(())
+        };
+        if let Err(e) = set() { crate::config::log(&format!("卡片玻璃: {e}")); }
     }
 
     pub fn draw(&self, g: &Gfx, f: impl FnOnce(&Gfx)) {

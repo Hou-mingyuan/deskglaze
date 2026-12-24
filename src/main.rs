@@ -4,12 +4,15 @@
 mod admin;
 mod app;
 mod bar;
+mod center;
 mod config;
 mod dock;
+mod fx;
 mod gfx;
 mod helper;
 mod island;
 mod jump;
+mod launcher;
 mod media;
 mod migrate;
 mod notify;
@@ -57,6 +60,7 @@ pub const NOTE_MEDIA: usize = 12;
 pub const NOTE_WALL: usize = 13;
 pub const NOTE_ADMIN: usize = 14;
 pub const NOTE_NET: usize = 15;
+pub const NOTE_APPS: usize = 16;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -80,6 +84,9 @@ pub enum Ev {
     Note(usize),
     Open(usize),
     Toast(isize),
+    /// 在别的窗口的标题栏按钮上按下了鼠标 / 开始拖动别的窗口
+    Press(isize),
+    Drag(isize),
     Dirty,
     Display,
     Theme,
@@ -127,7 +134,8 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
-        WM_ACTIVATE => emit(Ev::Focus(id)),
+        // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
+        WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_MOUSEACTIVATE => {
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
@@ -182,6 +190,7 @@ fn shutdown_clean() {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     drop(a);
+    fx::stop();
     tray::stop();
     taskbar::restore(false);
 }
@@ -195,6 +204,28 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32,
     emit(Ev::Dirty);
 }
 
+unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if h.0.is_null() { return; }
+    let h = GetAncestor(h, GA_ROOT);
+    match ev {
+        EVENT_SYSTEM_CAPTURESTART if fx::on_buttons(h) => emit(Ev::Press(h.0 as isize)),
+        EVENT_SYSTEM_MOVESIZESTART => emit(Ev::Drag(h.0 as isize)),
+        _ => {}
+    }
+}
+/// 窗口动画需要的系统事件；关掉对应开关就不监听
+pub fn watch_windows(genie: bool, wobble: bool) {
+    thread_local! { static HOOKS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0; 2]) }; }
+    let mut v = HOOKS.get();
+    for (h, (on, ev)) in v.iter_mut().zip([(genie, EVENT_SYSTEM_CAPTURESTART), (wobble, EVENT_SYSTEM_MOVESIZESTART)]) {
+        unsafe {
+            if on && *h == 0 { *h = SetWinEventHook(ev, ev, None, Some(on_window), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS).0 as isize; }
+            if !on && *h != 0 { let _ = UnhookWinEvent(HWINEVENTHOOK(*h as _)); *h = 0; }
+        }
+    }
+    HOOKS.set(v);
+}
+
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
 }
@@ -205,7 +236,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
-        Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON); return; }
+        Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--pick") => { helper::pick_file(); return; }
         #[cfg(feature = "shot")]
@@ -214,6 +245,7 @@ fn main() {
             migrate::close_old();
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
             taskbar::restore(true);
+            fx::rescue();
             return;
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
@@ -239,6 +271,7 @@ unsafe fn run() -> windows::core::Result<()> {
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
+    fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });

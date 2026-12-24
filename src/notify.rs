@@ -9,10 +9,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
-pub enum Cmd { Sync, Remove(u32), Clear, Ask }
+pub enum Cmd { Sync, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
@@ -41,19 +41,23 @@ pub fn poll() {
     if AGAIN.swap(changed, std::sync::atomic::Ordering::Relaxed) || changed { send(Cmd::Sync); }
 }
 
+/// 任何一项读不到都不丢弃整条通知：至少显示是哪个应用、什么时候
 fn read(n: &UserNotification) -> Option<Note> {
+    let id = n.Id().ok()?;
     let info = n.AppInfo().ok();
-    let b = n.Notification().ok()?.Visual().ok()?.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()?;
-    let mut t = b.GetTextElements().ok()?.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
-    let title = t.next()?;
-    Some(Note {
-        id: n.Id().ok()?,
-        app: info.as_ref().and_then(|i| i.DisplayInfo().ok()).and_then(|d| d.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default(),
-        aumid: info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default(),
-        title,
-        body: t.collect::<Vec<_>>().join(" "),
-        time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0),
-    })
+    let app = info.as_ref().and_then(|i| i.DisplayInfo().ok()).and_then(|d| d.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
+    let aumid = info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
+    let texts = |b: NotificationBinding| -> Vec<String> {
+        b.GetTextElements().map(|t| t.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).collect()).unwrap_or_default()
+    };
+    let v = n.Notification().and_then(|x| x.Visual()).ok();
+    let mut t = v.as_ref().and_then(|v| v.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()).map(texts).unwrap_or_default();
+    // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
+    if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
+    let mut t = t.into_iter();
+    let title = t.next().unwrap_or_else(|| "新通知".into());
+    let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
+    Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
 }
 
 pub fn start(ui: HWND) {
@@ -66,6 +70,8 @@ pub fn start(ui: HWND) {
         let Ok(l) = UserNotificationListener::Current() else { return };
         let mut seen: HashSet<u32> = HashSet::new();
         let mut first = true;
+        // 主人清除过、系统却还在返回的：不再显示
+        let mut gone: HashSet<u32> = HashSet::new();
         let mut cmd = Some(Cmd::Sync);
         loop {
             match cmd.take() {
@@ -73,8 +79,20 @@ pub fn start(ui: HWND) {
                     let ok = l.RequestAccessAsync().and_then(|o| o.join()).ok() == Some(UserNotificationListenerAccessStatus::Allowed);
                     if !ok { crate::tasks::launch("ms-settings:privacy-notifications", ""); }
                 }
-                Some(Cmd::Remove(id)) => { let _ = l.RemoveNotification(id); }
-                Some(Cmd::Clear) => { let _ = l.ClearNotifications(); }
+                Some(c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear)) => {
+                    let ids: Vec<u32> = match c {
+                        Cmd::Remove(id) => vec![id],
+                        Cmd::RemoveMany(v) => v,
+                        _ => LIST.lock().unwrap().iter().map(|n| n.id).collect(),
+                    };
+                    gone.extend(&ids);
+                    // 界面先更新，不等系统
+                    LIST.lock().unwrap().retain(|n| !gone.contains(&n.id));
+                    tell();
+                    // 逐条移除：ClearNotifications 对非商店程序不可靠
+                    let bad: Vec<_> = ids.iter().filter_map(|id| l.RemoveNotification(*id).err()).collect();
+                    if let Some(e) = bad.first() { crate::config::log(&format!("{} 条通知未能从系统中移除: {e}", bad.len())); }
+                }
                 _ => {}
             }
             let ok = l.GetAccessStatus().ok() == Some(UserNotificationListenerAccessStatus::Allowed);
@@ -82,9 +100,12 @@ pub fn start(ui: HWND) {
             if ok {
                 if let Ok(v) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                     let mut all: Vec<Note> = v.into_iter().filter_map(|n| read(&n)).collect();
+                    gone.retain(|id| all.iter().any(|n| n.id == *id));
+                    all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
                     if !first { FRESH.lock().unwrap().extend(all.iter().filter(|n| !seen.contains(&n.id)).cloned()); }
-                    let same = !first && all.len() == seen.len() && all.iter().all(|n| seen.contains(&n.id));
+                    // 内容也要比：下载进度之类的通知会原地更新
+                    let same = !first && *LIST.lock().unwrap() == all;
                     seen = all.iter().map(|n| n.id).collect();
                     *LIST.lock().unwrap() = all;
                     first = false;
