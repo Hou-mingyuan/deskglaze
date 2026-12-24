@@ -180,16 +180,18 @@ pub struct AppBar { hwnd: HWND, edge: u32, on: bool }
 impl AppBar {
     pub fn new(hwnd: HWND, edge: u32) -> Self { AppBar { hwnd, edge, on: false } }
 
+    /// 换到屏幕的另一条边
+    pub fn side(&mut self, edge: u32) { if edge != self.edge { self.release(); self.edge = edge; } }
     pub fn reserve(&mut self, screen: RECT, size: i32) {
         if cfg!(feature = "shot") { return; }
-        let top = self.edge == ABE_TOP;
+        let edge = self.edge;
         let mut d = APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: crate::WM_APPBAR, uEdge: self.edge, ..Default::default()
         };
         crate::tray::direct(|| unsafe {
             if !self.on { SHAppBarMessage(ABM_NEW, &mut d); self.on = true; }
             d.rc = screen;
-            if top { d.rc.bottom = screen.top + size } else { d.rc.top = screen.bottom - size }
+            match edge { ABE_TOP => d.rc.bottom = screen.top + size, ABE_LEFT => d.rc.right = screen.left + size, ABE_RIGHT => d.rc.left = screen.right - size, _ => d.rc.top = screen.bottom - size }
             SHAppBarMessage(ABM_SETPOS, &mut d);
         });
     }

@@ -34,7 +34,7 @@
 | | |
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
-| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 6 built-in presets |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 6 built-in styles and 12 layouts |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`. 10 are included |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
 
@@ -42,11 +42,13 @@
 
 - 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin, auto-hide
 - 🎨 **Styles**: 4 materials and 6 presets; light, dark, follow system or automatic at night; accent color, opacity and blur strength
-- 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, grid, list and full-screen layouts; lists apps only, without uninstallers, documents or URLs
+- 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
+- 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
+- 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); lists apps only, without uninstallers, documents or URLs
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
-- 📏 **Top bar**: menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops
-- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls
-- 🏝️ **Dynamic island**: provided by a plugin; shows the current track, lyrics, and volume or charging alerts
+- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops
+- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls and more: 28 modules, with your choice of which to show and in what order
+- 🏝️ **Dynamic island**: provided by a plugin; shows several activities at once: music and lyrics, timers, stopwatch, download progress, a file shelf, microphone and camera use; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app). Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
 
@@ -82,8 +84,8 @@ Included: `sysmon`, `netspeed`, `disk`, `links`, `music`, `lyrics`, `island`, `d
 
 Click the leftmost top bar icon and open Settings (设置), or right-click an empty part of the Dock.
 
-- **Dock**: icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; right-click an icon to change its image
-- **Icons**: can be unified into rounded squares, with a backing plate behind irregular shapes
+- **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; right-click an icon to change its image
+- **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icons can be unified into rounded squares
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
 - **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, number of tray icons
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
@@ -96,7 +98,7 @@ Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 
 - [x] Bottom Dock + top bar
 - [x] Plugin system
-- [ ] **Layout presets**: classic taskbar, side Dock, minimal single panel and more, with custom panel position, length and contents
+- [x] Layout presets: classic taskbar, side Dock and more
 - [ ] **More modules**: Windows terminal, title bars, close buttons and more, as separate optional modules
 
 ## 🔨 Building
@@ -117,8 +119,8 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 <details>
 <summary>Click to expand</summary>
 
-- Liquid glass edges refract the desktop wallpaper only. Windows behind the Dock are blurred but not refracted, because that would require constant screen capture and a lot of CPU
-- The Dock can only sit at the bottom of the screen
+- By default, liquid glass edges refract the wallpaper only and windows are just blurred. Turn on 真正的液态玻璃 (real liquid glass) to refract windows too
+- With real liquid glass on, the Dock and panels do not appear in screenshots or recordings (otherwise the glass would refract itself), and about 50 MB more memory is used
 - With multiple monitors, it only appears on the primary one
 - Notification banners do not support buttons or quick replies; use the system notification center for those
 - The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation

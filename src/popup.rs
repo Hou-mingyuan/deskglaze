@@ -37,13 +37,15 @@ pub enum Act {
     Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 拉高
     Win(u8), WinMove,
+    /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
+    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, AppsView(u8), AppsViews, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset,
 }
 
 #[derive(Clone, Debug)]
 pub struct Mi { text: String, hint: String, act: Act, check: bool, on: bool, kind: u8 }
 pub fn mi(t: &str, a: Act) -> Mi { Mi { text: t.into(), hint: String::new(), act: a, check: false, on: true, kind: 0 } }
-fn sep() -> Mi { Mi { kind: 1, ..mi("", Act::None) } }
+pub fn sep() -> Mi { Mi { kind: 1, ..mi("", Act::None) } }
 fn head(t: &str) -> Mi { Mi { kind: 2, on: false, ..mi(t, Act::None) } }
 impl Mi {
     fn hint(mut self, h: &str) -> Mi { self.hint = h.into(); self }
@@ -59,7 +61,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum At { Below(f32), BelowRight(f32), Above(f32, f32), Center, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32) }
+pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32) }
 
 pub struct Popup {
     pub kind: Kind,
@@ -117,7 +119,7 @@ fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().t
 impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         vec![
-            mi("关于本机", l("ms-settings:about")), sep(), mi("系统设置…", l("ms-settings:")), mi("应用商店…", l("ms-windows-store:")), mi("Dock 与顶栏设置…", Act::Settings), sep(),
+            mi("关于本机", l("ms-settings:about")), sep(), mi("系统设置…", l("ms-settings:")), mi("应用商店…", l("ms-windows-store:")), mi("DeskGlaze 设置…", Act::Settings), sep(),
             mi("任务管理器", l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi("运行…", Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi("终端", l("wt.exe")), sep(),
             mi("睡眠", Act::Sleep), mi("重新启动…", Act::Confirm("确定要重新启动吗？".into(), Box::new(Act::Shut("/r")))), mi("关机…", Act::Confirm("确定要关机吗？".into(), Box::new(Act::Shut("/s")))), sep(),
             mi("锁定屏幕", Act::Lock).hint("Win+L"), mi("注销…", Act::Confirm("确定要注销吗？".into(), Box::new(Act::Shut("/l")))), sep(),
@@ -175,10 +177,8 @@ impl App {
                 push("任务", tk);
                 v.push(mi(if it.wins.is_empty() { "打开" } else { "新建窗口" }, l(&it.target)));
                 v.push(if it.pinned { mi("从 Dock 移除", Act::Unpin(it.key.clone())) } else { mi("在 Dock 中保留", Act::Pin(it.key.clone())) });
-                if it.pinned {
-                    v.push(mi("更换图标…", Act::PickIcon(it.key.clone())));
-                    if !it.icon.is_empty() { v.push(mi("恢复默认图标", Act::ClearIcon(it.key.clone()))); }
-                }
+                v.push(mi("更换图标…", Act::PickIcon(it.key.clone())));
+                if !it.icon.is_empty() { v.push(mi("恢复默认图标", Act::ClearIcon(it.key.clone()))); }
                 if !exe.is_empty() && !id.contains('!') { v.push(mi("在资源管理器中显示", Act::Launch("explorer.exe".into(), format!("/select,\"{exe}\"")))); }
                 if !it.wins.is_empty() { v.extend([sep(), mi("隐藏", Act::MinAll(it.wins.clone())), mi("退出", Act::CloseAll(it.wins.clone()))]); }
                 v
@@ -190,7 +190,7 @@ impl App {
     pub fn dock_self_menu(&self) -> Vec<Mi> {
         vec![
             mi("放大图标", Act::Toggle("magnify")).check(self.cfg.magnify), mi("自动隐藏", Act::Toggle("autohide")).check(self.cfg.autohide),
-            mi("显示顶栏", Act::Toggle("bar")).check(self.cfg.bar), sep(), mi("Dock 与顶栏设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit),
+            mi("显示顶栏", Act::Toggle("bar")).check(self.cfg.bar), sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit),
         ]
     }
     pub fn plugin_menu(&self, i: usize) -> Vec<Mi> {
@@ -287,7 +287,7 @@ impl App {
         // 正在处理右键菜单时 sub 里换进来的是面板，不能动
         if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
         drop(p);
-        if apps {
+        if apps && !matches!(self.sub, Some(Popup { kind: Kind::Apps, .. })) {
             self.icons.apps_close();
             self.sync_dock();
         }
@@ -302,7 +302,7 @@ impl App {
             1 => { self.info_async(); let a = rt(self.bar.rect(&Hit::Control)); self.toggle(Kind::Control, a) }
             2 => { let a = rt(self.bar.rect(&Hit::Clock)); self.toggle(Kind::Clock, a) }
             3 => {
-                let a = match self.dock.items.iter().position(|i| i.k == K::Apps) { Some(i) => self.above(i), None => At::Above(w / 2.0, self.dock.reserve(&self.cfg) + 6.0) };
+                let a = match self.dock.items.iter().position(|i| i.k == K::Apps).filter(|_| self.cfg.dock) { Some(i) => self.above(i), None if self.bar.rect(&Hit::Start).w > 0.0 => self.start_at(), None => At::Above(w / 2.0, self.floor(false) + 6.0) };
                 self.toggle(Kind::Apps, a)
             }
             4 => self.toggle(Kind::Settings, At::Center),
@@ -340,11 +340,12 @@ impl App {
     // ---------- 横幅 ----------
 
     pub fn next_toast(&mut self) {
-        if self.toast.is_some() { return; }
+        if self.toast.is_some() || self.island.as_ref().is_some_and(|i| i.flash.is_some()) && self.feat_note() { return; }
         let n = { let mut f = notify::FRESH.lock().unwrap(); if f.is_empty() { None } else { Some(f.remove(0)) } };
         let Some(n) = n else { return };
         if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { return self.next_toast(); }
         if !self.cfg.own_toasts || self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
+        if self.isle_note(&n) { return; }
         self.open(Kind::Toast(n), At::Corner(self.cfg.toast_pos));
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
@@ -403,6 +404,9 @@ impl App {
         if p.min { return; }
         let mut hits = vec![];
         let mut thumbs = vec![];
+        let kind = self.pop_look(&p.kind).0;
+        self.g.look.set(kind);
+        p.surf.liquid.set(kind == crate::config::LIQUID);
         self.g.dry.set(true);
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
         self.g.dry.set(false);
@@ -411,16 +415,22 @@ impl App {
         let s = self.scale;
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
-        let top = self.cfg.bar_total();
+        let top = self.cfg.bar_top();
+        // 顶栏在底部时向上弹出
+        let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
         // 全屏的应用面板铺满屏幕
         let full = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 2;
+        let spot = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 6;
         let (x, y) = match if full { At::Center } else { p.at } {
-            At::Below(x) => (x - M, top + 4.0 - M),
-            At::BelowRight(x) => (x - w - M, top + 6.0 - M),
+            _ if spot => ((sw - fw) / 2.0, sh * 0.20),
+            At::Below(x) => (x - M, hang(4.0)),
+            At::BelowRight(x) => (x - w - M, hang(6.0)),
+            At::Mid(x) => (x - fw / 2.0, hang(6.0)),
+            At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
             At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
             At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
             At::Corner(2) => (4.0 - M, top + 6.0 - M),
-            At::Corner(_) => (sw - w - 4.0 - M, sh - if self.cfg.autohide { 0.0 } else { self.dock.reserve(&self.cfg) } - fh + M - 4.0),
+            At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
             At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
             // 至少留一截标题栏在屏幕内
             At::Free(x, y) => (x - M, y - M),
@@ -433,7 +443,7 @@ impl App {
         let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
         let mut look = self.pop_look(&p.kind);
         // 铺满时没有边缘，液态玻璃的亮边和折射没有意义
-        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; }
+        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; p.surf.liquid.set(false); }
         let (blur, op) = (look.0 < crate::config::CLEAR, if look.0 == crate::config::LIQUID { self.g.blur.max(0.75) } else { 1.0 });
         // 通知中心由一张张分离的卡片组成，没有整块底板
         let loose = matches!(p.kind, Kind::Notes);
@@ -445,6 +455,7 @@ impl App {
             self.content(g, p, &mut hits, &mut thumbs);
         });
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }
+        self.g.look.set(255);
         p.hits = hits;
         for t in p.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } }
         for (src, r) in thumbs {
@@ -564,102 +575,154 @@ impl App {
         }
     }
 
+    /// 控制中心：按设置里的顺序自上而下排，同形状的相邻模块共用一行
     fn control(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        use crate::config::CTLS;
         let (mx, my) = p.mouse;
         let w = 330.0;
         let (x0, cw) = (M + 12.0, w - 24.0);
         let inf = app::INFO.lock().unwrap().clone().unwrap_or_default();
         let st = |b: Option<bool>| match b { None => "不可用", Some(true) => "已打开", Some(false) => "已关闭" };
-        let mut y = M + 12.0;
+        let oo = |b: bool| st(Some(b)).to_string();
         let net = match self.bar.net { sys::Net::Off => "未连接", sys::Net::Wifi => "已连接", sys::Net::Wired => "有线网络" };
-        let tiles: [(&str, String, u32, bool, Act); 4] = [
-            ("无线局域网", if inf.wifi == Some(true) { net.into() } else { st(inf.wifi).into() }, if inf.wifi.is_some() { 0xE701 } else { wifi_glyph(self.bar.net) }, inf.wifi == Some(true), Act::Wifi),
-            ("蓝牙", st(inf.bt).into(), 0xE702, inf.bt == Some(true), Act::Bt),
-            ("深色模式", if sys::dark() { "已打开" } else { "已关闭" }.into(), 0xE708, sys::dark(), Act::Dark),
-            ("网络列表", net.into(), 0xE968, false, l("ms-availablenetworks:")),
-        ];
-        for (k, (t, s, ic, on, a)) in tiles.into_iter().enumerate() {
-            let r = R::new(x0 + (k % 2) as f32 * (cw / 2.0 + 4.0), y + (k / 2) as f32 * 60.0, cw / 2.0 - 4.0, 52.0);
-            g.fill(r, g.soft(14.0), g.card());
-            if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
-            g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
-            g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
-            g.text(t, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
-            g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
-            hits.push((r, a));
-        }
-        y += 120.0;
-        if let Some(m) = &inf.media {
-            let r = R::new(x0, y, cw, 58.0);
-            g.fill(r, g.soft(14.0), g.card());
-            g.text(&m.title, R::new(r.x + 14.0, y + 10.0, cw - 130.0, 20.0), 13.0, true, Al::L, g.fg());
-            g.text(&m.artist, R::new(r.x + 14.0, y + 30.0, cw - 130.0, 18.0), 11.5, false, Al::L, g.fg2());
-            for (k, c) in [0xE892, if m.playing { 0xE769 } else { 0xE768 }, 0xE893].into_iter().enumerate() {
-                let b = R::new(r.x + cw - 112.0 + k as f32 * 34.0, y + 13.0, 32.0, 32.0);
-                if b.has(mx, my) { g.fill(b, 16.0, g.hover()); }
-                g.glyph(c, b, 15.0, g.fg());
-                hits.push((b, Act::Media(k as u8)));
-            }
-            y += 66.0;
-        }
-        if let Some(b) = inf.bright {
-            let r = R::new(x0, y, cw, 62.0);
-            g.fill(r, g.soft(14.0), g.card());
-            g.text("显示器", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-            slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
-            y += 70.0;
-        }
-        let outs = if self.g.dry.get() || p.mouse.0 >= -1.0 { self.audio.as_ref().map(|a| a.outputs()).unwrap_or_default() } else { vec![] };
-        let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
-        let r = R::new(x0, y, cw, 62.0 + extra);
-        g.fill(r, g.soft(14.0), g.card());
-        let (v, m) = self.bar.vol.unwrap_or((0.0, true));
-        g.text("声音", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-        let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
-        g.text(if m { "取消静音" } else { "静音" }, mr, 11.0, false, Al::R, g.accent);
-        hits.push((mr, Act::Mute));
-        slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.bar.vol), Act::Vol);
-        if extra > 0.0 {
-            for (k, (id, n, on)) in outs.iter().take(6).enumerate() {
-                let q = R::new(r.x + 8.0, y + 60.0 + k as f32 * 26.0, cw - 16.0, 25.0);
-                if q.has(mx, my) { g.fill(q, 7.0, g.hover()); }
-                if *on { g.glyph(0xE73E, R::new(q.x + 4.0, q.y, 16.0, 25.0), 11.0, g.accent); }
-                g.text(n, R::new(q.x + 24.0, q.y, q.w - 28.0, 25.0), 12.0, false, Al::L, g.fg());
-                hits.push((q, Act::Output(id.clone())));
+        let mut y = M + 12.0;
+        // 当前行：形状、已放几个
+        let (mut kind, mut n) = (9u8, 0usize);
+        let row = |k: u8| match k { 0 => (2, 60.0), 2 => (5, 60.0), _ => (1, 0.0) };
+        let flush = |y: &mut f32, kind: u8, n: usize| { let (per, h) = row(kind); *y += n.div_ceil(per) as f32 * h; };
+        for &c in &self.cfg.control {
+            let (id, name, ic, k) = CTLS[c as usize];
+            if k != kind { if kind != 9 { flush(&mut y, kind, n); } (kind, n) = (k, 0); }
+            match k {
+                0 => {
+                    let r = R::new(x0 + (n % 2) as f32 * (cw / 2.0 + 4.0), y + (n / 2) as f32 * 60.0, cw / 2.0 - 4.0, 52.0);
+                    n += 1;
+                    let (s, ic, on, a): (String, u32, bool, Act) = match id {
+                        "wifi" => (if inf.wifi == Some(true) { net.into() } else { st(inf.wifi).into() }, if inf.wifi.is_some() { ic } else { wifi_glyph(self.bar.net) }, inf.wifi == Some(true), Act::Wifi),
+                        "bt" => (st(inf.bt).into(), ic, inf.bt == Some(true), Act::Bt),
+                        "dark" => (oo(sys::dark()), ic, sys::dark(), Act::Dark),
+                        "dnd" => (oo(self.cfg.dnd), ic, self.cfg.dnd, Act::Toggle("dnd")),
+                        "hide" => (oo(self.cfg.autohide), ic, self.cfg.autohide, Act::Toggle("autohide")),
+                        "genie" => (oo(self.cfg.genie), ic, self.cfg.genie, Act::Toggle("genie")),
+                        "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
+                        _ => (net.into(), ic, false, l("ms-availablenetworks:")),
+                    };
+                    g.fill(r, g.soft(14.0), g.card());
+                    if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
+                    g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
+                    g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+                    g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
+                    g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
+                    hits.push((r, a));
+                }
+                2 => {
+                    let bw = (cw - 32.0) / 5.0;
+                    let b = R::new(x0 + (n % 5) as f32 * (bw + 8.0), y + (n / 5) as f32 * 60.0, bw, 52.0);
+                    n += 1;
+                    let win = |k: &[VIRTUAL_KEY]| Act::Keys(std::iter::once(VK_LWIN).chain(k.iter().copied()).collect());
+                    let a = match id {
+                        "shot" => win(&[VK_SHIFT, VK_S]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
+                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l("wt.exe"), "files" => l("explorer.exe"),
+                        "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm("确定要关机吗？".into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
+                    };
+                    g.fill(b, g.soft(13.0), g.card());
+                    if b.has(mx, my) { g.fill(b, g.soft(13.0), g.hover()); }
+                    g.glyph(ic, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
+                    g.text(name, R::new(b.x, b.y + 31.0, bw, 16.0), 10.5, false, Al::C, g.fg2());
+                    hits.push((b, a));
+                }
+                _ => y += self.control_row(g, p, hits, id, &inf, R::new(x0, y, cw, 0.0)),
             }
         }
-        y += 70.0 + extra;
-        let bs: [(u32, &str, Act); 5] = [
-            (0xE7C5, "截屏", Act::Keys(vec![VK_LWIN, VK_SHIFT, VK_S])), (0xEBC6, "投屏", Act::Keys(vec![VK_LWIN, VK_K])), (0xF08C, "夜览", l("ms-settings:nightlight")),
-            (0xE945, "电源", l("ms-settings:powersleep")), (0xE713, "设置", l("ms-settings:")),
-        ];
-        let bw = (cw - 32.0) / 5.0;
-        for (k, (c, t, a)) in bs.into_iter().enumerate() {
-            let b = R::new(x0 + k as f32 * (bw + 8.0), y, bw, 52.0);
-            g.fill(b, g.soft(13.0), g.card());
-            if b.has(mx, my) { g.fill(b, g.soft(13.0), g.hover()); }
-            g.glyph(c, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
-            g.text(t, R::new(b.x, b.y + 31.0, bw, 16.0), 10.5, false, Al::C, g.fg2());
-            hits.push((b, a));
+        if kind != 9 { flush(&mut y, kind, n); }
+        if self.cfg.control.is_empty() { g.text("没有选择任何模块", R::new(x0, y, cw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+        let e = R::new(M + w / 2.0 - 44.0, y - 2.0, 88.0, 24.0);
+        if e.has(mx, my) { g.fill(e, 12.0, g.hover()); }
+        g.text("编辑模块…", e, 11.5, false, Al::C, g.fg2());
+        hits.push((e, Act::Goto(6)));
+        (w, y + 30.0 - M, 0.0)
+    }
+
+    /// 占整行的模块；返回占用高度，0 表示当前没有内容
+    fn control_row(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, id: &str, inf: &app::Info, r: R) -> f32 {
+        let (mx, my) = p.mouse;
+        let (y, cw) = (r.y, r.w);
+        match id {
+            "media" => {
+                let Some(m) = &inf.media else { return 0.0 };
+                let r = R { h: 58.0, ..r };
+                g.fill(r, g.soft(14.0), g.card());
+                g.text(&m.title, R::new(r.x + 14.0, y + 10.0, cw - 130.0, 20.0), 13.0, true, Al::L, g.fg());
+                g.text(&m.artist, R::new(r.x + 14.0, y + 30.0, cw - 130.0, 18.0), 11.5, false, Al::L, g.fg2());
+                for (k, c) in [0xE892, if m.playing { 0xE769 } else { 0xE768 }, 0xE893].into_iter().enumerate() {
+                    let b = R::new(r.x + cw - 112.0 + k as f32 * 34.0, y + 13.0, 32.0, 32.0);
+                    if b.has(mx, my) { g.fill(b, 16.0, g.hover()); }
+                    g.glyph(c, b, 15.0, g.fg());
+                    hits.push((b, Act::Media(k as u8)));
+                }
+                66.0
+            }
+            "bright" => {
+                let Some(b) = inf.bright else { return 0.0 };
+                g.fill(R { h: 62.0, ..r }, g.soft(14.0), g.card());
+                g.text("显示器", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
+                70.0
+            }
+            "stats" => {
+                let (cpu, mem) = crate::plugin::load();
+                g.fill(R { h: 52.0, ..r }, g.soft(14.0), g.card());
+                for (i, (t, v)) in [("处理器", cpu), ("内存", mem)].into_iter().enumerate() {
+                    let x = r.x + 14.0 + i as f32 * cw / 2.0;
+                    let c = if v >= 85 { rgba(0xFF453A, 1.0) } else { g.accent };
+                    g.ring(x + 14.0, y + 26.0, 13.0, 4.0, 1.0, g.track());
+                    g.ring(x + 14.0, y + 26.0, 13.0, 4.0, v as f32 / 100.0, c);
+                    g.text(t, R::new(x + 38.0, y + 8.0, 90.0, 18.0), 12.0, true, Al::L, g.fg());
+                    g.text(&format!("{v}%"), R::new(x + 38.0, y + 26.0, 90.0, 16.0), 11.5, false, Al::L, g.fg2());
+                }
+                60.0
+            }
+            _ => {
+                let outs = self.audio.as_ref().map(|a| a.outputs()).unwrap_or_default();
+                let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
+                g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
+                let (v, m) = self.bar.vol.unwrap_or((0.0, true));
+                g.text("声音", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
+                g.text(if m { "取消静音" } else { "静音" }, mr, 11.0, false, Al::R, g.accent);
+                hits.push((mr, Act::Mute));
+                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.bar.vol), Act::Vol);
+                if extra > 0.0 {
+                    for (k, (id, n, on)) in outs.iter().take(6).enumerate() {
+                        let q = R::new(r.x + 8.0, y + 60.0 + k as f32 * 26.0, cw - 16.0, 25.0);
+                        if q.has(mx, my) { g.fill(q, 7.0, g.hover()); }
+                        if *on { g.glyph(0xE73E, R::new(q.x + 4.0, q.y, 16.0, 25.0), 11.0, g.accent); }
+                        g.text(n, R::new(q.x + 24.0, q.y, q.w - 28.0, 25.0), 12.0, false, Al::L, g.fg());
+                        hits.push((q, Act::Output(id.clone())));
+                    }
+                }
+                70.0 + extra
+            }
         }
-        (w, y + 64.0 - M, 0.0)
     }
 
     // ---------- 输入 ----------
 
-    fn is_isle(&self, h: isize) -> bool { self.island.as_ref().is_some_and(|i| i.surf.hwnd.0 as isize == h) }
     fn is_toast(&self, h: isize) -> bool { self.toast.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
-        if h == self.dock.sensor.hwnd.0 as isize { self.dock.mouse = Some((x as f32 / self.scale, self.dock.surf.h as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
+        if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
         if h == self.bar.surf.hwnd.0 as isize {
             let n = self.bar_hit(x, y);
             if n != self.bar.hover {
                 self.bar.hover = n.clone();
                 // 菜单已展开时，滑过相邻标题直接切换
                 let menuish = matches!(n, Some(Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_)));
+                let task = matches!(n, Some(Hit::Task(_)));
+                if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) { if task { self.hover_preview(); } else { self.timer(T_LEAVE, 220); } }
+                else if task && self.pop.is_none() { self.timer(T_HOVER, 420); } else { self.untimer(T_HOVER); }
                 if menuish && matches!(&self.pop, Some(Popup { kind: Kind::Menu(_), at: At::Below(_), .. })) { self.bar_click(0, x, y); }
                 self.draw_bar();
             }
@@ -703,6 +766,8 @@ impl App {
             self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
             self.bar.hover = None;
+            self.untimer(T_HOVER);
+            self.timer(T_LEAVE, 220);
             self.draw_bar();
         } else if self.is_toast(h) {
             if let Some(p) = &mut self.toast { p.mouse = (-1.0, -1.0); }
@@ -757,7 +822,8 @@ impl App {
                 let m = vec![
                     mi("打开", Act::App(t.clone())), mi("以管理员身份运行", Act::Launch(format!("runas:{t}"), String::new())), sep(),
                     if pinned { mi("从 Dock 移除", Act::Unpin(key)) } else { mi("在 Dock 中保留", Act::PinApp(n, t.clone())) },
-                    mi("更改分类", Act::KindMenu(t.clone())).hint("›"), sep(), mi("不在面板中显示", Act::AppsHide(t)),
+                    mi("更改分类", Act::KindMenu(t.clone())).hint("›"), mi("更换图标…", Act::PickIcon(t.clone())),
+                    if self.cfg.image(&t).is_some() { mi("恢复默认图标", Act::ClearIcon(t.clone())) } else { sep() }, mi("不在面板中显示", Act::AppsHide(t)),
                 ];
                 self.open_sub(m, x, y);
             }
@@ -888,6 +954,14 @@ impl App {
                 if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
             }
+            Act::AppsViews => {
+                let c = self.cfg.apps_view;
+                let v: Vec<Mi> = std::iter::once(head("面板样式")).chain(crate::launcher::VIEWS.iter().enumerate().map(|(i, n)| mi(n, Act::AppsView(i as u8)).check(c == i as u8))).chain([sep(), mi("更多选项…", Act::Goto(4))]).collect();
+                let m = self.pop.as_ref().map(|p| p.mouse).unwrap_or_default();
+                return self.open_sub(v, (m.0 * self.scale) as i32, (m.1 * self.scale) as i32);
+            }
+            Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll) = (*i, 0.0); p.query.clear(); } return self.draw_pop(); }
+            Act::Goto(i) => { let i = *i; self.sub = None; if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.leave = true; self.close_pop(); } self.open_prefs(); return self.in_prefs(|s| s.setting(Act::Tab(i))); }
             Act::NoteClear => { notify::send(notify::Cmd::Clear); return; }
             Act::Month(d) => { if let Some(p) = &mut self.pop { p.month += d; } return self.draw_pop(); }
             Act::Toggle(k) => {
@@ -895,7 +969,7 @@ impl App {
                 return self.flip(k);
             }
             Act::Plug(_) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
-            Act::Tab(_) | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::Place(..) | Act::Shift(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::AppsUnhide => return self.setting(a),
+            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::Place(..) | Act::Shift(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::AppsUnhide => return self.setting(a),
             Act::Sub(hw, m, i) => {
                 let v = self.read_menu(*hw, HMENU(*m as _), *i);
                 if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
@@ -944,6 +1018,15 @@ impl App {
             }
             Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: t, ..Default::default() }); self.cfg.save(); self.sync_dock(); }
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }
+            Act::AppsView(i) => {
+                self.cfg.apps_view = i;
+                self.cfg.save();
+                // 菜单执行时面板暂存在 sub 里
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); } }
+                self.draw_prefs();
+            }
+            Act::Isle(d) => self.isle_do(d),
+            Act::IconDir => { let d = pack_dir(); let _ = std::fs::create_dir_all(&d); tasks::launch(&d.to_string_lossy(), ""); }
             Act::PlugDir => {
                 let d = crate::plugin::user_dir();
                 let _ = std::fs::create_dir_all(&d);

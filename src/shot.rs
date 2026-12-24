@@ -56,6 +56,7 @@ pub fn run() {
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
+        if let Some(p) = &a.sub { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
     });
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
@@ -86,6 +87,57 @@ pub fn run() {
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
             "isle" => { with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); }); pump(700); }
+            // 灵动岛的各种活动：act:timer|watch|jobs|shelf|mic|msg|all
+            "wall" => {
+                let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+                if let Some(px) = wall::picture(w, h) { let _ = std::fs::write(out.join("wall.raw"), [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat()); }
+            }
+            // 上次 cut 以来被裁掉的文字
+            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
+            // 面板里每个应用的图标状态
+            "icons" => with(|a| {
+                let all = app::APPS.lock().unwrap();
+                let (mut n, mut miss) = ([0; 3], vec![]);
+                for i in all.iter().filter(|i| i.tier == 0) { match a.icons.app(&a.g, &i.target) { app::AppIcon::Ready(_) => n[0] += 1, app::AppIcon::Wait => n[1] += 1, app::AppIcon::Missing => { n[2] += 1; miss.push(i.name.clone()); } } }
+                say(format!("应用图标: 有 {} 等待 {} 无 {} {miss:?}", n[0], n[1], n[2]));
+            }),
+            // 上屏约 1 秒：捕获里应该看不到我们自己（只比较像素差，不保存画面）
+            "self" => {
+                let peek = || { let mut v = vec![]; with(|a| v = a.dock.surf.peek()); v };
+                let diff = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 12)).count() * 100 / (a.len() / 4).max(1);
+                let a0 = peek();
+                pump(300);
+                let a1 = peek();
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| { a.dock.surf.show(false); a.dock.surf.show(true); });
+                pump(900);
+                let b = peek();
+                with(|a| a.dock.surf.show(false));
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+                say(format!("真玻璃={} 自然变化 {}% 显示 Dock 后截图变化 {}%", lens::on(), diff(&a0, &a1), diff(&a1, &b)));
+            }
+            "state" => with(|a| say(format!("面板={:?} 子菜单={} 设置={:?} 样式={} 可撤销={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some(), a.prefs.as_ref().map(|p| p.tab), a.cfg.apps_view, a.undo.is_some()))),
+            "goto" => { with(|a| a.run(popup::Act::Goto(v.parse().unwrap_or(0)))); pump(300); }
+            "view" => { with(|a| a.run(popup::Act::AppsView(v.parse().unwrap_or(0)))); pump(300); }
+            // 真实点击子菜单里的「分栏」
+            "pickview" => {
+                let mut p = None;
+                with(|a| if let Some(w) = &a.sub { if let Some(r) = w.find(&|a| matches!(a, popup::Act::AppsView(4))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
+                if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); } else { say("没有子菜单".into()); }
+            }
+            "close" => with(|a| a.close_pop()),
+            "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
+            "act" => { with(|a| island::stage_for(a, v)); pump(700); }
+            "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
+            "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
+            // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面
+            "lens" => {
+                let n = |x: &std::sync::atomic::AtomicU32| x.load(std::sync::atomic::Ordering::Relaxed);
+                pump(1500);
+                let (a, b, c) = (n(&lens::SEEN), n(&lens::DREW), cpu());
+                pump(5000);
+                say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
+            }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
@@ -119,7 +171,7 @@ pub fn run() {
                 let state = || { let mut s = String::new(); with(|a| s = format!("窗口={:?} Dock图标={}", a.prefs.as_ref().map(|p| (p.min, p.zoom, p.tab, p.page.clone())), a.dock.items.iter().any(|i| i.k == dock::K::Prefs))); s };
                 with(|a| a.open_prefs());
                 say(format!("打开: {}", state()));
-                click(&|a| matches!(a, popup::Act::Tab(6)));
+                click(&|a| matches!(a, popup::Act::Tab(settings::PLUG)));
                 say(format!("点插件页={} {}", click(&|a| matches!(a, popup::Act::PlugPage(p) if p == "links")), state()));
                 say(format!("点输入框={}", click(&|a| matches!(a, popup::Act::PlugFocus(_)))));
                 let mut h = 0;

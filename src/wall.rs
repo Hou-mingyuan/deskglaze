@@ -17,6 +17,8 @@ pub struct Wall {
     px: Vec<u8>,
     /// 顶栏区域的平均亮度 0..1
     pub top: f32,
+    /// 屏幕底边同样高度的平均亮度
+    pub bot: f32,
 }
 static WALL: Mutex<Option<Arc<Wall>>> = Mutex::new(None);
 pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().clone() }
@@ -63,10 +65,14 @@ fn read(sw: i32, sh: i32, bar: i32) -> Option<Wall> {
         [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize)
     });
     let rows = ((bar / 2).clamp(4, h) * w * 4) as usize;
-    let sum: f64 = px[..rows].chunks_exact(4).map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32) as f64).sum();
+    let avg = |b: &[u8]| (b.chunks_exact(4).map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32) as f64).sum::<f64>() / (rows / 4) as f64 / 255.0) as f32;
     let y0 = h - h / 4;
-    Some(Wall { w, h: h - y0, y0, top: (sum / (rows / 4) as f64 / 255.0) as f32, px: px[(y0 * w * 4) as usize..].to_vec() })
+    Some(Wall { w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), px: px[(y0 * w * 4) as usize..].to_vec() })
 }
+
+/// 自检：整张图片，尺寸同屏幕
+#[cfg(feature = "shot")]
+pub fn picture(w: i32, h: i32) -> Option<Vec<u8>> { decode(&path(), w, h) }
 
 /// 按「填充」方式缩放裁剪到 w × h
 fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {

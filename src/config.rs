@@ -15,10 +15,27 @@ pub struct Pin {
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
-pub const MODS: [(&str, &str); 10] = [
+pub const MODS: [(&str, &str); 12] = [
     ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
     ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
+    ("start", "开始按钮"), ("tasks", "任务图标"),
 ];
+
+/// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
+pub const CTLS: [(&str, &str, u32, u8); 28] = [
+    ("wifi", "无线局域网", 0xE701, 0), ("bt", "蓝牙", 0xE702, 0), ("dark", "深色模式", 0xE708, 0), ("net", "网络列表", 0xE968, 0),
+    ("dnd", "勿扰", 0xE7ED, 0), ("hide", "自动隐藏 Dock", 0xE90E, 0), ("genie", "窗口动画", 0xE81E, 0), ("lens", "真·液态玻璃", 0xEB42, 0),
+    ("media", "正在播放", 0xE8D6, 1), ("bright", "显示器亮度", 0xE706, 1), ("sound", "声音与输出设备", 0xE767, 1), ("stats", "处理器与内存", 0xE9D9, 1),
+    ("shot", "截屏", 0xE7C5, 2), ("cast", "投屏", 0xEBC6, 2), ("night", "夜览", 0xF08C, 2), ("power", "电源", 0xE945, 2), ("sys", "系统设置", 0xE713, 2),
+    ("lock", "锁屏", 0xE72E, 2), ("sleep", "睡眠", 0xE708, 2), ("record", "录屏", 0xE714, 2), ("clip", "剪贴板", 0xE77F, 2), ("calc", "计算器", 0xE8EF, 2),
+    ("task", "任务管理", 0xE9F5, 2), ("desk", "显示桌面", 0xE7F4, 2), ("term", "终端", 0xE756, 2), ("files", "文件", 0xE8B7, 2), ("emoji", "表情", 0xE76E, 2), ("shut", "关机", 0xE7E8, 2),
+];
+const CONTROL: &str = "wifi,bt,dark,net,media,bright,sound,shot,cast,night,power,sys";
+fn ctls(v: &str) -> Vec<u8> {
+    let mut o: Vec<u8> = vec![];
+    for s in v.split(',') { if let Some(i) = CTLS.iter().position(|m| m.0 == s.trim()) { if !o.contains(&(i as u8)) { o.push(i as u8); } } }
+    o
+}
 
 pub const FROST: u8 = 0;
 pub const LIQUID: u8 = 1;
@@ -53,6 +70,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
+        dock = true, lens = false, task_names = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -64,8 +82,9 @@ opts! {
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
     }
     pick {
-        style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 4; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 3; apps_tab = 1, 4;
+        style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_tab = 1, 4;
+        bar_pos = 0, 2; dock_pos = 0, 3;
     }
 }
 
@@ -83,8 +102,15 @@ impl Opts {
     pub fn bar_look(&self) -> (u8, f32) { if self.bar_style == 0 { (self.style, self.alpha) } else { (self.bar_style - 1, self.bar_alpha) } }
     /// 是否有任何地方用到系统模糊；都不用时不创建合成器，最省内存
     pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR || [self.panel_style, self.apps_style].iter().any(|s| (1..=2).contains(s)) }
+    /// 有没有任何地方用液态玻璃
+    pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || self.panel_style == LIQUID + 1 || self.apps_style == LIQUID + 1 }
     /// 顶栏占用的总高度
     pub fn bar_total(&self) -> f32 { if self.bar { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
+    /// 顶栏放在屏幕底边（任务栏样式）
+    pub fn low(&self) -> bool { self.bar && self.bar_pos == 1 }
+    /// 屏幕顶边 / 底边被顶栏占用的高度
+    pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
+    pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +131,10 @@ pub struct Config {
     pub kinds: Vec<(String, u8)>,
     /// 不弹横幅的应用
     pub mutes: Vec<String>,
+    /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
+    pub control: Vec<u8>,
+    /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
+    pub icons: Vec<(String, String)>,
     pub first_run: bool,
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
@@ -130,13 +160,13 @@ pub fn log(s: &str) {
 
 const CLOCK: &str = "M月d日 ddd  HH:mm";
 
-fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
+pub fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], control: ctls(CONTROL), icons: vec![], first_run: true,
         }
     }
 }
@@ -182,6 +212,8 @@ impl Config {
                 }
                 "hide" => c.hidden.push(v.into()),
                 "mute" => c.mutes.push(v.into()),
+                "control" => c.control = ctls(v),
+                "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
                     let mut p = v.splitn(4, '|').map(|s| s.to_string());
@@ -211,6 +243,8 @@ impl Config {
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
+        s += &format!("control={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
+        for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
@@ -249,6 +283,20 @@ impl Config {
             }
         }
     }
+    /// 自定义图标；file 为空则恢复默认
+    pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
+    pub fn set_image(&mut self, k: &str, file: &str) {
+        self.icons.retain(|i| i.0 != k);
+        if !file.is_empty() { self.icons.push((k.into(), file.into())); }
+    }
+    /// 控制中心：开关一个模块；调整先后
+    pub fn ctl_flip(&mut self, i: u8) { if self.control.contains(&i) { self.control.retain(|x| *x != i) } else {
+        // 新加的排在同形状的最后，版面保持整齐
+        let kind = |x: u8| CTLS[x as usize].3;
+        let at = self.control.iter().rposition(|x| kind(*x) == kind(i)).map(|p| p + 1).unwrap_or(self.control.len());
+        self.control.insert(at, i);
+    } }
+    pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); }
     pub fn secs(&self) -> bool { self.clock.contains("ss") }
     pub fn set_secs(&mut self, on: bool) {
         self.clock = self.clock.replace(":ss", "");
@@ -295,6 +343,14 @@ mod tests {
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
+        let mut k = c.clone();
+        k.ctl_flip(4);
+        assert_eq!(k.control[4], 4);
+        k.control.swap(3, 4);
+        k.set_image("#bin", "C:\\a|b.png");
+        k.set_image("x!y", "D:\\图.png");
+        k.icons.remove(0);
+        assert_eq!((k.control[3], k.image("x!y"), Config::parse(&k.text()) == k), (4, Some("D:\\图.png"), true));
         c.place(9, 0);
         c.shift(9, -1);
         assert_eq!(c.zones[0], [0, 1, 9, 2]);

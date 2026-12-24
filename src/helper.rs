@@ -65,7 +65,7 @@ pub fn child(size: i32, tile: bool) {
                 loop {
                     let Ok(t) = rx.lock().unwrap().recv() else { return };
                     // Shell 同时应付多个请求时偶尔会失败，稍等再试
-                    let p = (0..4).find_map(|k| { if k > 0 { std::thread::sleep(std::time::Duration::from_millis(40 << k)); } tasks::shell_icon(&t, size) }).map(|p| crate::tile::apply(crate::launcher::shrink(p, size as u32)));
+                    let p = (0..4).find_map(|k| { if k > 0 { std::thread::sleep(std::time::Duration::from_millis(40 << k)); } tasks::shell_icon(&t, size) }).filter(|_| !tasks::generic(&t)).map(|p| crate::tile::apply(crate::launcher::shrink(p, size as u32)));
                     if put_icon(&mut *o.lock().unwrap(), &t, &p).is_err() { std::process::exit(0); }
                 }
             });

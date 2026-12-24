@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::Graphics::Effects::*;
 use windows::Win32::System::WinRT::*;
@@ -38,12 +38,17 @@ pub const fn rgba(hex: u32, a: f32) -> C {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Al { L, C, R }
 
+#[cfg(feature = "shot")]
+pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 pub struct Gfx {
     dw: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
-    comp: Option<(Compositor, DispatcherQueueController)>,
+    comp: Option<Compositor>,
+    /// 每个线程只能建一次，关掉玻璃也要留着，否则再打开会失败
+    queue: Option<DispatcherQueueController>,
     pub dark: bool,
     pub accent: C,
     /// 当前材质：风格、底色不透明度、模糊强度
@@ -60,6 +65,8 @@ pub struct Gfx {
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
     /// 测量模式：只排版不落笔
     pub dry: std::cell::Cell<bool>,
+    /// 正在画的面板的材质；255 表示跟随全局
+    pub look: std::cell::Cell<u8>,
 }
 
 impl Gfx {
@@ -75,7 +82,7 @@ impl Gfx {
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
-            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, dark: false, accent: rgba(0x0A84FF, 1.0), style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false) })
+            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, accent: rgba(0x0A84FF, 1.0), style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -83,13 +90,15 @@ impl Gfx {
     pub fn enable_glass(&mut self, on: bool) {
         if !on || !crate::sys::transparency() { self.comp = None; return; }
         if self.comp.is_some() { return; }
-        let mk = || -> Result<_> {
-            let q = unsafe {
-                CreateDispatcherQueueController(DispatcherQueueOptions {
-                    dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE,
-                })?
-            };
-            Ok((Compositor::new()?, q))
+        let mut mk = || -> Result<_> {
+            if self.queue.is_none() {
+                self.queue = Some(unsafe {
+                    CreateDispatcherQueueController(DispatcherQueueOptions {
+                        dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE,
+                    })?
+                });
+            }
+            Compositor::new()
         };
         match mk() {
             Ok(c) => self.comp = Some(c),
@@ -115,11 +124,16 @@ impl Gfx {
     /// 面板里字多，再通透的风格也要保证能看清
     pub fn panel(&self) -> (u8, f32) {
         use crate::config::*;
-        // 浅色面板压在深色内容上容易发灰，需要更厚的底色
-        let low = if self.dark { 0.60 } else { 0.80 };
-        match self.style { LIQUID => (LIQUID, self.alpha.max(low)), SOLID => (SOLID, self.alpha), _ => (FROST, self.alpha.max(low)) }
+        // 只托住最低限度，其余完全跟随设置，才看得出材质的区别
+        let low = |d: f32, l: f32| self.alpha.max(if self.dark { d } else { l });
+        match self.style { LIQUID => (LIQUID, low(0.26, 0.34)), SOLID => (SOLID, self.alpha), CLEAR => (CLEAR, low(0.42, 0.55)), _ => (FROST, low(0.45, 0.58)) }
     }
-    pub fn card(&self) -> C { if self.dark { rgba(0xFFFFFF, 0.10) } else { rgba(0xFFFFFF, 0.55) } }
+    fn now(&self) -> u8 { match self.look.get() { 255 => self.style, k => k } }
+    /// 面板里的卡片：液态、透明材质下更薄，让背景透得出来
+    pub fn card(&self) -> C {
+        let thin = matches!(self.now(), crate::config::LIQUID | crate::config::CLEAR);
+        if self.dark { rgba(0xFFFFFF, if thin { 0.12 } else { 0.10 }) } else { rgba(0xFFFFFF, if thin { 0.36 } else { 0.55 }) }
+    }
     /// 控件凹槽：滑轨、分段、输入框
     pub fn track(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.15) } else { rgba(0x000000, 0.085) } }
     /// 白色滑块
@@ -130,10 +144,10 @@ impl Gfx {
     }
     pub fn on_knob(&self) -> C { rgba(0x1C1C1E, 1.0) }
     /// 液态玻璃的控件更圆
-    pub fn soft(&self, r: f32) -> f32 { if self.style == crate::config::LIQUID { r * 1.45 } else { r } }
+    pub fn soft(&self, r: f32) -> f32 { if self.now() == crate::config::LIQUID { r * 1.45 } else { r } }
     /// 自上而下淡出，让透明顶栏的文字在花哨壁纸上仍清楚
-    pub fn fade(&self, r: R, c: C) {
-        for i in 0..8 { self.fill(R::new(r.x, r.y + r.h * i as f32 / 8.0, r.w, r.h / 8.0), 0.0, C { a: c.a * (1.0 - (i as f32 + 0.5) / 8.0), ..c }); }
+    pub fn fade(&self, r: R, c: C, up: bool) {
+        for i in 0..8 { self.fill(R::new(r.x, r.y + r.h * i as f32 / 8.0, r.w, r.h / 8.0), 0.0, C { a: c.a * (if up { i as f32 + 0.5 } else { 7.5 - i as f32 }) / 8.0, ..c }); }
     }
     pub fn hover(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.08) } }
     pub fn line(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.10) } }
@@ -204,6 +218,8 @@ impl Gfx {
     }
     pub fn text(&self, s: &str, r: R, size: f32, bold: bool, al: Al, c: C) {
         if self.dry.get() || s.is_empty() { return; }
+        #[cfg(feature = "shot")]
+        { let n = self.width(s, size, bold); if n > r.w + 0.5 { CUT.lock().unwrap().insert(format!("{s} ({n:.0} > {:.0})", r.w)); } }
         let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, al) else { return };
         let u: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.rt.DrawText(&u, &f, &r.d2(), self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL) }
@@ -268,7 +284,8 @@ impl Gfx {
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
         let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
-        if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
+        // 真玻璃自己会折射
+        if self.dry.get() || r.w < 8.0 || r.h < 8.0 || crate::lens::on() { return; }
         let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
         let (pw, ph) = ((r.w * s).ceil() as i32 + 1, (r.h * s).ceil() as i32 + 1);
         let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
@@ -357,7 +374,7 @@ fn vivid(c: &Compositor) -> Result<CompositionBrush> {
     match mk() { Ok(b) => Ok(b), Err(e) => { crate::config::log(&format!("增强饱和度不可用: {e}")); back.cast() } }
 }
 
-struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
+struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 真·液态玻璃：画布与画刷；当前是否在用 */ pane: Option<(crate::lens::Pane, CompositionBrush)>, live: std::cell::Cell<bool>, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
 
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
 pub struct Surface {
@@ -372,15 +389,21 @@ pub struct Surface {
     glass: Option<Glass>,
     /// 普通窗口不置顶
     top: std::cell::Cell<bool>,
+    /// 材质是液态玻璃：打开了「真正的液态玻璃」时用显卡折射代替系统模糊
+    pub liquid: std::cell::Cell<bool>,
     #[cfg(feature = "shot")]
     last: std::cell::Cell<(R, f32, f32)>,
+    #[cfg(feature = "shot")]
+    kin: RefCell<Vec<(R, f32)>>,
     pub shown: std::cell::Cell<bool>,
 }
 
 impl Surface {
-    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale) }
+    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true) }
+    /// 设置窗口用：别的玻璃要能折射到它，所以不从捕获中排除，自己也只用系统模糊
+    pub fn plain(g: &Gfx, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(Some(g), class, true, scale, false) }
     /// 不带毛玻璃的表面
-    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale) }
+    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, true) }
     /// 鼠标穿透（只用于装饰性叠加层）
     pub fn pass(&self) { unsafe { SetWindowLongW(self.hwnd, GWL_EXSTYLE, GetWindowLongW(self.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as i32); } }
     /// 改为普通窗口（设置窗口用），不再置顶
@@ -401,21 +424,24 @@ impl Surface {
         (self.x, self.y) = (x, y);
         for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); } }
     }
-    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> {
+    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, lens: bool) -> Result<Surface> {
+        let lens = lens && crate::lens::on();
         unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
-            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|(c, _)| Self::make_glass(c, hi).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale)).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
             let hwnd = CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
             let on: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+            // 玻璃折射的画面里不能有我们自己
+            if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) { crate::config::log(&format!("无法从捕获中排除: {e}")); } } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, top: std::cell::Cell::new(true), #[cfg(feature = "shot")] last: Default::default(), shown: std::cell::Cell::new(false) })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, top: std::cell::Cell::new(true), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false) })
         }
     }
 
-    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE) -> Result<Glass> {
+    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE, lens: Option<f32>) -> Result<Glass> {
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
         let on: i32 = 1;
@@ -430,7 +456,17 @@ impl Surface {
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
+        let pane = lens.and_then(crate::lens::Pane::new).and_then(|p| {
+            let mk = || -> Result<CompositionBrush> {
+                let b = c.CreateSurfaceBrushWithSurface(&c.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&p.chain)?)?;
+                b.SetStretch(CompositionStretch::None)?;
+                b.SetHorizontalAlignmentRatio(0.0)?;
+                b.SetVerticalAlignmentRatio(0.0)?;
+                b.cast()
+            };
+            match mk() { Ok(b) => Some((p, b)), Err(e) => { crate::config::log(&format!("液态玻璃画刷: {e}")); None } }
+        });
+        Ok(Glass { pane, live: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -451,6 +487,7 @@ impl Surface {
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
             if let Some(gl) = &self.glass {
                 let _ = SetWindowPos(gl.hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+                if let Some((p, _)) = &gl.pane { p.place(x, y, w, h); }
             }
         }
     }
@@ -461,8 +498,9 @@ impl Surface {
         #[cfg(feature = "shot")]
         self.last.set((r.unwrap_or_default(), rad, op));
         let Some(gl) = &self.glass else { return };
-        if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
         let s = self.scale;
+        let op = self.lens(gl, r.map(|r| (r, rad)).as_slice(), op);
+        if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
         let r = r.unwrap_or_default();
         let v = Vector2 { X: rad * s, Y: rad * s };
         let c = &gl.clip;
@@ -476,10 +514,27 @@ impl Surface {
         let _ = c.SetBottomRightRadius(v);
     }
 
+    /// 真玻璃开着时把形状交给它，并在两种画刷之间切换；返回图层应有的不透明度
+    fn lens(&self, gl: &Glass, v: &[(R, f32)], op: f32) -> f32 {
+        let Some((p, b)) = &gl.pane else { return op };
+        let (live, s) = (self.liquid.get(), self.scale);
+        p.shapes(if live { v.iter().map(|(r, k)| ([r.x * s, r.y * s, r.w * s, r.h * s], k * s)).collect() } else { vec![] }, op);
+        if gl.live.replace(live) != live {
+            let b = if live { b } else { &gl.brush };
+            let _ = gl.visual.SetBrush(b);
+            for (x, _) in gl.cards.borrow().iter() { let _ = x.SetBrush(b); }
+        }
+        if live { 1.0 } else { op }
+    }
+
     /// 多块互相分离的玻璃：底层透明，每块是一个带圆角裁剪的子图层
     pub fn glass_cards(&self, v: &[(R, f32)], op: f32) {
+        #[cfg(feature = "shot")]
+        { *self.kin.borrow_mut() = v.to_vec(); self.last.set((R::default(), 0.0, op)); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
+        let op = self.lens(gl, v, op);
+        let brush = match &gl.pane { Some((_, b)) if self.liquid.get() => b, _ => &gl.brush };
         let clip = |k: &RectangleClip, r: R, rad: f32| -> Result<()> {
             k.SetLeft(r.x * s)?;
             k.SetTop(r.y * s)?;
@@ -501,7 +556,7 @@ impl Surface {
                 let m = gl.visual.Compositor()?;
                 let (x, k) = (m.CreateSpriteVisual()?, m.CreateRectangleClip()?);
                 x.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-                x.SetBrush(&gl.brush)?;
+                x.SetBrush(brush)?;
                 x.SetClip(&k)?;
                 kids.InsertAtTop(&x)?;
                 c.push((x, k));
@@ -535,6 +590,7 @@ impl Surface {
 
     pub fn show(&self, on: bool) {
         self.shown.set(on);
+        if let Some((p, _)) = self.glass.as_ref().and_then(|g| g.pane.as_ref()) { p.show(on); }
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
@@ -564,7 +620,29 @@ impl Surface {
         let _ = std::fs::write(path, o);
         let (r, rad, op) = self.last.get();
         let s = self.scale;
-        let _ = std::fs::write(path.with_extension("txt"), format!("{} {} {} {} {} {} {} {} {}", self.x, self.y, r.x * s, r.y * s, r.w * s, r.h * s, rad * s, op, self.shown.get() as u8));
+        let _ = std::fs::write(path.with_extension("txt"), format!("{} {} {} {} {} {} {} {} {}", self.x, self.y, r.x * s, r.y * s, r.w * s, r.h * s, rad * s, op, self.shown.get() as u8) + &self.kin.borrow().iter().map(|(r, k)| format!("\n{} {} {} {} {}", r.x * s, r.y * s, r.w * s, r.h * s, k * s)).collect::<String>());
+        let gp = path.with_extension("glass");
+        let _ = std::fs::remove_file(&gp);
+        if let Some((w, h, px)) = self.glass.as_ref().filter(|g| g.live.get()).and_then(|g| g.pane.as_ref()).and_then(|p| p.0.read()) {
+            let _ = std::fs::write(gp, [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat());
+        }
+    }
+
+    /// 自检用：本窗口所在区域的屏幕像素，只在内存里比较
+    #[cfg(feature = "shot")]
+    pub fn peek(&self) -> Vec<u8> {
+        unsafe {
+            let (sd, md) = (GetDC(None), CreateCompatibleDC(None));
+            let b = CreateCompatibleBitmap(sd, self.w, self.h);
+            let old = SelectObject(md, b.into());
+            let _ = BitBlt(md, 0, 0, self.w, self.h, Some(sd), self.x, self.y, SRCCOPY | CAPTUREBLT);
+            SelectObject(md, old);
+            let v = dib_bits(b).map(|x| x.2.to_vec()).unwrap_or_default();
+            let _ = DeleteObject(b.into());
+            let _ = DeleteDC(md);
+            ReleaseDC(None, sd);
+            v
+        }
     }
 
     /// 自检用：截取屏幕上本窗口所在的区域

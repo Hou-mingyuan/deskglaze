@@ -54,7 +54,7 @@ impl App {
         let rad = self.pop_rad(&p.kind);
         self.cards.borrow_mut().clear();
         let sh = (self.screen.bottom - self.screen.top) as f32 / self.scale;
-        let room = sh - self.cfg.bar_total() - if self.cfg.autohide { 0.0 } else { self.dock.reserve(&self.cfg) } - 18.0;
+        let room = sh - self.cfg.bar_top() - self.floor(true) - 18.0;
         // 玻璃只铺到可视区内
         let card = |r: R, rad: f32, lo: f32, hi: f32| {
             if dry { return; }

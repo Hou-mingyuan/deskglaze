@@ -113,8 +113,8 @@ pub struct Plugin {
     pub dir: PathBuf,
     pub fields: Vec<Field>,
     color: Option<u32>,
-    /// 灵动岛是否提示音量 / 充电变化
-    pub hints: (bool, bool),
+    /// 灵动岛打开了哪些功能：清单里的 flash_名称=1
+    pub feats: Vec<String>,
     pub name: String,
     pub desc: String,
     icon: u32,
@@ -144,7 +144,7 @@ pub struct Plugin {
 
 impl Plugin {
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, hints: (true, true), dir, ..Default::default() };
+        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, feats: vec!["volume".into(), "power".into()], dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 20 { p.fields.extend(field(v)); } }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
@@ -165,8 +165,7 @@ impl Plugin {
                 "sub" => p.sub_t = v.into(),
                 "value" => p.value = v.into(),
                 "color" => p.color = hex(v),
-                "flash_volume" => p.hints.0 = v == "1",
-                "flash_power" => p.hints.1 = v == "1",
+                _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
                 "anim" => p.anim = v == "bars" || v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
@@ -185,7 +184,7 @@ impl Plugin {
         p
     }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
-    fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
+    pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();
@@ -398,6 +397,14 @@ fn decode(b: &[u8]) -> String {
         MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut w));
         String::from_utf16_lossy(&w)
     }
+}
+
+/// 处理器、内存占用（%），给控制中心用
+pub fn load() -> (u32, u32) {
+    static S: Mutex<Option<Sampler>> = Mutex::new(None);
+    let mut s = S.lock().unwrap();
+    let s = s.get_or_insert_with(Default::default);
+    (s.cpu(), s.var("mem").and_then(|m| m.parse().ok()).unwrap_or(0))
 }
 
 // ---------- 宿主 ----------

@@ -1,5 +1,6 @@
 //! Dock：放大动画、运行指示、进度 / 角标、拖拽排序、自动隐藏
 use crate::app::*;
+use crate::bar::Hit;
 use crate::config::{Opts, Pin, CLEAR};
 use crate::gfx::*;
 use crate::popup::*;
@@ -15,7 +16,7 @@ pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String }
 impl Item {
     /// 图标缓存键：自定义图标换了文件就换键
-    fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
+    pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
 }
 
 pub struct Drag { pub key: String, start: (f32, f32), pos: (f32, f32), on: bool }
@@ -45,6 +46,8 @@ pub struct Dock {
     pub armed: bool,
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     wheel: Instant,
+    /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
+    pos: u8,
 }
 
 const PAD: f32 = 7.0;
@@ -60,7 +63,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(),
+            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -98,10 +101,16 @@ impl Dock {
     pub fn cursor_over(&self) -> bool {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
-        let s = &self.surf;
-        let y = s.y + (self.plate.y.min(s.h as f32 / s.scale - 8.0) * s.scale) as i32;
-        p.x >= s.x && p.x < s.x + s.w && p.y >= y && p.y <= s.y + s.h
+        let (w, h) = self.dim();
+        let (x, y) = self.pt(p.x - self.surf.x, p.y - self.surf.y);
+        x >= 0.0 && x < w && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
     }
+    /// (沿边长度, 厚度)，逻辑像素
+    fn dim(&self) -> (f32, f32) { let (w, h) = (self.surf.w as f32 / self.surf.scale, self.surf.h as f32 / self.surf.scale); if self.pos == 0 { (w, h) } else { (h, w) } }
+    /// 窗口内的物理坐标 → 内部坐标
+    pub fn pt(&self, x: i32, y: i32) -> (f32, f32) { let (x, y) = self.surf.to_logical(x, y); match self.pos { 0 => (x, y), 1 => (y, self.dim().1 - x), _ => (y, x) } }
+    /// 内部坐标的矩形 → 窗口内的逻辑坐标
+    fn out(pos: u8, h: f32, r: R) -> R { match pos { 0 => r, 1 => R::new(h - r.y - r.h, r.x, r.h, r.w), _ => R::new(r.y, r.x, r.h, r.w) } }
 }
 
 /// 鼠标附近按余弦放大；返回每项宽度倍率。纯函数，便于测试
@@ -165,13 +174,19 @@ impl App {
         if !self.cfg.show_running { self.dock.others = std::mem::take(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
-        if self.prefs_mut().is_some() { v.push(mk(K::Prefs, "Dock 设置", "#prefs")); }
+        if self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
         let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
             self.dock.bin_full = tasks::bin_full();
             v.push(mk(K::Bin, "回收站", "#bin"));
+        }
+        // 单独设过图标的；其次是图标文件夹里同名的图片
+        for i in v.iter_mut().filter(|i| i.k == K::App && i.icon.is_empty()) {
+            let exe = if i.exe.is_empty() { &i.target } else { &i.exe };
+            let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
         let live: Vec<String> = v.iter().map(|i| i.icon_key().into_owned()).collect();
         self.dock.items = v;
@@ -181,8 +196,12 @@ impl App {
     }
 
     pub fn layout_dock(&mut self) {
+        if self.cfg.has("tasks") { self.draw_bar(); }
         let mut c = self.cfg.o;
-        let sw = (self.screen.right - self.screen.left) as f32 / self.scale;
+        self.dock.pos = c.dock_pos;
+        if !c.dock { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
+        // 沿着哪条边、从哪里开始、有多长
+        let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
         let width = |c: &Opts, d: &Dock| (d.base(c) + extra(c) + 2.0 * PAD + 40.0).max(260.0);
         // 太多图标时自动缩小，避免超出屏幕
@@ -192,27 +211,48 @@ impl App {
         let c = &c;
         let rest = Dock::rest(self.dock.base(c), c, sw);
         let w = width(c, &self.dock).max(rest + 24.0);
-        let h = c.icon * if c.magnify { c.mag_scale } else { 1.0 } + PAD + FOOT + c.dock_h + c.margin + 44.0;
-        let (pw, ph) = ((w.min(sw) * self.scale).round() as i32, (h * self.scale).round() as i32);
+        // 名称气泡在底边时占高度，在两侧时占宽度
+        let tip = if c.dock_pos == 0 { 44.0 } else if c.labels { 250.0 } else { 20.0 };
+        let h = c.icon * if c.magnify { c.mag_scale } else { 1.0 } + PAD + FOOT + c.dock_h + c.margin + tip;
+        let s = self.scale;
+        let (pw, ph, len) = ((w.min(sw) * s).round() as i32, (h * s).round() as i32, (sw * s).round() as i32);
         // 底板在窗口内居中；靠边对齐时窗口可以略微伸出屏幕
-        let side = ((pw as f32 / self.scale - rest) / 2.0 - c.margin.max(4.0)) * self.scale;
-        let x = match c.align { 0 => self.screen.left - side as i32, 2 => self.screen.right - pw + side as i32, _ => self.screen.left + (self.screen.right - self.screen.left - pw) / 2 };
-        self.dock.surf.place(x, self.screen.bottom - ph, pw, ph);
+        let side = (((pw as f32 / s - rest) / 2.0 - c.margin.max(4.0)) * s) as i32;
+        let a = (a0 * s).round() as i32 + match c.align { 0 => -side, 2 => len - pw + side, _ => (len - pw) / 2 };
+        let q = self.screen;
+        let low = q.bottom - (c.bar_bot() * s).round() as i32;
+        let at = |t: i32| match c.dock_pos { 0 => (q.left + a, low - t, pw, t), 1 => (q.left, q.top + a, t, pw), _ => (q.right - t, q.top + a, t, pw) };
+        let (x, y, w, h) = at(ph);
+        self.dock.surf.place(x, y, w, h);
         if c.autohide {
-            let hpx = 3;
-            self.dock.sensor.place(x, self.screen.bottom - hpx, pw, hpx);
-            self.dock.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 10.0), 0.0, rgba(0, 0.02)));
+            let (x, y, w, h) = at(3);
+            self.dock.sensor.place(x, y, w, h);
+            self.dock.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
         } else if self.dock.sensor.shown.get() { self.dock.sensor.show(false); }
         self.dock.dirty = true;
+    }
+
+    /// Dock 所在边的可用范围：(起点, 长度)
+    fn dock_span(&self) -> (f32, f32) {
+        let (w, h) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+        if self.cfg.dock_pos == 0 { (0.0, w) } else { (self.cfg.bar_top(), h - self.cfg.bar_total()) }
     }
 
     pub fn draw_dock(&mut self) {
         self.dock.dirty = false;
         if self.full { return; }
+        if !self.cfg.dock {
+            for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
+            return;
+        }
         let mut c = self.cfg.o;
         c.icon = self.dock.icon;
         let s = self.scale;
-        let (w, h) = (self.dock.surf.w as f32 / s, self.dock.surf.h as f32 / s);
+        let (w, h) = self.dock.dim();
+        let pos = c.dock_pos;
+        let out = move |r: R| Dock::out(pos, h, r);
+        let (a0, span) = self.dock_span();
+        let from = (if pos == 0 { self.screen.left - self.dock.surf.x } else { self.screen.top - self.dock.surf.y }) as f32 / s + a0;
         let slide = self.dock.hide * (h + 4.0);
         let ph = Dock::plate_h(&c);
         let py = h - c.margin - ph + slide;
@@ -220,12 +260,14 @@ impl App {
         if let Some(m) = self.dock.mouse { self.dock.last_x = m.0; }
         let sizes: Vec<f32> = self.dock.items.iter().map(|i| Dock::size(i.k, &c)).collect();
         let base: f32 = sizes.iter().sum();
-        let left = (w - base) / 2.0;
+        let half = Dock::rest(base, &c, span) / 2.0;
+        // 底板拉长后图标也跟着靠边，而不是总在中间
+        let left = match c.align { 0 => w / 2.0 - half + PAD, 2 => w / 2.0 + half - PAD - base, _ => (w - base) / 2.0 };
         let mx = (self.dock.last_x - left).clamp(0.0, base);
         let (ks, off) = magnify(&sizes, mx, self.dock.amp, c.mag_scale, c.icon * 2.8);
         let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
         // 放大时不超出屏幕左右边缘
-        let (lo, hi) = ((self.screen.left - self.dock.surf.x) as f32 / s + PAD + 2.0, (self.screen.right - self.dock.surf.x) as f32 / s - PAD - 2.0);
+        let (lo, hi) = (from + PAD + 2.0, from + span - PAD - 2.0);
         let mut x = (left + off).min(hi - total).max(lo);
         let x0 = x;
         let mut rects = vec![];
@@ -237,20 +279,22 @@ impl App {
             }
             x += cw;
         }
-        let half = Dock::rest(base, &c, (self.screen.right - self.screen.left) as f32 / s) / 2.0;
         let (pl, pr) = ((x0 - PAD).min(w / 2.0 - half), (x + PAD).max(w / 2.0 + half));
         let plate = R::new(pl, py, pr - pl, ph);
         self.dock.rects = rects.clone();
         self.dock.plate = plate;
         let rad = ph * c.radius;
-        self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(plate), rad, c.blur);
+        self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
+        self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(plate)), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * s).ceil().max(64.0) as i32;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
-            K::Bin => { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }
+            K::Bin => self.builtin(if self.dock.bin_full { "#bin1" } else { "#bin" }).or_else(|| { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }),
+            K::Apps => self.builtin("#apps"),
+            K::Prefs => self.builtin("#prefs"),
             _ => None,
         }).collect();
         if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) {
@@ -263,13 +307,14 @@ impl App {
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         surf.draw(&self.g, |g| {
             if slide > h { return; }
-            g.origin.set(Some((ox, oy, s)));
-            g.plate(plate, rad, (c.style, c.alpha));
+            // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
+            if pos == 0 { g.origin.set(Some((ox, oy, s))); }
+            g.plate(out(plate), rad, (c.style, c.alpha));
             g.origin.set(None);
             for (i, it) in items.iter().enumerate() {
                 let mut r = rects[i];
                 if it.k == K::Sep {
-                    g.fill(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, ph - 18.0), 0.0, g.line());
+                    g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, ph - 18.0)), 0.0, g.line());
                     continue;
                 }
                 if let Some(t) = bounce.get(&it.key) {
@@ -282,7 +327,10 @@ impl App {
                     r.y = (d.pos.1 - r.h / 2.0).max(0.0);
                     op = 0.75;
                 }
-                if it.k == K::Apps { apps_icon(g, r); }
+                let cx = r.x + r.w / 2.0;
+                let r = out(r);
+                if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
+                else if it.k == K::Apps { apps_icon(g, r); }
                 else if it.k == K::Prefs { prefs_icon(g, r); }
                 else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref())); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
@@ -295,9 +343,8 @@ impl App {
                 // 运行指示点；前台应用更醒目
                 if !it.wins.is_empty() || it.k == K::Prefs {
                     let on = it.wins.contains(&fg_win);
-                    let cx = r.x + r.w / 2.0;
-                    let y = py + ph - c.dock_h / 2.0 - 4.6;
-                    g.circle(cx, y, if on { 2.2 } else { 1.9 }, if on { g.fg() } else { g.fg2() });
+                    let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
+                    g.circle(q.x, q.y, if on { 2.2 } else { 1.9 }, if on { g.fg() } else { g.fg2() });
                 }
                 // 进度条
                 let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
@@ -328,9 +375,14 @@ impl App {
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };
             if let Some((i, t)) = tip {
-                let tw = g.width(&t, 13.0, false).min(300.0);
-                let cx = (rects[i].x + rects[i].w / 2.0).clamp(tw / 2.0 + 16.0, w - tw / 2.0 - 16.0);
-                let b = R::new(cx - tw / 2.0 - 11.0, (rects[i].y - 36.0).max(2.0), tw + 22.0, 26.0);
+                let tw = g.width(&t, 13.0, false).min(if pos == 0 { 300.0 } else { 200.0 });
+                let cx = (rects[i].x + rects[i].w / 2.0).clamp(tw / 2.0 + 16.0, (w - tw / 2.0 - 16.0).max(tw / 2.0 + 16.0));
+                let q = out(rects[i]);
+                let b = match pos {
+                    0 => R::new(cx - tw / 2.0 - 11.0, (rects[i].y - 36.0).max(2.0), tw + 22.0, 26.0),
+                    1 => R::new(q.x + q.w + 14.0, q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
+                    _ => R::new((q.x - 36.0 - tw).max(2.0), q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
+                };
                 let q = g.soft(8.0).min(13.0);
                 g.fill(b, q, if g.dark { rgba(0x323235, 0.96) } else { rgba(0xFAFAFC, 0.96) });
                 g.stroke(b.inset(0.5), q, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }, 0.8);
@@ -342,7 +394,7 @@ impl App {
     // ---------- 交互 ----------
 
     pub fn dock_move(&mut self, x: i32, y: i32) {
-        let p = self.dock.surf.to_logical(x, y);
+        let p = self.dock.pt(x, y);
         let was = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         self.dock.mouse = Some(p);
         self.dock.dirty = true;
@@ -363,7 +415,10 @@ impl App {
 
     pub fn hover_preview(&mut self) {
         if !self.cfg.previews { return; }
-        let i = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
+        let i = match &self.bar.hover {
+            Some(Hit::Task(k)) => self.dock.items.iter().position(|i| i.key == *k),
+            _ => self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)),
+        };
         if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
         let Some(i) = i else { return };
         let it = &self.dock.items[i];
@@ -376,9 +431,19 @@ impl App {
     /// Dock 第 i 项上方的弹出位置（屏幕逻辑坐标）
     pub fn above(&self, i: usize) -> At {
         let s = self.scale;
-        let x = (self.dock.surf.x - self.screen.left) as f32 / s + self.dock.center(i);
-        let icon = self.dock.icon * if self.cfg.magnify { self.cfg.mag_scale } else { 1.0 };
-        At::Above(x, icon + PAD + FOOT + self.cfg.dock_h / 2.0 + self.cfg.margin + 6.0)
+        // 从任务栏上打开，或者没有 Dock
+        let on_bar = matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Start));
+        if on_bar || !self.cfg.dock {
+            if self.dock.items[i].k == K::Apps { return self.start_at(); }
+            let r = self.bar.rect(&Hit::Task(self.dock.items[i].key.clone()));
+            return At::Mid(if r.w > 0.0 { r.x + r.w / 2.0 } else { (self.screen.right - self.screen.left) as f32 / s / 2.0 });
+        }
+        self.along(self.dock.center(i), 6.0 + self.dock.icon * if self.cfg.magnify { self.cfg.mag_scale } else { 1.0 } + PAD + FOOT + self.cfg.dock_h / 2.0 + self.cfg.margin)
+    }
+    /// Dock 上 x 处、离屏幕边缘 off 的弹出位置
+    fn along(&self, x: f32, off: f32) -> At {
+        let (dx, dy) = ((self.dock.surf.x - self.screen.left) as f32 / self.scale, (self.dock.surf.y - self.screen.top) as f32 / self.scale);
+        match self.dock.pos { 0 => At::Above(dx + x, off + self.cfg.bar_bot()), p => At::Beside(dy + x, off, p == 2) }
     }
 
     fn reorder(&mut self) {
@@ -400,7 +465,7 @@ impl App {
     }
 
     pub fn dock_down(&mut self, b: u8, x: i32, y: i32) {
-        let p = self.dock.surf.to_logical(x, y);
+        let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
@@ -413,7 +478,7 @@ impl App {
 
     pub fn dock_up(&mut self, b: u8, x: i32, y: i32) {
         unsafe { let _ = ReleaseCapture(); }
-        let p = self.dock.surf.to_logical(x, y);
+        let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
             if d.on {
                 if p.1 < self.dock.top() - 24.0 { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != d.key && i.target == q.target)); } else { self.save_pins(); }
@@ -426,8 +491,8 @@ impl App {
         let Some(i) = self.dock.at(p.0, p.1) else {
             // 空白处右键：Dock 自身的菜单
             if b == 1 && self.dock.plate.has(p.0, p.1) {
-                let x = (self.dock.surf.x - self.screen.left) as f32 / self.scale + p.0;
-                self.open(Kind::Menu(self.dock_self_menu()), At::Above(x, self.dock.reserve(&self.cfg)));
+                let at = self.along(p.0, self.dock.reserve(&self.cfg));
+                self.open(Kind::Menu(self.dock_self_menu()), at);
             }
             return;
         };
@@ -435,16 +500,17 @@ impl App {
         self.dock.armed = false;
         match b {
             1 => { let m = self.dock_menu(i); let at = self.above(i); self.open(Kind::Menu(m), at); }
-            2 => {
-                let it = self.dock.items[i].clone();
-                match self.cfg.middle {
-                    _ if it.k != K::App => {}
-                    0 => self.start_app(&it),
-                    1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { self.win_close(*h) },
-                    _ => {}
-                }
-            }
+            2 => self.dock_middle(i),
             _ => self.dock_click(i),
+        }
+    }
+    pub fn dock_middle(&mut self, i: usize) {
+        let it = self.dock.items[i].clone();
+        match self.cfg.middle {
+            _ if it.k != K::App => {}
+            0 => self.start_app(&it),
+            1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { self.win_close(*h) },
+            _ => {}
         }
     }
 
@@ -452,14 +518,25 @@ impl App {
         self.cfg.pins = self.dock.items.iter().filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: i.icon.clone() }).collect();
     }
 
-    /// 设置固定项的自定义图标；空字符串恢复默认
+    /// 设置自定义图标；空字符串恢复默认。key 是 Dock 条目、应用面板的目标，或 # 开头的内置图标
     pub fn set_icon(&mut self, key: &str, file: String) {
-        let Some(i) = self.dock.items.iter_mut().find(|i| i.key == key && i.pinned) else { return };
-        i.icon = file;
-        self.save_pins();
-        self.cfg.save();
-        self.sync_dock();
+        let old = self.cfg.clone();
+        // Dock 与应用面板用不同的标识指同一个应用，一起改
+        let mut keys = vec![key.to_string()];
+        if !key.starts_with('#') {
+            if key.starts_with(crate::launcher::PREFIX) { keys.push(tasks::target_key(key)); }
+            let name = self.dock.items.iter().find(|i| keys.contains(&i.key)).map(|i| i.name.clone());
+            if let Some(n) = name { keys.extend(APPS.lock().unwrap().iter().filter(|a| a.name == n).map(|a| a.target.clone())); }
+            for p in self.cfg.pins.iter_mut() { if self.dock.items.iter().any(|i| i.target == p.target && keys.contains(&i.key)) { p.icon.clear(); } }
+        }
+        keys.sort();
+        keys.dedup();
+        for k in &keys { self.cfg.set_image(k, &file); }
+        self.icons.forget(&file);
+        self.apply(&old);
     }
+    /// 内置图标：有自定义图片就用它
+    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).and_then(|f| self.icons.custom(f)) }
 
     /// 滚轮在同一应用的窗口间切换
     pub fn dock_wheel(&mut self, d: i32) {
@@ -507,13 +584,22 @@ impl App {
     pub fn spot(&self, h: isize) -> crate::fx::Spot {
         let s = self.scale;
         let i = self.dock.items.iter().position(|i| i.wins.contains(&h));
+        if !self.cfg.dock {
+            // 只有任务栏：收进任务图标；没放任务图标时收到栏的中间
+            let b = &self.bar.surf;
+            let r = i.map(|i| self.bar.rect(&Hit::Task(self.dock.items[i].key.clone()))).unwrap_or_default();
+            let x = if r.w > 0.0 { b.x as f32 + (r.x + r.w / 2.0) * s } else { b.x as f32 + b.w as f32 / 2.0 };
+            let y = if self.cfg.low() { b.y as f32 + b.h as f32 / 2.0 } else { self.screen.bottom as f32 };
+            return crate::fx::Spot { x, y, w: 30.0 * s };
+        }
         let r = i.and_then(|i| self.dock.rects.get(i)).copied().unwrap_or(R::new(self.dock.plate.x + self.dock.plate.w / 2.0 - 20.0, self.dock.plate.y, 40.0, self.dock.plate.h));
-        let y = if self.dock.hide > 0.5 { self.screen.bottom as f32 } else { self.dock.surf.y as f32 + (r.y + r.h / 2.0) * s };
-        crate::fx::Spot { x: self.dock.surf.x as f32 + (r.x + r.w / 2.0) * s, y, w: r.w * s * 0.8 }
+        let q = Dock::out(self.dock.pos, self.dock.dim().1, r);
+        let y = if self.dock.hide > 0.5 && self.dock.pos == 0 { self.screen.bottom as f32 } else { self.dock.surf.y as f32 + (q.y + q.h / 2.0) * s };
+        crate::fx::Spot { x: self.dock.surf.x as f32 + (q.x + q.w / 2.0) * s, y, w: r.w * s * 0.8 }
     }
 
-    pub fn dock_drop(&mut self, files: Vec<String>, x: i32) {
-        let x = x as f32 / self.scale;
+    pub fn dock_drop(&mut self, files: Vec<String>, x: i32, y: i32) {
+        let x = self.dock.pt(x, y).0;
         let g = self.dock.gap / 2.0;
         let i = self.dock.rects.iter().position(|r| x >= r.x - g && x < r.x + r.w + g);
         self.dock.mouse = None;
@@ -573,14 +659,28 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     }
 }
 
-fn prefs_icon(g: &Gfx, r: R) {
+/// DeskGlaze 的标志：渐变底上一块玻璃和三个圆角图标，与系统的灰色齿轮区分开
+pub fn prefs_icon(g: &Gfx, r: R) {
     let q = r.inset(r.w * 0.05);
-    g.fill(q, q.w * 0.23, rgba(0x8E8E93, 1.0));
-    g.fill(R::new(q.x, q.y, q.w, q.h * 0.5), q.w * 0.23, rgba(0xFFFFFF, 0.14));
-    g.glyph(0xE713, q, q.h * 0.62, rgba(0xFFFFFF, 1.0));
+    let rad = q.w * 0.23;
+    let n = 14;
+    let mix = |t: f32| { let f = |a: f32, b: f32| a + (b - a) * t; C { r: f(0.27, 0.49), g: f(0.75, 0.30), b: f(0.98, 0.96), a: 1.0 } };
+    // 逐条画出上下渐变，每条都是完整圆角方块的一段
+    for i in 0..n {
+        let h = q.h / n as f32;
+        g.clip(Some(R::new(q.x, q.y + h * i as f32, q.w, h + 0.5)));
+        g.fill(q, rad, mix(i as f32 / (n - 1) as f32));
+        g.clip(None);
+    }
+    let u = q.w / 100.0;
+    let p = R::new(q.x + 14.0 * u, q.y + 47.0 * u, 72.0 * u, 34.0 * u);
+    g.fill(p, 11.0 * u, rgba(0xFFFFFF, 0.36));
+    g.stroke(p.inset(0.4), 11.0 * u, rgba(0xFFFFFF, 0.85), (1.6 * u).max(0.6));
+    for i in 0..3 { g.fill(R::new(p.x + (7.0 + i as f32 * 20.5) * u, p.y + 8.0 * u, 17.0 * u, 17.0 * u), 5.0 * u, rgba(0xFFFFFF, 1.0)); }
+    g.fill(R::new(q.x + 14.0 * u, q.y + 20.0 * u, 72.0 * u, 11.0 * u), 5.5 * u, rgba(0xFFFFFF, 0.55));
 }
 
-fn apps_icon(g: &Gfx, r: R) {
+pub fn apps_icon(g: &Gfx, r: R) {
     let q = r.inset(r.w * 0.06);
     g.fill(q, q.w * 0.23, rgba(0xDADDE3, 1.0));
     g.fill(R::new(q.x, q.y, q.w, q.h * 0.5), q.w * 0.23, rgba(0xF1F3F6, 0.7));

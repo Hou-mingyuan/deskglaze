@@ -13,6 +13,8 @@ mod helper;
 mod island;
 mod jump;
 mod launcher;
+mod layout;
+mod lens;
 mod media;
 mod migrate;
 mod notify;
@@ -61,6 +63,8 @@ pub const NOTE_WALL: usize = 13;
 pub const NOTE_ADMIN: usize = 14;
 pub const NOTE_NET: usize = 15;
 pub const NOTE_APPS: usize = 16;
+pub const NOTE_LENS: usize = 17;
+pub const NOTE_CLIP: usize = 18;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -170,6 +174,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
+        WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
         WM_SETTINGCHANGE => {
             if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
@@ -190,6 +195,7 @@ fn shutdown_clean() {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     drop(a);
+    lens::set(false, HWND::default());
     fx::stop();
     tray::stop();
     taskbar::restore(false);

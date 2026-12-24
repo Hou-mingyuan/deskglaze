@@ -189,6 +189,19 @@ pub fn shell_icon(target: &str, size: i32) -> Option<Pixels> {
     }
 }
 
+/// 应用自己没有图标，系统给的是「空白文档」或通用窗口图标
+pub fn generic(target: &str) -> bool {
+    unsafe {
+        let stock = |id| { let mut i = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() }; SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut i).ok().map(|_| i.iSysImageIndex) };
+        let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(target), None) else { return false };
+        let Ok(id) = SHGetIDListFromObject(&it) else { return false };
+        let mut f = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(PCWSTR(id as _), Default::default(), Some(&mut f), size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX) != 0;
+        CoTaskMemFree(Some(id as _));
+        ok && [SIID_DOCNOASSOC, SIID_APPLICATION].into_iter().filter_map(stock).any(|i| i == f.iIcon)
+    }
+}
+
 pub fn is_image(p: &str) -> bool {
     let l = p.to_lowercase();
     [".png", ".jpg", ".jpeg", ".bmp", ".webp"].iter().any(|e| l.ends_with(e))
@@ -311,6 +324,28 @@ fn appsfolder_exe(t: &str) -> Option<String> {
 
 // ---------- 启动 ----------
 
+/// 把文件放进剪贴板，可在资源管理器里粘贴
+pub fn copy_files(v: &[String]) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let mut w: Vec<u16> = v.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
+    w.push(0);
+    let head = size_of::<DROPFILES>();
+    unsafe {
+        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, head + w.len() * 2) else { return };
+        let p = GlobalLock(m) as *mut u8;
+        if p.is_null() { return; }
+        std::ptr::write_unaligned(p as *mut DROPFILES, DROPFILES { pFiles: head as u32, fWide: true.into(), ..Default::default() });
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(head), w.len() * 2);
+        let _ = GlobalUnlock(m);
+        if OpenClipboard(None).is_err() { return; }
+        let _ = EmptyClipboard();
+        // 15 = CF_HDROP；成功后内存归系统
+        let _ = SetClipboardData(15, Some(HANDLE(m.0)));
+        let _ = CloseClipboard();
+    }
+}
+
 /// 剪贴板里的文字（第一行）
 pub fn clip_text() -> String {
     use windows::Win32::System::{DataExchange::*, Memory::*};
@@ -381,6 +416,11 @@ pub fn keys(ks: &[VIRTUAL_KEY]) {
 }
 
 /// 开始菜单全部应用，已标好分类
+/// 带盘符的路径且文件已不在。「::{…}」是资源管理器、控制面板这类系统入口，不是路径
+pub fn gone(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !std::path::Path::new(p).exists()
+}
 pub fn all_apps() -> Vec<crate::launcher::Item> {
     let mut v = vec![];
     unsafe {
@@ -398,7 +438,7 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
             let (path, args) = (prop(&PKEY_Link_TargetParsingPath), prop(&PKEY_Link_Arguments));
             let mut i = crate::launcher::Item::new(&n, &id, &path, &args);
             // 程序已经删掉、只剩快捷方式的失效入口
-            if path.as_bytes().get(1) == Some(&b':') && !std::path::Path::new(&path).exists() { i.tier = 2; }
+            if gone(&path) { i.tier = 2; }
             v.push((i, path, args));
         }
     }

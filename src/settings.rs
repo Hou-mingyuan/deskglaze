@@ -15,8 +15,8 @@ const W: f32 = 520.0;
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
-const TABS: [(&str, u32, u32); 7] = [("风格", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("面板", 0xE71D, 0xFF9F0A), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
-const PLUG: usize = 6;
+const TABS: [(&str, u32, u32); 10] = [("风格", 0xE790, 0xBF5AF2), ("布局", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("面板", 0xE71D, 0xFF9F0A), ("图标", 0xEB9F, 0xFF375F), ("控制中心", 0xE9E9, 0x64748B), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
+pub const PLUG: usize = 9;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm", "yyyy-MM-dd HH:mm", "M/d ddd tth:mm"];
 const APP_KEYS: [(&str, &str); 4] = [("关闭", ""), ("Alt+空格", "alt+space"), ("Ctrl+`", "ctrl+`"), ("Ctrl+Alt+空格", "ctrl+alt+space")];
@@ -149,6 +149,17 @@ impl Rows<'_> {
         }
         self.y += 38.0;
     }
+    /// 图标预览 + 更换 / 恢复
+    fn icon(&mut self, name: &str, key: &str, set: bool, draw: impl Fn(&Gfx, R)) {
+        self.row();
+        let g = self.g;
+        if self.y < self.bot && self.y + 44.0 > self.top && !g.dry.get() { draw(g, R::new(Self::X, self.y + 6.0, 32.0, 32.0)); }
+        g.text(name, R::new(Self::X + 44.0, self.y, 230.0, 44.0), 13.0, false, Al::L, g.fg());
+        let fg = g.fg();
+        self.btn(R::new(Self::R - 58.0, self.y + 9.0, 58.0, 26.0), "更换", fg, Act::PickIcon(key.into()));
+        if set { self.btn(R::new(Self::R - 122.0, self.y + 9.0, 58.0, 26.0), "恢复", fg, Act::ClearIcon(key.into())); }
+        self.y += 44.0;
+    }
     fn btn(&mut self, r: R, t: &str, c: C, a: Act) {
         let g = self.g;
         g.fill(r, r.h / 2.0, g.track());
@@ -189,7 +200,7 @@ impl App {
         let s = self.scale;
         let sh = (self.screen.bottom - self.screen.top) as f32 / s;
         // 绿色按钮只拉高，与 macOS 的系统设置一致
-        let full = sh - self.cfg.bar_total() - if self.cfg.autohide { 0.0 } else { self.dock.reserve(&self.cfg) } - 12.0;
+        let full = sh - self.cfg.bar_top() - self.floor(true) - 12.0;
         let h = if p.zoom { full } else { full.clamp(320.0, 620.0) };
         let rad = self.pop_rad(&p.kind);
         // 内容区近乎不透明，边栏透出玻璃
@@ -240,11 +251,14 @@ impl App {
         match (p.tab, page) {
             (_, Some(x)) => self.page_plug(&mut r, x, p),
             (0, _) => self.tab_style(&mut r),
-            (1, _) => self.tab_dock(&mut r),
-            (2, _) => self.tab_bar(&mut r),
-            (3, _) => self.tab_panel(&mut r),
-            (4, _) => self.tab_note(&mut r),
-            (5, _) => self.tab_sys(&mut r),
+            (1, _) => self.tab_layout(&mut r),
+            (2, _) => self.tab_dock(&mut r),
+            (3, _) => self.tab_bar(&mut r),
+            (4, _) => self.tab_panel(&mut r),
+            (5, _) => self.tab_icons(&mut r),
+            (6, _) => self.tab_control(&mut r),
+            (7, _) => self.tab_note(&mut r),
+            (8, _) => self.tab_sys(&mut r),
             _ => self.tab_plug(&mut r),
         }
         r.end();
@@ -279,8 +293,90 @@ impl App {
         r.head("Dock 材质");
         r.pick("材质", "style", &["毛玻璃", "液态玻璃", "透明", "纯色"]);
         r.slide("底色浓度", "alpha", pc);
+        r.switch("真正的液态玻璃", "显卡实时折射窗口后面的画面，更费电；截图与录屏里看不到 Dock 和面板", self.cfg.lens, Act::Toggle("lens"));
+        if self.cfg.lens && !self.cfg.any_liquid() { r.note("还没有地方使用液态玻璃：把上面的材质改为「液态玻璃」后生效"); }
+        else if self.cfg.lens && !crate::lens::on() { r.note("当前没有生效：显卡不支持，或系统关闭了「透明效果」"); }
         if self.cfg.needs_glass() { r.slide("模糊强度", "blur", pc); }
         if !sys::transparency() { r.note("系统已关闭「透明效果」，毛玻璃与液态玻璃会显示为接近不透明"); }
+    }
+
+    fn tab_layout(&self, r: &mut Rows) {
+        use crate::layout::LAYOUTS;
+        let g = r.g;
+        let cw = (W - 36.0 - 24.0) / 3.0;
+        for (i, p) in LAYOUTS.iter().enumerate() {
+            let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 12.0), r.y + 4.0 + (i / 3) as f32 * 142.0, cw, 132.0);
+            let b = R::new(q.x, q.y, cw, 92.0);
+            if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top { p.sample(g, b); }
+            // 裁剪区被小样改过，恢复
+            let on = p.on(&self.cfg);
+            g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
+            g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
+            if on || r.over(q) { g.stroke(b.inset(-2.5), 12.0, if on { g.accent } else { g.track() }, 2.4); }
+            r.hit(q, Act::Layout(i));
+        }
+        r.y += LAYOUTS.len().div_ceil(3) as f32 * 142.0 + 6.0;
+        if self.undo.is_some() { r.btns(vec![("恢复到换布局之前", g.accent, Act::Layout(usize::MAX))]); }
+        r.note("只改变位置、大小和应用面板样式，材质、颜色和固定的应用不变");
+        r.note("换好后可在 Dock、顶栏、面板页继续细调");
+    }
+
+    fn tab_icons(&self, r: &mut Rows) {
+        let g = r.g;
+        r.head("内置图标");
+        let bin = |t: &str| self.icons.get(t, t, 0, 96);
+        for (k, name) in [("#prefs", "DeskGlaze 设置"), ("#apps", "应用程序按钮、开始按钮"), ("#logo", "顶栏左上角标志"), ("#control", "控制中心"), ("#bell", "通知铃铛"), ("#bin", "回收站（空）"), ("#bin1", "回收站（有内容）")] {
+            let set = self.cfg.image(k).is_some();
+            let y = r.y;
+            r.icon(name, k, set, |g, q| {
+                if let Some(b) = self.builtin(k) { return g.image(&b, q, 1.0); }
+                match k {
+                    "#prefs" => crate::dock::prefs_icon(g, q),
+                    "#apps" => crate::dock::apps_icon(g, q),
+                    "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
+                    "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
+                    "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
+                    _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
+                }
+            });
+            debug_assert!(r.y > y);
+        }
+        r.head("Dock 上的应用");
+        for it in self.dock.items.iter().filter(|i| i.k == crate::dock::K::App) {
+            r.icon(&it.name, &it.key, !it.icon.is_empty(), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
+        }
+        r.note("其他应用：在应用面板里右键，选「更换图标」。支持 png、jpg、webp、ico 和 exe");
+        r.head("图标文件夹");
+        let fg = g.fg();
+        r.btns(vec![("打开图标文件夹", fg, Act::IconDir), ("重新载入", fg, Act::Reload), ("全部恢复默认", rgba(0xFF3B30, 1.0), Act::IconReset)]);
+        r.note(&format!("放入与应用同名的图片（如「微信.png」或「chrome.png」）即自动使用，已找到 {} 个", self.pack.len()));
+    }
+
+    fn tab_control(&self, r: &mut Rows) {
+        let g = r.g;
+        for (kind, t) in [(0u8, "方块（一行两个）"), (1, "整行"), (2, "小按钮（一行五个）")] {
+            r.head(t);
+            // 已显示的按当前顺序在前，未显示的在后
+            let all = (0..CTLS.len() as u8).filter(|i| CTLS[*i as usize].3 == kind);
+            let shown = self.cfg.control.iter().copied().filter(|i| CTLS[*i as usize].3 == kind);
+            for i in shown.chain(all.filter(|i| !self.cfg.control.contains(i))).collect::<Vec<_>>() {
+                let (_, name, ic, _) = CTLS[i as usize];
+                let on = self.cfg.control.contains(&i);
+                let y = r.y;
+                r.switch(&format!("        {name}"), "", on, Act::Ctl(i));
+                g.glyph(ic, R::new(Rows::X, y, 22.0, 38.0), 15.0, if on { g.fg() } else { g.fg2() });
+                if on {
+                    for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
+                        let q = R::new(Rows::R - 108.0 + k as f32 * 28.0, y + 6.0, 26.0, 26.0);
+                        if r.over(q) { g.fill(q, 13.0, g.hover()); }
+                        g.glyph(c, q, 10.0, g.fg2());
+                        r.hit(q, Act::CtlMove(i, d));
+                    }
+                }
+            }
+        }
+        r.btns(vec![("恢复默认", g.fg(), Act::CtlReset)]);
+        r.note("「正在播放」「显示器亮度」只在有内容或显示器支持时出现");
     }
 
     /// 风格小样：一小块带顶栏和 Dock 的桌面
@@ -316,14 +412,18 @@ impl App {
     }
 
     fn tab_dock(&self, r: &mut Rows) {
+        r.y += 4.0;
+        r.flip("显示 Dock", "dock");
+        if !self.cfg.dock { if !self.cfg.has("start") { r.note("没有 Dock 时，可在「顶栏 → 模块位置」里显示开始按钮和任务图标"); } return; }
         r.head("尺寸与位置");
+        r.pick("屏幕位置", "dock_pos", &["底部", "左侧", "右侧"]);
         r.slide("图标大小", "icon", px);
         r.slide("图标间距", "gap", px);
         r.slide("最小宽度", "dock_w", |v| if v == 0.0 { "自动".into() } else { format!("{v:.0}%") });
         r.slide("额外高度", "dock_h", px);
-        r.slide("离屏幕底边", "margin", px);
+        r.slide("离屏幕边缘", "margin", px);
         r.slide("圆角", "radius", |v| pc(v * 2.0));
-        r.pick("对齐", "align", &["靠左", "居中", "靠右"]);
+        if self.cfg.dock_pos == 0 { r.pick("对齐", "align", &["靠左", "居中", "靠右"]); } else { r.pick("对齐", "align", &["靠上", "居中", "靠下"]); }
         r.head("行为");
         r.flip("鼠标经过时放大图标", "magnify");
         if self.cfg.magnify { r.slide("放大倍率", "mag_scale", |v| format!("{v:.2}x")); }
@@ -345,6 +445,8 @@ impl App {
         r.y += 4.0;
         r.flip("显示顶栏", "bar");
         if !self.cfg.bar { return; }
+        r.pick("屏幕位置", "bar_pos", &["顶部", "底部（任务栏）"]);
+        if self.cfg.has("tasks") { r.flip("任务图标旁显示窗口标题", "task_names"); }
         r.head("背景与颜色");
         r.pick("材质", "bar_style", &["跟随 Dock", "毛玻璃", "液态", "透明", "纯色"]);
         if self.cfg.bar_style != 0 { r.slide("底色浓度", "bar_alpha", pc); }
@@ -387,7 +489,7 @@ impl App {
         r.switch("显示秒", "每秒重绘一次顶栏，关闭更省电", self.cfg.secs(), Act::Toggle("secs"));
         r.note("想要别的格式：在配置文件里改 clock=，例如 yyyy/MM/dd ddd HH:mm");
         r.head("图标");
-        r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星"]);
+        r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星", "九点", "圆圈"]);
         r.flip("电池", "st_battery");
         if self.cfg.st_battery { r.flip("在电池旁显示电量百分比", "st_percent"); }
         r.flip("网络", "st_net");
@@ -405,15 +507,25 @@ impl App {
         r.slide("圆角", "panel_radius", auto);
         r.note("用于控制中心、通知中心、日历、托盘、右键菜单和通知横幅");
         r.head("应用面板");
-        r.pick("布局", "apps_view", &["网格", "列表", "全屏"]);
+        let g = r.g;
+        // 样式多，用两排按钮
+        r.end();
+        let bw = (W - 36.0 - 24.0) / 4.0;
+        for (i, n) in crate::launcher::VIEWS.iter().enumerate() {
+            let q = R::new(CX + 18.0 + (i % 4) as f32 * (bw + 8.0), r.y + (i / 4) as f32 * 38.0, bw, 30.0);
+            if self.cfg.apps_view == i as u8 { g.stroke(q.inset(-1.0), 16.0, g.accent, 1.8); }
+            r.btn(q, n, g.fg(), Act::Pick("apps_view", i as u8));
+        }
+        r.y += 84.0;
+        r.note("也可以点应用面板搜索框旁的按钮随时切换");
         r.pick("材质", "apps_style", &["跟随面板", "毛玻璃", "液态", "透明", "纯色"]);
         if self.cfg.apps_style != 0 { r.slide("底色浓度", "apps_alpha", pc); }
-        if self.cfg.apps_view != 2 {
-            r.slide("圆角", "apps_radius", auto);
+        if self.cfg.apps_view != 2 { r.slide("圆角", "apps_radius", auto); }
+        if matches!(self.cfg.apps_view, 0 | 1) {
             r.slide("宽度", "apps_w", px);
             r.slide("高度", "apps_h", px);
         }
-        if self.cfg.apps_view != 1 {
+        if matches!(self.cfg.apps_view, 0 | 2) {
             r.slide("图标大小", "apps_icon", px);
             r.flip("显示应用名称", "apps_names");
         }
@@ -536,7 +648,7 @@ impl App {
         self.sync_dock();
     }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
-        let s = Surface::new(&self.g, SURF_CLASS, true, self.scale)?;
+        let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
         s.normal();
         unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
         Ok(s)
@@ -566,7 +678,7 @@ impl App {
                 p.scroll = 0.0;
                 if p.zoom {
                     p.back = p.at;
-                    p.at = At::Free((p.surf.x - self.screen.left) as f32 / self.scale + M, self.cfg.bar_total() + 6.0);
+                    p.at = At::Free((p.surf.x - self.screen.left) as f32 / self.scale + M, self.cfg.bar_top() + 6.0);
                 } else { p.at = p.back; }
                 self.draw_pop();
             }
@@ -603,6 +715,7 @@ impl App {
     pub fn flip(&mut self, k: &str) {
         let old = self.cfg.clone();
         match k {
+            "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }
             "autostart" => sys::set_autostart(!sys::autostart()),
             "secs" => { let v = !self.cfg.secs(); self.cfg.set_secs(v); }
             _ => if let Some(b) = self.cfg.flag(k) { *b ^= true },
@@ -644,9 +757,23 @@ impl App {
                 if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
                 let b = |s: u8| match s { LIQUID => 0.70, CLEAR => 0.45, SOLID => 1.0, _ => 0.80 };
                 if k == "panel_style" && i > 0 { self.cfg.panel_alpha = b(i - 1); }
+                if k == "apps_view" { if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { (p.tab, p.scroll) = (0, 0.0); } }
                 if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
                 if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
             }
+            Act::Ctl(i) => self.cfg.ctl_flip(i),
+            Act::CtlMove(i, d) => {
+                // 只和同形状的相邻模块交换
+                let kind = CTLS[i as usize].3;
+                let v: Vec<u8> = self.cfg.control.iter().copied().filter(|x| CTLS[*x as usize].3 == kind).collect();
+                let to = v.iter().position(|x| *x == i).and_then(|p| v.get((p as i32 + d) as usize)).copied();
+                let at = |c: &Config, x: u8| c.control.iter().position(|y| *y == x);
+                if let (Some(a), Some(b)) = (at(&self.cfg, i), to.and_then(|t| at(&self.cfg, t))) { self.cfg.control.swap(a, b); }
+            }
+            Act::CtlReset => self.cfg.ctl_reset(),
+            Act::Layout(usize::MAX) => if let Some(u) = self.undo.take() { self.cfg = u; },
+            Act::Layout(i) => { if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
+            Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(c) => self.cfg.accent = c,
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
