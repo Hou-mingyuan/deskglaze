@@ -1,0 +1,175 @@
+//! 隐藏 / 恢复系统任务栏，以及崩溃后负责恢复的守护进程。绝不结束或注入 explorer。
+use std::cell::Cell;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const AUTOHIDE: isize = 1;
+
+thread_local! {
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static HOOK: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
+}
+
+fn state_file() -> std::path::PathBuf {
+    crate::config::dir().join("taskbar.state")
+}
+
+pub fn pid_of(h: HWND) -> u32 {
+    let mut p = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
+    p
+}
+
+fn shell_pid() -> u32 {
+    let h = unsafe { GetShellWindow() };
+    if h.0.is_null() { 0 } else { pid_of(h) }
+}
+
+fn find(class: PCWSTR) -> Vec<HWND> {
+    let sp = shell_pid();
+    let mut v = vec![];
+    let mut after: Option<HWND> = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, after, class, None) } {
+        if h.0.is_null() { break; }
+        if sp != 0 && pid_of(h) == sp { v.push(h); }
+        after = Some(h);
+    }
+    v
+}
+
+/// Explorer 的真任务栏（排除我们自己的托盘窗口）
+pub fn explorer_tray() -> Option<HWND> {
+    find(w!("Shell_TrayWnd")).first().copied()
+}
+
+fn bars() -> Vec<HWND> {
+    let mut v = find(w!("Shell_TrayWnd"));
+    v.extend(find(w!("Shell_SecondaryTrayWnd")));
+    v
+}
+
+fn abm(msg: u32, h: HWND, lp: isize) -> usize {
+    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, lParam: LPARAM(lp), ..Default::default() };
+    crate::tray::direct(|| unsafe { SHAppBarMessage(msg, &mut d) })
+}
+
+pub fn hide() {
+    let Some(main) = explorer_tray() else { return };
+    let st = abm(ABM_GETSTATE, main, 0) as isize;
+    // 原始状态先落盘，守护进程据此恢复；已有文件说明上次异常退出，保留更早的真实状态
+    if !state_file().exists() && std::fs::write(state_file(), st.to_string()).is_err() {
+        crate::config::log("无法写入 taskbar.state，放弃隐藏任务栏");
+        return;
+    }
+    if st & AUTOHIDE == 0 {
+        abm(ABM_SETSTATE, main, st | AUTOHIDE);
+    }
+    for b in bars() {
+        unsafe { let _ = ShowWindowAsync(b, SW_HIDE); }
+    }
+    HIDDEN.set(true);
+    watch(main);
+}
+
+pub fn keep_hidden() {
+    if HIDDEN.get() && bars().iter().any(|b| unsafe { IsWindowVisible(*b) }.as_bool()) {
+        hide();
+    }
+}
+
+/// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作。
+pub fn restore(force: bool) {
+    HIDDEN.set(false);
+    let (h, _) = HOOK.replace((0, 0));
+    if h != 0 {
+        unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
+    }
+    let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
+    if saved.is_none() && !force { return; }
+    let Some(main) = explorer_tray() else { return };
+    abm(ABM_SETSTATE, main, saved.unwrap_or(0));
+    for b in bars() {
+        unsafe { let _ = ShowWindow(b, SW_SHOWNA); }
+    }
+    let _ = std::fs::remove_file(state_file());
+}
+
+unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj == 0 && HIDDEN.get() && bars().contains(&h) {
+        let _ = ShowWindowAsync(h, SW_HIDE);
+    }
+}
+
+fn watch(main: HWND) {
+    let pid = pid_of(main);
+    let (h, p) = HOOK.get();
+    if h != 0 && p == pid { return; }
+    unsafe {
+        if h != 0 { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
+        let k = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), pid, 0, WINEVENT_OUTOFCONTEXT);
+        HOOK.set((k.0 as isize, pid));
+    }
+}
+
+/// 守护进程：等主进程结束（无论正常、崩溃还是被强杀），随后恢复任务栏。
+pub fn watchdog(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, INFINITE);
+            let _ = CloseHandle(h);
+        }
+    }
+    // Explorer 可能正在重启，多试几次
+    for _ in 0..40 {
+        if !state_file().exists() { return; }
+        restore(false);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+pub fn spawn_watchdog() -> bool {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mk = |flags: u32| {
+        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).creation_flags(flags).spawn().is_ok()
+    };
+    // 尽量脱离所在作业，避免与主进程一起被结束；不允许时退回普通启动
+    let ok = mk(0x0100_0008) || mk(0x0000_0008);
+    DONE.store(ok, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+// ---------- 屏幕边缘占位（AppBar） ----------
+
+pub struct AppBar { hwnd: HWND, edge: u32, on: bool }
+
+impl AppBar {
+    pub fn new(hwnd: HWND, edge: u32) -> Self { AppBar { hwnd, edge, on: false } }
+
+    pub fn reserve(&mut self, screen: RECT, size: i32) {
+        if cfg!(feature = "shot") { return; }
+        let top = self.edge == ABE_TOP;
+        let mut d = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: crate::WM_APPBAR, uEdge: self.edge, ..Default::default()
+        };
+        crate::tray::direct(|| unsafe {
+            if !self.on { SHAppBarMessage(ABM_NEW, &mut d); self.on = true; }
+            d.rc = screen;
+            if top { d.rc.bottom = screen.top + size } else { d.rc.top = screen.bottom - size }
+            SHAppBarMessage(ABM_SETPOS, &mut d);
+        });
+    }
+
+    pub fn release(&mut self) {
+        if !self.on { return; }
+        self.on = false;
+        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
+        crate::tray::direct(|| unsafe { SHAppBarMessage(ABM_REMOVE, &mut d) });
+    }
+}

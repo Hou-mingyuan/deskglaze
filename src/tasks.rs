@@ -1,0 +1,403 @@
+//! 窗口枚举、应用识别、图标获取、激活与启动。
+use std::collections::HashMap;
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Storage::EnhancedStorage::*;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub type Pixels = (u32, Vec<u8>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Win {
+    pub hwnd: isize,
+    /// 归组键：打包应用用 AUMID，桌面应用用小写 exe 路径，网页应用两者相加
+    pub key: String,
+    pub exe: String,
+    pub aumid: String,
+    pub title: String,
+}
+
+pub fn exe_of(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut b = [0u16; 1024];
+        let mut n = b.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&b[..n as usize]))
+    }
+}
+
+fn process_aumid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut b = [0u16; 256];
+        let mut n = b.len() as u32;
+        let r = GetApplicationUserModelId(h, &mut n, Some(PWSTR(b.as_mut_ptr())));
+        let _ = CloseHandle(h);
+        (r == ERROR_SUCCESS && n > 1).then(|| String::from_utf16_lossy(&b[..n as usize - 1]))
+    }
+}
+
+fn prop_string(ps: &IPropertyStore, k: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let v = ps.GetValue(k).ok()?;
+        let p = PropVariantToStringAlloc(&v).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as _));
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn window_aumid(h: HWND) -> Option<String> {
+    let ps: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(h) }.ok()?;
+    prop_string(&ps, &PKEY_AppUserModel_ID)
+}
+
+pub fn title_of(h: HWND) -> String {
+    let mut b = [0u16; 256];
+    // GetWindowText 对其他进程不发送消息，不会因对方卡死而阻塞
+    let n = unsafe { GetWindowTextW(h, &mut b) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+pub fn class_of(h: HWND) -> String {
+    let mut b = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut b) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+pub fn cloaked(h: HWND) -> u32 {
+    let mut c = 0u32;
+    unsafe { let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as _, 4); }
+    c
+}
+
+pub fn key_for(exe: &str, aumid: &str) -> String {
+    if aumid.contains('!') { return aumid.to_lowercase(); }
+    let e = exe.to_lowercase();
+    // 浏览器安装的网页应用各自独立成组
+    if aumid.contains("_crx_") || aumid.contains("-pwa") { return format!("{e}|{}", aumid.to_lowercase()); }
+    e
+}
+
+pub struct Tasks {
+    cache: HashMap<isize, (u32, String, String)>,
+    vdm: Option<IVirtualDesktopManager>,
+}
+
+impl Tasks {
+    pub fn new() -> Tasks {
+        Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }
+    }
+
+    fn eligible(&self, h: HWND) -> bool {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() { return false; }
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+            let app = ex.contains(WS_EX_APPWINDOW);
+            if ex.contains(WS_EX_TOOLWINDOW) && !app { return false; }
+            if ex.contains(WS_EX_NOACTIVATE) && !app { return false; }
+            let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+            if !owner.0.is_null() && !app { return false; }
+            if !GetPropW(h, w!("ITaskList_Deleted")).0.is_null() { return false; }
+            match cloaked(h) {
+                0 => {}
+                // 被 Shell 隐藏：其他虚拟桌面上的真实窗口要保留，挂起的 UWP 幽灵窗口要丢弃
+                2 => if self.vdm.as_ref().and_then(|v| v.IsWindowOnCurrentVirtualDesktop(h).ok()).is_none_or(|b| b.as_bool()) { return false },
+                _ => return false,
+            }
+            !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow")
+        }
+    }
+
+    pub fn list(&mut self) -> Vec<Win> {
+        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL {
+            (*(l.0 as *mut Vec<HWND>)).push(h);
+            true.into()
+        }
+        let mut all: Vec<HWND> = Vec::with_capacity(256);
+        unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize)); }
+        let me = std::process::id();
+        let mut out = vec![];
+        for h in all {
+            if !self.eligible(h) { continue; }
+            let pid = crate::taskbar::pid_of(h);
+            if pid == me { continue; }
+            let id = h.0 as isize;
+            let fresh = self.cache.get(&id).is_none_or(|c| c.0 != pid);
+            if fresh {
+                let exe = exe_of(pid).unwrap_or_default();
+                let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
+                // UWP 宿主窗口可能尚未写入 AUMID，下次再认
+                if exe.to_lowercase().ends_with("applicationframehost.exe") && aumid.is_empty() { continue; }
+                self.cache.insert(id, (pid, exe, aumid));
+            }
+            let (_, exe, aumid) = self.cache[&id].clone();
+            let title = title_of(h);
+            if title.is_empty() && exe.is_empty() { continue; }
+            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title });
+        }
+        self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
+        // Z 序会变，按句柄排序保证稳定
+        out.sort_by_key(|w| w.hwnd);
+        out
+    }
+}
+
+pub fn hw(h: isize) -> HWND { HWND(h as _) }
+
+pub fn activate(h: isize) {
+    let h = hw(h);
+    unsafe {
+        if IsIconic(h).as_bool() { let _ = ShowWindowAsync(h, SW_RESTORE); }
+        if !SetForegroundWindow(h).as_bool() { SwitchToThisWindow(h, true); }
+    }
+}
+pub fn minimize(h: isize) {
+    // 用 WM_SYSCOMMAND 让应用自己处理，管理员窗口则由系统拒绝
+    unsafe { let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)); }
+}
+pub fn close(h: isize) {
+    unsafe { let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); }
+}
+pub fn zoom(h: isize) {
+    unsafe {
+        let c = if IsZoomed(hw(h)).as_bool() { SC_RESTORE } else { SC_MAXIMIZE };
+        let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+    }
+}
+
+// ---------- 图标与名称 ----------
+
+pub fn shell_icon(target: &str, size: i32) -> Option<Pixels> {
+    unsafe {
+        let it: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let hb = it.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let p = crate::gfx::hbitmap_pixels(hb);
+        let _ = DeleteObject(hb.into());
+        p.filter(|p| p.1.chunks_exact(4).any(|c| c[3] != 0))
+    }
+}
+
+pub fn is_image(p: &str) -> bool {
+    let l = p.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".bmp", ".webp"].iter().any(|e| l.ends_with(e))
+}
+
+/// 图片文件 → 正方形图标，保持比例、居中，边长不超过 size
+pub fn image_icon(path: &str, size: i32) -> Option<Pixels> {
+    if std::fs::metadata(path).ok()?.len() > 16 << 20 { return None; }
+    image_bytes(&std::fs::read(path).ok()?, size)
+}
+pub fn image_bytes(b: &[u8], size: i32) -> Option<Pixels> {
+    use windows::Win32::Graphics::Imaging::*;
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let d = f.CreateDecoderFromStream(&SHCreateMemStream(Some(b))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let s = d.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        s.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 { return None; }
+        let n = size as u32;
+        let k = (n as f32 / w.max(h) as f32).min(1.0);
+        let (tw, th) = (((w as f32 * k) as u32).clamp(1, n), ((h as f32 * k) as u32).clamp(1, n));
+        let z = f.CreateBitmapScaler().ok()?;
+        z.Initialize(&s, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        let c = f.CreateFormatConverter().ok()?;
+        c.Initialize(&z, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut v = vec![0u8; (tw * th * 4) as usize];
+        c.CopyPixels(std::ptr::null(), tw * 4, &mut v).ok()?;
+        Some(crate::gfx::square(tw as i32, th as i32, v))
+    }
+}
+
+pub fn window_icon(h: isize) -> Option<Pixels> {
+    unsafe {
+        let ask = |k: u32| {
+            let mut r = 0usize;
+            SendMessageTimeoutW(hw(h), WM_GETICON, WPARAM(k as usize), LPARAM(0), SMTO_ABORTIFHUNG, 80, Some(&mut r));
+            r as isize
+        };
+        let mut i = ask(ICON_BIG);
+        if i == 0 { i = GetClassLongPtrW(hw(h), GCLP_HICON) as isize; }
+        if i == 0 { i = ask(ICON_SMALL2); }
+        if i == 0 { return None; }
+        crate::gfx::hicon_pixels(HICON(i as _))
+    }
+}
+
+pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
+    unsafe {
+        let mut i = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        SHGetStockIconInfo(id, SHGSI_ICONLOCATION, &mut i).ok()?;
+        let mut ic = HICON::default();
+        SHDefExtractIconW(PCWSTR(i.szPath.as_ptr()), i.iIcon, 0, Some(&mut ic), None, 96).ok().ok()?;
+        let p = crate::gfx::hicon_pixels(ic);
+        let _ = DestroyIcon(ic);
+        p
+    }
+}
+
+pub fn bin_full() -> bool {
+    let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(None, &mut i).is_ok() && i.i64NumItems > 0 }
+}
+
+pub fn display_name(target: &str) -> Option<String> {
+    unsafe {
+        if target.to_lowercase().ends_with(".exe") {
+            let ps: Option<IPropertyStore> = SHGetPropertyStoreFromParsingName(&HSTRING::from(target), None, GPS_DEFAULT).ok();
+            if let Some(d) = ps.and_then(|p| prop_string(&p, &PKEY_FileDescription)) { return Some(d); }
+        }
+        let it: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let p = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(|s| s.trim_end_matches(".lnk").trim_end_matches(".exe").to_string())
+    }
+}
+
+/// 快捷方式 → (目标 exe, AUMID)
+pub fn resolve_link(path: &str) -> Option<(String, String)> {
+    unsafe {
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        l.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut b = [0u16; 1024];
+        let _ = l.GetPath(&mut b, std::ptr::null_mut(), 0);
+        let n = b.iter().position(|&c| c == 0).unwrap_or(0);
+        let id = l.cast::<IPropertyStore>().ok().and_then(|p| prop_string(&p, &PKEY_AppUserModel_ID)).unwrap_or_default();
+        Some((String::from_utf16_lossy(&b[..n]), id))
+    }
+}
+
+/// 固定项目标 → 归组键
+pub fn target_key(t: &str) -> String {
+    if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
+        // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
+        if a.contains('!') { return a.to_lowercase(); }
+        if let Some(p) = appsfolder_exe(t) { return p.to_lowercase(); }
+        return a.to_lowercase();
+    }
+    if t.to_lowercase().ends_with(".lnk") {
+        if let Some((exe, id)) = resolve_link(t) {
+            if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
+                return format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase();
+            }
+            return key_for(&exe, &id);
+        }
+    }
+    t.to_lowercase()
+}
+
+fn appsfolder_exe(t: &str) -> Option<String> {
+    unsafe {
+        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(t), None).ok()?;
+        let p = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.filter(|s| s.to_lowercase().ends_with(".exe"))
+    }
+}
+
+// ---------- 启动 ----------
+
+/// 剪贴板里的文字（第一行）
+pub fn clip_text() -> String {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    unsafe {
+        if OpenClipboard(None).is_err() { return String::new(); }
+        let t = GetClipboardData(13).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() { return None; }
+            let v = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
+            let s = String::from_utf16_lossy(&v[..v.iter().position(|c| *c == 0).unwrap_or(v.len())]);
+            let _ = GlobalUnlock(g);
+            Some(s)
+        }).unwrap_or_default();
+        let _ = CloseClipboard();
+        t.lines().next().unwrap_or("").trim().to_string()
+    }
+}
+
+/// 展开 %APPDATA% 这类环境变量
+fn env_path(s: &str) -> String {
+    if !s.contains('%') || s.contains("://") { return s.into(); }
+    let mut b = [0u16; 2048];
+    let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() { s.into() } else { String::from_utf16_lossy(&b[..n - 1]) }
+}
+
+pub fn launch(target: &str, args: &str) {
+    let (t, a) = (env_path(target), args.to_string());
+    // 独立线程：某些 Shell 扩展会卡很久
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let (f, p) = (HSTRING::from(&t), HSTRING::from(&a));
+        let dir = std::path::Path::new(&t).parent().filter(|_| t.contains(":\\")).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
+        let mut i = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()),
+            lpParameters: if a.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) },
+            lpDirectory: if dir.is_empty() { PCWSTR::null() } else { PCWSTR(dir.as_ptr()) },
+            nShow: SW_SHOWNORMAL.0, ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut i) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        CoUninitialize();
+    });
+}
+
+pub fn recycle(files: &[String]) {
+    let mut from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
+    from.push(0);
+    let _ = std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // FOF_ALLOWUNDO：只进回收站，绝不直接删除；放不进回收站时系统会弹窗询问
+        let mut o = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16, ..Default::default() };
+        let _ = SHFileOperationW(&mut o);
+        CoUninitialize();
+    });
+}
+
+/// 发送组合键，如 [VK_LWIN, VK_N]
+pub fn keys(ks: &[VIRTUAL_KEY]) {
+    let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+    };
+    let v: Vec<INPUT> = ks.iter().map(|&k| mk(k, false)).chain(ks.iter().rev().map(|&k| mk(k, true))).collect();
+    unsafe { SendInput(&v, size_of::<INPUT>() as i32); }
+}
+
+/// 开始菜单全部应用：(名称, shell:AppsFolder\...)
+pub fn all_apps() -> Vec<(String, String)> {
+    let mut v = vec![];
+    unsafe {
+        let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return v };
+        let Ok(e): windows::core::Result<IEnumShellItems> = f.BindToHandler(None, &BHID_EnumItems) else { return v };
+        loop {
+            let mut it = [None];
+            if e.Next(&mut it, None).is_err() { break; }
+            let Some(it) = it[0].take() else { break };
+            let get = |k| it.GetDisplayName(k).ok().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
+            if let (Some(n), Some(id)) = (get(SIGDN_NORMALDISPLAY), get(SIGDN_PARENTRELATIVEPARSING)) {
+                let l = id.to_lowercase();
+                if l.starts_with("http") || l.ends_with(".url") || l.ends_with(".chm") || l.ends_with(".txt") { continue; }
+                v.push((n, format!("shell:AppsFolder\\{id}")));
+            }
+        }
+    }
+    v.sort_by_key(|a| a.0.to_lowercase());
+    v.dedup_by(|a, b| a.1 == b.1);
+    v
+}

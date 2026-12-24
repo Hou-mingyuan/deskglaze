@@ -1,0 +1,364 @@
+//! 托盘宿主 + ITaskbarList（进度 / 角标）接收端。
+//! 应用总是把图标发给第一个 Shell_TrayWnd，我们排在前面抄录一份，再原样转发给 Explorer，
+//! 因此本程序退出后所有图标仍在系统任务栏里。独立线程运行，界面卡顿不会拖慢其他应用。
+use std::collections::HashMap;
+use std::sync::atomic::*;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+use windows::core::{w, GUID, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Nid32 {
+    cb: u32, hwnd: u32, uid: u32, flags: u32, cbmsg: u32, hicon: u32, tip: [u16; 128], state: u32, state_mask: u32,
+    info: [u16; 256], version: u32, info_title: [u16; 64], info_flags: u32, guid: GUID, balloon: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TrayData { sig: u32, msg: u32, nid: Nid32 }
+
+#[derive(Clone)]
+pub struct Icon {
+    pub hwnd: isize,
+    pub uid: u32,
+    pub guid: Option<GUID>,
+    pub cbmsg: u32,
+    pub version: u32,
+    pub tip: String,
+    pub hidden: bool,
+    /// 主人在 Windows 设置里选择了「始终显示」
+    pub promoted: bool,
+    pub px: Option<(u32, Vec<u8>)>,
+    pub rev: u64,
+    pub exe: String,
+    pub rect: RECT,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool }
+
+pub static ICONS: LazyLock<Mutex<Vec<Icon>>> = LazyLock::new(Default::default);
+pub static TASKS: LazyLock<Mutex<HashMap<isize, Task>>> = LazyLock::new(Default::default);
+static OWN: AtomicIsize = AtomicIsize::new(0);
+static BAND: AtomicIsize = AtomicIsize::new(0);
+static UI: AtomicIsize = AtomicIsize::new(0);
+static REV: AtomicU64 = AtomicU64::new(1);
+static DIRECT: AtomicUsize = AtomicUsize::new(0);
+/// 剩余的快速复位次数：Explorer 切换状态后会短暂抢回第一位
+static BOOST: AtomicUsize = AtomicUsize::new(0);
+const WM_BOOST: u32 = WM_APP + 9;
+static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
+fn created() -> u32 { unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } }
+fn tell_ui(what: usize) {
+    unsafe { let _ = PostMessageW(Some(HWND(UI.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); }
+}
+
+const KEEP: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
+
+/// 临时让位，使 f 中的 AppBar 调用直达 Explorer（转发的 ABM_SETPOS 不生效）
+pub fn direct<R>(f: impl FnOnce() -> R) -> R {
+    let o = own();
+    if o.0.is_null() { return f(); }
+    DIRECT.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let _ = SetWindowPos(o, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP);
+        let _ = SetWindowPos(o, Some(HWND_BOTTOM), 0, 0, 0, 0, KEEP);
+    }
+    let r = f();
+    if DIRECT.fetch_sub(1, Ordering::SeqCst) == 1 {
+        raise();
+        unsafe { let _ = PostMessageW(Some(o), WM_BOOST, WPARAM(0), LPARAM(0)); }
+    }
+    r
+}
+
+fn raise() {
+    let o = own();
+    if o.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
+    unsafe {
+        if FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() != o {
+            let _ = SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP);
+        }
+    }
+}
+
+fn broadcast() {
+    *SELF_CAST.lock().unwrap() = Some(Instant::now());
+    unsafe { let _ = SendNotifyMessageW(HWND_BROADCAST, created(), WPARAM(0), LPARAM(0)); }
+}
+
+pub fn start(ui: HWND) {
+    UI.store(ui.0 as isize, Ordering::Relaxed);
+    if !own().0.is_null() { return; }
+    std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe { host() }).ok();
+}
+
+unsafe fn host() {
+    let Some(ex) = crate::taskbar::explorer_tray() else { return };
+    let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: w!("Shell_TrayWnd"), ..Default::default() });
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(band_proc), hInstance: hi, lpszClassName: w!("DeskGlazeBand"), ..Default::default() });
+    let mut r = RECT::default();
+    let _ = GetWindowRect(ex, &mut r);
+    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP,
+        r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hi), None) else { return };
+    if let Ok(b) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeBand"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
+        for m in WM_USER..WM_USER + 100 { let _ = ChangeWindowMessageFilterEx(b, m, MSGFLT_ALLOW, None); }
+        BAND.store(b.0 as isize, Ordering::SeqCst);
+        // ITaskbarList 通过托盘窗口上的这个属性找到接收者
+        let _ = SetPropW(h, w!("TaskbandHWND"), Some(HANDLE(b.0)));
+    }
+    let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
+    OWN.store(h.0 as isize, Ordering::SeqCst);
+    raise();
+    let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_fg), 0, 0, WINEVENT_OUTOFCONTEXT);
+    let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0));
+    broadcast();
+    let mut m = MSG::default();
+    while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
+    let _ = UnhookWinEvent(hook);
+}
+
+pub fn stop() {
+    let o = own();
+    if !o.0.is_null() {
+        unsafe { SendMessageTimeoutW(o, WM_CLOSE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None); }
+        ICONS.lock().unwrap().clear();
+        TASKS.lock().unwrap().clear();
+    }
+}
+
+unsafe extern "system" fn on_fg(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) { raise() }
+
+fn wstr(s: &[u16]) -> String {
+    let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    String::from_utf16_lossy(&s[..n]).trim().to_string()
+}
+
+/// Windows「任务栏角溢出」设置：HKCU\Control Panel\NotifyIconSettings\*\IsPromoted
+fn promoted(exe: &str, uid: u32) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::*;
+    if exe.is_empty() { return false; }
+    let exe = exe.to_lowercase();
+    let mut root = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), None, KEY_READ, &mut root) }.is_err() { return false; }
+    let mut hit = false;
+    for i in 0..2000 {
+        let mut name = [0u16; 64];
+        let mut n = name.len() as u32;
+        if unsafe { RegEnumKeyExW(root, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) }.is_err() { break; }
+        let k = PCWSTR(name.as_ptr());
+        let mut path = [0u16; 520];
+        let mut c = size_of_val(&path) as u32;
+        if unsafe { RegGetValueW(root, k, w!("ExecutablePath"), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr() as _), Some(&mut c)) }.is_err() { continue; }
+        if !same_exe(&wstr(&path).to_lowercase(), &exe) { continue; }
+        let dw = |v: PCWSTR| {
+            let (mut x, mut c) = (0u32, 4u32);
+            unsafe { RegGetValueW(root, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut c)) }.is_ok().then_some(x)
+        };
+        if dw(w!("IsPromoted")) != Some(1) { continue; }
+        // 同一程序有多个图标时按编号区分；编号每次启动都变的程序没有精确项，退回按程序匹配
+        hit = true;
+        if dw(w!("UID")) == Some(uid) { break; }
+    }
+    unsafe { let _ = RegCloseKey(root); }
+    hit
+}
+/// 系统可能把路径记成 {已知文件夹GUID}\相对路径（均已小写）
+fn same_exe(saved: &str, exe: &str) -> bool {
+    match saved.strip_prefix('{').and_then(|s| s.split_once('}')) { Some((_, rest)) => rest.len() > 1 && exe.ends_with(rest), None => saved == exe }
+}
+
+/// 决定哪些图标直接显示：超出上限时「始终显示」的优先，其余收进「更多」。返回 (按原顺序的下标, 是否有溢出)
+pub fn pick(promoted: &[bool], max: usize) -> (Vec<usize>, bool) {
+    if promoted.len() <= max { return ((0..promoted.len()).collect(), false); }
+    let mut room = max.saturating_sub(1).saturating_sub(promoted.iter().filter(|p| **p).count());
+    let v: Vec<usize> = (0..promoted.len()).filter(|&i| promoted[i] || { let ok = room > 0; room = room.saturating_sub(1); ok }).collect();
+    let more = v.len() < promoted.len();
+    (v, more)
+}
+
+fn record(d: &TrayData) {
+    let n = &d.nid;
+    let hwnd = n.hwnd as i32 as isize;
+    let guid = (n.flags & 0x20 != 0).then_some(n.guid);
+    let uid = n.uid;
+    let same = move |i: &Icon| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid };
+    // 查进程和注册表较慢，不能占着锁
+    let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(same);
+    let (exe, top) = if fresh {
+        let exe = crate::tasks::exe_of(crate::taskbar::pid_of(HWND(hwnd as _))).unwrap_or_default();
+        let top = promoted(&exe, uid);
+        (exe, top)
+    } else { Default::default() };
+    let mut l = ICONS.lock().unwrap();
+    match d.msg {
+        0 | 1 => {
+            let k = l.iter().position(same).unwrap_or_else(|| {
+                l.push(Icon { hwnd, uid, guid, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: top, px: None, rev: 0, exe, rect: RECT::default() });
+                l.len() - 1
+            });
+            let i = &mut l[k];
+            i.hwnd = hwnd;
+            if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
+            if n.flags & 2 != 0 {
+                // 必须立即拷贝像素，应用返回后可能销毁句柄
+                if let Some(p) = crate::gfx::hicon_pixels(HICON(n.hicon as i32 as isize as _)) {
+                    if i.px.as_ref() != Some(&p) {
+                        i.px = Some(p);
+                        i.rev = REV.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
+            if n.flags & 8 != 0 && n.state_mask & 1 != 0 { i.hidden = n.state & 1 != 0; }
+        }
+        2 => l.retain(|i| !same(i)),
+        4 => if let Some(i) = l.iter_mut().find(|i| same(i)) { i.version = n.version },
+        _ => return,
+    }
+    l.retain(|i| unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool());
+}
+
+unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(to) = to else { return LRESULT(0) };
+    if m != WM_COPYDATA && !InSendMessage().as_bool() {
+        let _ = PostMessageW(Some(to), m, w, l);
+        return LRESULT(0);
+    }
+    let mut r = 0usize;
+    SendMessageTimeoutW(to, m, w, l, SMTO_ABORTIFHUNG, 2000, Some(&mut r));
+    LRESULT(r as isize)
+}
+
+unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_COPYDATA if l.0 != 0 => {
+            let c = &*(l.0 as *const COPYDATASTRUCT);
+            if c.dwData == 1 && c.cbData >= 32 && !c.lpData.is_null() {
+                let mut d: TrayData = std::mem::zeroed();
+                let n = (c.cbData as usize).min(size_of::<TrayData>());
+                std::ptr::copy_nonoverlapping(c.lpData as *const u8, &mut d as *mut _ as *mut u8, n);
+                if d.sig == 0x3475_3423 { record(&d); tell_ui(crate::NOTE_TRAY); }
+            } else if c.dwData == 3 && c.cbData >= 40 && !c.lpData.is_null() {
+                // Shell_NotifyIconGetRect：回答我们画的位置，应用的弹窗才会出现在顶栏旁
+                let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
+                let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                let (what, hw, uid) = (u(4), u(16) as i32 as isize, u(20));
+                let r = ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid && i.rect.right > 0).map(|i| i.rect);
+                if let Some(r) = r {
+                    let (x, y) = if what == 1 { (r.left, r.top) } else { (r.right, r.bottom) };
+                    return LRESULT(((x & 0xFFFF) | (y << 16)) as isize);
+                }
+            }
+            forward(crate::taskbar::explorer_tray(), m, w, l)
+        }
+        WM_BOOST => {
+            BOOST.store(50, Ordering::Relaxed);
+            SetTimer(Some(h), 1, 60, None);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            raise();
+            let b = BOOST.load(Ordering::Relaxed);
+            if b > 0 {
+                BOOST.store(b - 1, Ordering::Relaxed);
+                if b == 1 { SetTimer(Some(h), 1, 2500, None); }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = RemovePropW(h, w!("TaskbandHWND"));
+            let _ = DestroyWindow(HWND(BAND.swap(0, Ordering::SeqCst) as _));
+            let _ = DestroyWindow(h);
+            LRESULT(0)
+        }
+        WM_DESTROY => { OWN.store(0, Ordering::SeqCst); PostQuitMessage(0); LRESULT(0) }
+        _ if m == created() => {
+            let mine = SELF_CAST.lock().unwrap().is_some_and(|t| t.elapsed().as_millis() < 3000);
+            if !mine {
+                // Explorer 重启了：重新占位并重新收集
+                ICONS.lock().unwrap().clear();
+                raise();
+                broadcast();
+                tell_ui(crate::NOTE_EXPLORER);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => forward(crate::taskbar::explorer_tray(), m, w, l),
+        _ if (WM_USER..0x8000).contains(&m) => forward(crate::taskbar::explorer_tray(), m, w, l),
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if !(WM_USER..0x8000).contains(&m) { return DefWindowProcW(h, m, w, l); }
+    let (hw, v) = (w.0 as isize, l.0);
+    let mut hit = true;
+    {
+        let mut t = TASKS.lock().unwrap();
+        match m - WM_USER {
+            64 => { let e = t.entry(hw).or_default(); e.progress = v as u32; if e.state == 0 { e.state = 2; } }
+            65 => t.entry(hw).or_default().state = v as u32,
+            79 => t.entry(hw).or_default().overlay = v != 0,
+            _ => hit = false,
+        }
+        if hit && t.len() > 64 { t.retain(|k, _| IsWindow(Some(HWND(*k as _))).as_bool()); }
+    }
+    if hit { tell_ui(crate::NOTE_TASKS); }
+    let ex = crate::taskbar::explorer_tray().map(|t| HWND(GetPropW(t, w!("TaskbandHWND")).0)).filter(|b| !b.0.is_null() && b.0 != h.0);
+    forward(ex, m, w, l)
+}
+
+/// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 双击
+pub fn click(i: &Icon, btn: u8, x: i32, y: i32) {
+    if i.cbmsg == 0 { return; }
+    const NIN_SELECT: u32 = WM_USER;
+    let msgs: &[u32] = match btn {
+        1 => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
+        2 => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        _ => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+    };
+    unsafe {
+        let h = HWND(i.hwnd as _);
+        let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(h));
+        for &m in msgs {
+            if (m == WM_CONTEXTMENU || m == NIN_SELECT) && i.version < 3 { continue; }
+            let (w, l) = if i.version >= 4 {
+                ((x as u16 as usize) | ((y as u16 as usize) << 16), (m as usize | ((i.uid as usize & 0xFFFF) << 16)) as isize)
+            } else {
+                (i.uid as usize, m as isize)
+            };
+            let _ = PostMessageW(Some(h), i.cbmsg, WPARAM(w), LPARAM(l));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overflow() {
+        assert_eq!(pick(&[false; 8], 8), ((0..8).collect(), false));
+        // 第 9 个图标最后才来，但主人设为始终显示：必须可见
+        let mut p = [false; 9];
+        p[8] = true;
+        assert_eq!(pick(&p, 8), (vec![0, 1, 2, 3, 4, 5, 8], true));
+        assert_eq!(pick(&[true; 10], 8), ((0..10).collect(), false));
+        assert_eq!(pick(&[false, true], 0), (vec![1], true));
+    }
+    #[test]
+    fn saved_path() {
+        assert!(same_exe("{6d809377-6af0-444b-8957-a3773f02200e}\\a\\b.exe", "c:\\program files\\a\\b.exe"));
+        assert!(!same_exe("c:\\x\\b.exe", "c:\\y\\b.exe"));
+    }
+}

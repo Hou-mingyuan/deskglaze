@@ -1,0 +1,274 @@
+#![windows_subsystem = "windows"]
+//! DeskGlaze：Windows 11 桌面外壳，用 Dock + 顶栏替代系统任务栏。
+//! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
+mod app;
+mod bar;
+mod config;
+mod dock;
+mod gfx;
+mod helper;
+mod island;
+mod jump;
+mod media;
+mod migrate;
+mod notify;
+mod plugin;
+mod popup;
+mod settings;
+#[cfg(feature = "shot")]
+mod shot;
+mod sys;
+mod taskbar;
+mod tile;
+mod wall;
+mod tasks;
+mod tray;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_APPBAR: u32 = WM_APP + 1;
+pub const WM_NOTE: u32 = WM_APP + 2;
+pub const WM_OPEN: u32 = WM_APP + 3;
+pub const NOTE_TRAY: usize = 1;
+pub const NOTE_TASKS: usize = 2;
+pub const NOTE_EXPLORER: usize = 3;
+pub const NOTE_STATUS: usize = 4;
+pub const NOTE_VOLUME: usize = 5;
+pub const NOTE_AUDIODEV: usize = 6;
+pub const NOTE_NOTIF: usize = 7;
+pub const NOTE_ICON: usize = 8;
+pub const NOTE_INFO: usize = 9;
+pub const NOTE_PLUGIN: usize = 10;
+pub const NOTE_PICKED: usize = 11;
+pub const NOTE_MEDIA: usize = 12;
+pub const NOTE_WALL: usize = 13;
+pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
+pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
+const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
+
+#[derive(Debug)]
+pub enum Ev {
+    Move(isize, i32, i32),
+    Leave(isize),
+    Down(isize, u8, i32, i32),
+    Up(isize, u8, i32, i32),
+    Dbl(isize, i32, i32),
+    Wheel(isize, i32),
+    Key(isize, u16),
+    Char(isize, u16),
+    Blur(isize),
+    Focus(isize),
+    Drop(isize, Vec<String>, i32, i32),
+    Timer(usize),
+    Hotkey(usize),
+    Shell(u32, isize),
+    Note(usize),
+    Open(usize),
+    Toast(isize),
+    Dirty,
+    Display,
+    Theme,
+    Wall,
+    Power,
+    FullScreen,
+}
+
+thread_local! {
+    static APP: RefCell<Option<app::App>> = const { RefCell::new(None) };
+    static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
+    static MSGS: RefCell<(u32, u32)> = const { RefCell::new((0, 0)) };
+}
+
+/// 事件分发。处理途中又来的事件（COM / 窗口调用引起的重入）排队，由最外层依次处理。
+fn emit(e: Ev) {
+    QUEUE.with(|q| q.borrow_mut().push_back(e));
+    APP.with(|a| {
+        let Ok(mut a) = a.try_borrow_mut() else { return };
+        let Some(a) = a.as_mut() else { return };
+        while let Some(e) = QUEUE.with(|q| q.borrow_mut().pop_front()) { a.handle(e); }
+    });
+}
+
+unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let id = h.0 as isize;
+    let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+    match m {
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+            emit(Ev::Move(id, x, y));
+        }
+        // 开发版测试钩子：锁屏时用消息模拟鼠标，系统会立刻判定「已离开」，需要忽略
+        WM_MOUSELEAVE if cfg!(debug_assertions) && std::env::var_os("DESKGLAZE_HOLD").is_some() => {}
+        WM_MOUSELEAVE => emit(Ev::Leave(id)),
+        WM_LBUTTONDOWN => emit(Ev::Down(id, 0, x, y)),
+        WM_RBUTTONDOWN => emit(Ev::Down(id, 1, x, y)),
+        WM_MBUTTONDOWN => emit(Ev::Down(id, 2, x, y)),
+        WM_LBUTTONUP => emit(Ev::Up(id, 0, x, y)),
+        WM_RBUTTONUP => emit(Ev::Up(id, 1, x, y)),
+        WM_MBUTTONUP => emit(Ev::Up(id, 2, x, y)),
+        WM_LBUTTONDBLCLK => emit(Ev::Dbl(id, x, y)),
+        WM_MOUSEWHEEL => emit(Ev::Wheel(id, (wp.0 >> 16) as i16 as i32)),
+        WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
+        WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
+        WM_ACTIVATE => emit(Ev::Focus(id)),
+        WM_MOUSEACTIVATE => {
+            let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
+            return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
+        }
+        WM_SETCURSOR => { SetCursor(LoadCursorW(None, IDC_ARROW).ok()); return LRESULT(1); }
+        WM_DROPFILES => {
+            let d = HDROP(wp.0 as _);
+            let mut p = POINT::default();
+            let _ = DragQueryPoint(d, &mut p);
+            let mut v = vec![];
+            for i in 0..DragQueryFileW(d, u32::MAX, None) {
+                let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
+                let n = DragQueryFileW(d, i, Some(&mut b));
+                v.push(String::from_utf16_lossy(&b[..n as usize]));
+            }
+            DragFinish(d);
+            emit(Ev::Drop(id, v, p.x, p.y));
+        }
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}
+
+unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (hook, created) = MSGS.with(|m| *m.borrow());
+    match m {
+        WM_TIMER => emit(Ev::Timer(wp.0)),
+        WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
+        WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_OPEN => emit(Ev::Open(wp.0)),
+        WM_APPBAR => {
+            if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
+        }
+        WM_DISPLAYCHANGE => emit(Ev::Display),
+        WM_SETTINGCHANGE => {
+            if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
+            if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
+        }
+        WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
+        // 不阻止关机；先还原任务栏设置
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(); } }
+        WM_CLOSE => { shutdown_clean(); PostQuitMessage(0); }
+        _ if m == hook && hook != 0 => emit(Ev::Shell(wp.0 as u32, lp.0)),
+        _ if m == created && created != 0 => {}
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn shutdown_clean() {
+    // 先放下界面（释放占位），再停托盘，最后恢复任务栏
+    let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    drop(a);
+    tray::stop();
+    taskbar::restore(false);
+}
+
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if obj != 0 || child != 0 || h.0.is_null() { return; }
+    if ev == EVENT_OBJECT_UNCLOAKED && tasks::class_of(h) == "Windows.UI.Core.CoreWindow" {
+        if matches!(tasks::title_of(h).as_str(), "新通知" | "New notification") { emit(Ev::Toast(h.0 as isize)); }
+        return;
+    }
+    emit(Ev::Dirty);
+}
+
+fn find_ctl() -> Option<HWND> {
+    unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
+    match args.first().map(|s| s.as_str()) {
+        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
+        Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON); return; }
+        Some("--pick") => { helper::pick_file(); return; }
+        #[cfg(feature = "shot")]
+        Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
+        Some("--restore") => {
+            migrate::close_old();
+            if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
+            taskbar::restore(true);
+            return;
+        }
+        Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
+        Some("--open") => {
+            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
+            if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(k), LPARAM(0)); } }
+            return;
+        }
+        _ => {}
+    }
+    unsafe {
+        let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
+        if GetLastError() == ERROR_ALREADY_EXISTS { return; }
+        if !migrate::run() { return; }
+        if let Err(e) = run() {
+            config::log(&format!("启动失败: {e}"));
+            shutdown_clean();
+        }
+    }
+}
+
+unsafe fn run() -> windows::core::Result<()> {
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    // 上次若异常退出，先还原，再取得真实的任务栏状态
+    taskbar::restore(false);
+    let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
+    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
+    let mk = |name: PCWSTR| CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None);
+    let ctl = mk(w!("main"))?;
+    let (top, bot) = (mk(w!("top"))?, mk(w!("bottom"))?);
+    MSGS.with(|m| *m.borrow_mut() = (RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));
+
+    let a = app::App::new(ctl, top, bot)?;
+    APP.with(|c| *c.borrow_mut() = Some(a));
+    let _ = RegisterShellHookWindow(ctl);
+    SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    emit(Ev::Dirty);
+    #[cfg(feature = "shot")]
+    { shot::run(); shutdown_clean(); return Ok(()); }
+
+    #[allow(unreachable_code)]
+    let mut m = MSG::default();
+    loop {
+        let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
+        if busy {
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                if m.message == WM_QUIT { return Ok(()); }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
+            // 与显示器刷新同步
+            if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
+        } else {
+            if !GetMessageW(&mut m, None, 0, 0).as_bool() { return Ok(()); }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}

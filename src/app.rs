@@ -1,0 +1,732 @@
+//! 应用状态与事件处理。
+use crate::bar::Bar;
+use crate::config::{log, Config, Pin};
+use crate::dock::Dock;
+use crate::gfx::*;
+use crate::popup::*;
+use crate::taskbar::AppBar;
+use crate::tasks::{self, Tasks, Win};
+use crate::*;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
+use std::time::Instant;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+
+pub const T_REFRESH: usize = 1;
+pub const T_CLOCK: usize = 2;
+pub const T_IME: usize = 3;
+pub const T_HOVER: usize = 4;
+pub const T_LEAVE: usize = 5;
+pub const T_TOAST: usize = 6;
+pub const T_DISPLAY: usize = 7;
+pub const T_TRIM: usize = 8;
+pub const T_RESERVE: usize = 9;
+pub const T_PLUG: usize = 10;
+pub const T_ICONS: usize = 11;
+pub const T_ISLE: usize = 12;
+pub const T_FLASH: usize = 13;
+pub const T_ANIM: usize = 14;
+
+/// 图标加载线程的产出：(缓存键, 像素)
+static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
+/// 控制中心异步信息
+#[derive(Clone, Default)]
+pub struct Info { pub wifi: Option<bool>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32> }
+pub static INFO: Mutex<Option<Info>> = Mutex::new(None);
+/// 应用列表图标的像素尺寸（同时用来识别这类请求）
+pub const APP_ICON: i32 = 65;
+/// 应用列表的打开序号：丢弃上一次子进程迟到的结果
+static APPS_GEN: AtomicUsize = AtomicUsize::new(0);
+/// 已通知界面但尚未处理：图标成批到达时只发一条消息
+static ICON_NOTED: AtomicBool = AtomicBool::new(false);
+fn icon_ready(ui: isize) {
+    if !ICON_NOTED.swap(true, SeqCst) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_ICON), LPARAM(0)); } }
+}
+/// 选好的自定义图标：(Dock 条目键, 文件)
+pub static PICKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// 应用列表第一屏的图标数，关闭后保留它们（不足 1 MB），下次打开立即可见
+const FIRST: usize = 35;
+pub static APPS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub struct Icons {
+    map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
+    tx: Sender<(String, String, isize, i32)>,
+    helper: RefCell<Option<crate::helper::Helper>>,
+    keep: RefCell<HashSet<String>>,
+}
+impl Icons {
+    fn new(ctl: HWND) -> Icons {
+        let (tx, rx) = channel::<(String, String, isize, i32)>();
+        let ui = ctl.0 as isize;
+        let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            while let Ok((key, target, win, size)) = rx.recv() {
+                let px = match target.as_str() {
+                    "bin:0" => tasks::stock_icon(SIID_RECYCLER),
+                    "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
+                    "" => None,
+                    t if tasks::is_image(t) => tasks::image_icon(t, size),
+                    t => tasks::shell_icon(t, size),
+                }.or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
+                let px = if target.starts_with("bin:") { px } else { px.map(crate::tile::apply) };
+                LOADED.lock().unwrap().push((key, px));
+                icon_ready(ui);
+            }
+        });
+        Icons { map: Default::default(), tx, helper: Default::default(), keep: Default::default() }
+    }
+    /// 应用列表打开：启动临时子进程
+    pub fn apps_open(&self, ctl: HWND) {
+        self.apps_stop();
+        let gen = APPS_GEN.load(SeqCst);
+        let ui = ctl.0 as isize;
+        let h = crate::helper::Helper::start(
+            move |v| {
+                let mut a = APPS.lock().unwrap();
+                if APPS_GEN.load(SeqCst) != gen || *a == v { return; }
+                *a = v;
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_INFO), LPARAM(0)); }
+            },
+            move |k, p| { if APPS_GEN.load(SeqCst) == gen { LOADED.lock().unwrap().push((k, p.map(crate::tile::apply))); icon_ready(ui); } },
+        );
+        match h { Ok(h) => *self.helper.borrow_mut() = Some(h), Err(e) => log(&format!("应用列表进程启动失败: {e}")) }
+    }
+    fn apps_stop(&self) {
+        APPS_GEN.fetch_add(1, SeqCst);
+        *self.helper.borrow_mut() = None;
+    }
+    /// 关闭：结束子进程；名称列表（几十 KB）和第一屏图标留着，下次打开不用等
+    pub fn apps_close(&self) {
+        self.apps_stop();
+        let map = self.map.borrow();
+        *self.keep.borrow_mut() = APPS.lock().unwrap().iter().take(FIRST).filter(|a| matches!(map.get(&a.1), Some(Some(_)))).map(|a| a.1.clone()).collect();
+    }
+    /// 取图标；没有则排队加载并返回 None
+    pub fn get(&self, key: &str, target: &str, win: isize, size: i32) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
+        self.map.borrow_mut().insert(key.into(), None);
+        if size == APP_ICON {
+            if let Some(h) = &*self.helper.borrow() { h.icon(target); }
+        } else { let _ = self.tx.send((key.into(), target.into(), win, size)); }
+        None
+    }
+    /// 返回 (有应用列表的图标, 有其他图标)
+    fn drain(&self, g: &Gfx) -> (bool, bool) {
+        ICON_NOTED.store(false, SeqCst);
+        let mut r = (false, false);
+        for (k, p) in LOADED.lock().unwrap().drain(..) {
+            let b = p.and_then(|(n, px)| g.bitmap(n, &px));
+            if k.starts_with("shell:") { r.0 = true } else { r.1 = true }
+            // 已不需要的（面板关了）直接丢弃
+            if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
+        }
+        r
+    }
+    pub fn clear(&self) { self.keep.borrow_mut().clear(); self.map.borrow_mut().clear(); }
+    pub fn retain(&self, f: impl Fn(&str) -> bool) { let keep = self.keep.borrow(); self.map.borrow_mut().retain(|k, _| f(k) || keep.contains(k)); }
+}
+
+pub struct App {
+    pub g: Gfx,
+    pub cfg: Config,
+    pub ctl: HWND,
+    pub scale: f32,
+    pub screen: RECT,
+    pub icons: Icons,
+    tasks: Tasks,
+    pub wins: Vec<Win>,
+    pub fg: isize,
+    pub mru: Vec<isize>,
+    pub flash: HashSet<isize>,
+    pub bar: Bar,
+    pub dock: Dock,
+    pub pop: Option<Popup>,
+    pub toast: Option<Popup>,
+    pub audio: Option<sys::Audio>,
+    top: AppBar,
+    bot: AppBar,
+    pub full: bool,
+    pending: bool,
+    look: (isize, usize, String),
+    pub closed_at: Option<(u32, Instant)>,
+    pub plugins: crate::plugin::Host,
+    hot: usize,
+    /// 被其他程序占用或写错的快捷键
+    pub hot_bad: Vec<String>,
+    icons_due: bool,
+    /// 设置窗口，与弹出面板互不影响
+    pub prefs: Option<Popup>,
+    /// 设置页各分组卡片的高度
+    pub tall: RefCell<Vec<f32>>,
+    pub island: Option<crate::island::Island>,
+    /// 顶栏音乐动画的叠加层：只有十几像素宽，跳动时不必重绘整条顶栏
+    eq: Option<Surface>,
+    /// 平滑后的输出电平
+    pub level: f32,
+    pub born: Instant,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.top.release();
+        self.bot.release();
+    }
+}
+
+fn primary() -> (RECT, f32) {
+    unsafe {
+        let m = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(m, &mut i);
+        let (mut dx, mut dy) = (0, 0);
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(m, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        if dx == 0 { dx = GetDpiForSystem(); }
+        (i.rcMonitor, dx as f32 / 96.0)
+    }
+}
+
+/// 首次运行：沿用系统任务栏上已固定的应用
+fn import_pins() -> Vec<Pin> {
+    let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
+    let mut v = vec![Pin { name: "文件资源管理器".into(), target: format!("{win}\\explorer.exe"), ..Default::default() }];
+    let d = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| !x.eq_ignore_ascii_case("lnk")) { continue; }
+        let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case("file explorer") || name == "文件资源管理器" { continue; }
+        v.push(Pin { name, target: p.to_string_lossy().into(), ..Default::default() });
+    }
+    v
+}
+
+/// 把外观设置同步到绘图层
+fn look(g: &mut Gfx, c: &Config) {
+    g.dark = c.dark();
+    g.accent = rgba(c.accent, 1.0);
+    (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
+    g.enable_glass(c.needs_glass());
+    crate::tile::ON.store(c.tile, SeqCst);
+}
+
+impl App {
+    pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
+        let mut cfg = Config::load();
+        if cfg.first_run {
+            cfg.pins = import_pins();
+            cfg.save();
+        }
+        let mut g = Gfx::new()?;
+        look(&mut g, &cfg);
+        let (screen, scale) = primary();
+        let mut a = App {
+            icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
+            bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
+            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, pending: false, look: (0, 0, String::new()), closed_at: None,
+            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, prefs: None, tall: Default::default(), island: None, eq: None, level: 0.0, born: Instant::now(),
+            g, cfg, ctl, scale, screen,
+        };
+        a.wall();
+        // 守护进程先就位，才允许隐藏任务栏
+        if a.cfg.hide_taskbar {
+            if taskbar::spawn_watchdog() { taskbar::hide(); } else { log("守护进程启动失败，保留系统任务栏"); }
+        }
+        if a.cfg.tray_host { tray::start(ctl); }
+        a.arrange();
+        a.fg = unsafe { GetForegroundWindow().0 as isize };
+        a.refresh();
+        a.bar_status();
+        sys::watch_net(ctl);
+        sys::watch_desktops(ctl);
+        notify::start(ctl);
+        a.arm_clock();
+        a.timer(T_IME, 1000);
+        a.timer(T_TRIM, 8000);
+        a.timer(T_RESERVE, 1200);
+        a.hotkeys();
+        if !a.cfg.plugins.is_empty() {
+            a.plugins.load(&a.cfg, false);
+            a.sync_dock();
+            a.plug_sync();
+        }
+        Ok(a)
+    }
+
+    pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
+    pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
+
+    fn arm_clock(&self) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let ms = if self.cfg.secs() && self.cfg.has("clock") { 1000 - t.wMilliseconds as u32 } else { (60 - t.wSecond as u32) * 1000 - t.wMilliseconds as u32 };
+        self.timer(T_CLOCK, ms + 5);
+    }
+
+    fn hotkeys(&mut self) {
+        for i in 1..=self.hot { unsafe { let _ = UnregisterHotKey(Some(self.ctl), i as i32); } }
+        self.hot_bad.clear();
+        self.hot = self.cfg.hotkeys.len();
+        for (i, h) in self.cfg.hotkeys.iter().enumerate() {
+            let ok = sys::parse_hotkey(&h.keys).is_some_and(|(m, k)| unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, HOT_KEY_MODIFIERS(m) | MOD_NOREPEAT, k) }.is_ok());
+            if !ok { log(&format!("快捷键不可用: {}", h.keys)); self.hot_bad.push(h.keys.clone()); }
+        }
+    }
+    fn hotkey(&mut self, i: usize) {
+        let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
+        match h.target.as_str() {
+            ":apps" => self.open_by_code(3),
+            ":settings" => self.open_by_code(4),
+            ":control" => self.open_by_code(1),
+            ":autohide" => self.flip("autohide"),
+            t => tasks::launch(t, &h.args),
+        }
+    }
+
+    /// 运行到期的插件并安排下一次；没有启用插件时不留任何定时器
+    pub fn plug_tick(&mut self) {
+        if self.full { return self.untimer(T_PLUG); }
+        let bar = self.cfg.has("plugins");
+        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
+        if i { self.island_update(); }
+        if b { self.draw_bar(); }
+        if d { self.dock.dirty = true; }
+        match self.plugins.wait(bar) { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+    }
+
+    /// 启用的插件变了：按需开关媒体监听、灵动岛
+    pub fn plug_sync(&mut self) {
+        let (on, lyrics, online) = self.plugins.media_needs();
+        media::want(on, lyrics, online, self.ctl);
+        self.plug_tick();
+        self.island_sync();
+        self.anim();
+    }
+
+    /// 音乐动画：只在播放、可见且非省电模式时每 90 毫秒跑一次
+    pub fn anim(&mut self) {
+        let bar = self.bar.eq.filter(|_| self.cfg.bar && !self.full);
+        let isle = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none()) && (self.plugins.at(plugin::Place::Island).any(|p| p.anim) || self.island.as_ref().is_some_and(|i| i.open));
+        let run = !self.full && (bar.is_some() || isle) && media::playing() && !sys::saver();
+        self.level = if run { let p = self.audio.as_ref().map(|a| a.peak()).unwrap_or(0.0); if p > self.level { p } else { self.level * 0.72 + p * 0.28 } } else { 0.0 };
+        match bar {
+            None => self.eq = None,
+            Some(r) => {
+                if self.eq.is_none() { self.eq = Surface::bare(SURF_CLASS, false, self.scale).ok().inspect(|s| s.pass()); }
+                let (s, lit) = (self.scale, self.bar.ink);
+                if let Some(q) = &mut self.eq {
+                    q.place(self.screen.left + (r.x * s) as i32, self.screen.top + (r.y * s) as i32, (r.w * s).round() as i32, (r.h * s).round() as i32);
+                    let (level, t) = (self.level, self.born.elapsed().as_secs_f32());
+                    self.g.ink.set(lit);
+                    q.draw(&self.g, |g| crate::island::bars(g, R::new(1.0, r.h * 0.25, r.w - 2.0, r.h * 0.5), level, t, g.fg()));
+                    self.g.ink.set(0);
+                }
+            }
+        }
+        if isle && run { self.island_draw(); }
+        if run { self.timer(T_ANIM, 90); } else { self.untimer(T_ANIM); }
+    }
+
+    pub fn wall(&self) {
+        let s = self.screen;
+        crate::wall::load(self.ctl, s.right - s.left, s.bottom - s.top, (self.cfg.bar_total() * self.scale) as i32);
+    }
+
+    /// 设置变化后统一生效：只处理真正改变的部分
+    pub fn apply(&mut self, old: &Config) {
+        let glass = self.g.has_glass();
+        look(&mut self.g, &self.cfg);
+        let n = self.cfg.clone();
+        if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
+        if n.hide_taskbar != old.hide_taskbar {
+            if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
+        }
+        if n.hotkeys != old.hotkeys { self.hotkeys(); }
+        if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
+        if n.tile != old.tile { self.icons.clear(); }
+        self.plugins.set(&n.sets);
+        if n.plugins != old.plugins { self.plugins.sync(&n.plugins, false); }
+        n.save();
+        self.sync_dock();
+        self.plug_sync();
+        if glass != self.g.has_glass() {
+            // 毛玻璃开关需要重建窗口，设置面板也一起重开
+            self.rebuild_surfaces();
+            self.prefs_rebuild();
+        } else { self.arrange(); }
+        self.over();
+        self.draw_pop();
+        self.draw_prefs();
+    }
+    pub fn reload(&mut self) {
+        let old = std::mem::replace(&mut self.cfg, Config::load());
+        self.plugins.load(&self.cfg, true);
+        self.apply(&old);
+    }
+
+    /// 占位、定位、重绘全部
+    pub fn arrange(&mut self) {
+        if self.cfg.bar { self.top.reserve(self.screen, (self.cfg.bar_total() * self.scale).round() as i32); } else { self.top.release(); }
+        if self.cfg.autohide { self.bot.release(); } else { self.bot.reserve(self.screen, (self.dock.reserve(&self.cfg) * self.scale).round() as i32); }
+        self.draw_bar();
+        self.layout_dock();
+    }
+
+    /// Explorer 切换任务栏状态是异步的，可能冲掉占位；核对实际工作区，不符就重新登记
+    fn check_reserve(&mut self) {
+        let mut r = RECT::default();
+        unsafe { let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+        let top = self.screen.top + (self.cfg.bar_total() * self.scale).round() as i32;
+        let bot = self.screen.bottom - if self.cfg.autohide { 0 } else { (self.dock.reserve(&self.cfg) * self.scale).round() as i32 };
+        if r.top < top || r.bottom > bot {
+            self.top.release();
+            self.bot.release();
+            self.arrange();
+        }
+    }
+
+    pub fn redraw_all(&mut self) {
+        self.draw_bar();
+        self.layout_dock();
+        self.draw_pop();
+        self.draw_prefs();
+    }
+
+    pub fn dirty(&mut self) {
+        if !self.pending { self.pending = true; self.timer(T_REFRESH, 60); }
+    }
+
+    fn refresh(&mut self) {
+        self.pending = false;
+        let w = self.tasks.list();
+        let f = unsafe { GetForegroundWindow() };
+        if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
+            let id = f.0 as isize;
+            if self.fg != id { self.fg = id; }
+            self.mru.retain(|h| *h != id);
+            self.mru.insert(0, id);
+            self.mru.truncate(64);
+            self.flash.remove(&id);
+        }
+        self.check_full();
+        self.over();
+        let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone())).collect::<Vec<_>>();
+        let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
+        let changed = ids(&w) != ids(&self.wins);
+        let badge = changed || badges(&w) != badges(&self.wins);
+        self.wins = w;
+        self.flash.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
+        if changed || self.dock.items.is_empty() { self.sync_dock(); }
+        // 只在看得见的内容变化时重绘（有些应用的标题每秒变很多次）
+        let look = (self.fg, self.flash.len(), self.active().map(|w| self.name_of(w)).unwrap_or_default());
+        if changed || badge || look != self.look {
+            self.look = look;
+            self.dock.dirty = true;
+            self.draw_bar();
+        }
+        if let Some(Popup { kind: Kind::Preview(k), .. }) = &self.pop {
+            let k = k.clone();
+            if !self.wins.iter().any(|w| w.key == k) { self.close_pop(); } else if changed { self.draw_pop(); }
+        }
+    }
+
+    /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色
+    fn over(&mut self) {
+        let k = self.cfg.bar_max;
+        let mut n = None;
+        if k != 0 && self.cfg.bar && !self.full && self.fg != 0 {
+            let h = tasks::hw(self.fg);
+            let (s, mut r) = (self.screen, RECT::default());
+            let edge = s.top + (self.cfg.bar_total() * self.scale).round() as i32;
+            let (vis, zoomed) = unsafe { let _ = GetWindowRect(h, &mut r); (IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(), IsZoomed(h).as_bool()) };
+            let here = r.left < s.right && r.right > s.left && r.top < s.bottom && r.bottom > s.top;
+            if vis && here && (zoomed || (r.top <= edge + 2 && r.right - r.left >= (s.right - s.left) * 95 / 100)) {
+                // 跟随颜色：取顶栏正下方一行；取不到时沿用上次
+                let c = if k == 2 { crate::wall::row(s.left, r.top.max(edge) + 3, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
+                n = Some((k, c));
+            }
+        }
+        if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
+    }
+
+    fn check_full(&mut self) {
+        let f = unsafe { GetForegroundWindow() };
+        let mut full = false;
+        if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() && !matches!(tasks::class_of(f).as_str(), "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging") {
+            let mut r = RECT::default();
+            unsafe { let _ = GetWindowRect(f, &mut r); }
+            let s = self.screen;
+            // 仅在窗口覆盖整块屏幕（包含我们占用的区域）时才算全屏
+            full = r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom && !unsafe { IsZoomed(f) }.as_bool()
+                || (r.left == s.left && r.top == s.top && r.right == s.right && r.bottom == s.bottom);
+        }
+        if full != self.full {
+            self.full = full;
+            if full { self.close_pop(); }
+            self.bar.surf.show(!full && self.cfg.bar);
+            self.dock.surf.show(!full);
+            if !full { self.draw_bar(); self.dock.dirty = true; }
+            // 全屏时插件全部暂停，退出后继续
+            self.plug_tick();
+            self.island_draw();
+            self.anim();
+        }
+    }
+
+    pub fn bar_status(&mut self) {
+        self.bar.net = sys::net();
+        self.bar.battery = sys::battery();
+        self.bar.desks = sys::desktops();
+        self.bar.vol = self.audio.as_ref().and_then(|a| a.get());
+    }
+
+    pub fn info_async(&self) {
+        let ui = self.ctl.0 as isize;
+        let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (wifi, bt) = sys::radios();
+            *INFO.lock().unwrap() = Some(Info { wifi, bt, media: sys::media(), bright: sys::brightness() });
+            let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_INFO), LPARAM(0));
+            CoUninitialize();
+        });
+    }
+    /// 在工作线程执行后刷新控制中心
+    pub fn bg(&self, f: impl FnOnce() + Send + 'static) {
+        let ui = self.ctl.0 as isize;
+        let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            f();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let _ = PostMessageW(Some(HWND(ui as _)), WM_OPEN, WPARAM(100), LPARAM(0));
+            CoUninitialize();
+        });
+    }
+
+    pub fn animating(&self) -> bool { self.dock.dirty || self.dock.moving(&self.cfg) || self.island.as_ref().is_some_and(|i| i.moving()) }
+
+    pub fn tick(&mut self) {
+        if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
+        if !self.dock.dirty && !self.dock.moving(&self.cfg) { return; }
+        self.dock.step(&self.cfg.o);
+        self.draw_dock();
+    }
+
+    pub fn handle(&mut self, e: Ev) {
+        #[cfg(feature = "shot")]
+        crate::shot::trace(&e);
+        let own = match &e {
+            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) => self.is_prefs(*h),
+            _ => false,
+        };
+        if own { self.in_prefs(|a| a.route(e)) } else { self.route(e) }
+    }
+
+    fn route(&mut self, e: Ev) {
+        match e {
+            Ev::Wall => self.wall(),
+            Ev::Focus(_) => if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); },
+            Ev::Dirty => self.dirty(),
+            Ev::Shell(c, h) => {
+                match c & 0xFF {
+                    6 if c & 0x8000 != 0 => { if h != self.fg { self.flash.insert(h); } }
+                    4 => { self.flash.remove(&h); }
+                    _ => {}
+                }
+                self.dirty();
+            }
+            Ev::FullScreen => self.dirty(),
+            Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
+            Ev::Timer(T_CLOCK) => {
+                self.arm_clock();
+                if self.bar.minute_changed() {
+                    // 「夜间自动」按钟点切换
+                    if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark { self.g.dark = self.cfg.dark(); self.redraw_all(); }
+                    self.bar.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); if !self.full { self.check_reserve(); } }
+                if !self.full { self.draw_bar(); }
+            }
+            Ev::Timer(T_IME) => {
+                self.check_full();
+                // 标签页切换等会改变窗口颜色却没有事件，每秒核对一次
+                if self.cfg.bar_max == 2 && self.bar.over.is_some() { self.over(); }
+                notify::poll();
+                if !self.full && self.fg != 0 {
+                    // 没显示输入法状态就不去询问
+                    let s = if self.cfg.has("ime") { sys::ime(tasks::hw(self.fg)) } else { String::new() };
+                    if s != self.bar.ime { self.bar.ime = s; self.draw_bar(); }
+                }
+            }
+            Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.dock.armed = false; self.hover_preview(); }
+            Ev::Timer(T_LEAVE) => {
+                self.untimer(T_LEAVE);
+                if self.dock.mouse.is_some() && self.dock.drag.is_none() && !self.dock.cursor_over() { self.dock.mouse = None; self.dock.dirty = true; }
+                let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || self.dock.mouse.is_some();
+                if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }
+            }
+            Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
+            Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
+            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); self.check_reserve(); }
+            Ev::Timer(T_TRIM) => {
+                // 启动期加载的临时内存归还系统，仅此一次
+                self.untimer(T_TRIM);
+                unsafe { let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess()); }
+            }
+            Ev::Timer(T_PLUG) => self.plug_tick(),
+            Ev::Timer(T_ANIM) => self.anim(),
+            Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
+            Ev::Timer(T_FLASH) => {
+                self.untimer(T_FLASH);
+                if let Some(i) = &mut self.island { i.flash = None; }
+                self.island_update();
+                self.draw_bar();
+                self.anim();
+            }
+            Ev::Timer(T_ICONS) => {
+                self.untimer(T_ICONS);
+                self.icons_due = false;
+                if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.draw_pop(); }
+            }
+            Ev::Timer(_) => {}
+            Ev::Hotkey(i) => self.hotkey(i),
+            Ev::Note(n) => self.note(n),
+            Ev::Display => self.timer(T_DISPLAY, 600),
+            Ev::Theme => {
+                look(&mut self.g, &self.cfg);
+                self.redraw_all();
+            }
+            Ev::Power => {
+                let old = std::mem::replace(&mut self.bar.battery, sys::battery());
+                self.draw_bar();
+                if let (Some(a), Some(b)) = (old, self.bar.battery) { if a.1 != b.1 { self.island_flash(crate::island::Flash::Power(b.0, b.1)); } }
+            }
+            Ev::Toast(h) => {
+                notify::send(notify::Cmd::Sync);
+                if self.cfg.own_toasts && notify::allowed() {
+                    // 仅移出屏幕，通知本身仍保留在通知中心
+                    unsafe { let _ = SetWindowPos(tasks::hw(h), None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS); }
+                }
+            }
+            Ev::Open(k) => self.open_by_code(k),
+            Ev::Move(h, x, y) => self.on_move(h, x, y),
+            Ev::Leave(h) => self.on_leave(h),
+            Ev::Down(h, b, x, y) => self.on_down(h, b, x, y),
+            Ev::Up(h, b, x, y) => self.on_up(h, b, x, y),
+            Ev::Dbl(h, x, y) => {
+                if h == self.bar.surf.hwnd.0 as isize { self.bar_click(3, x, y); } else if self.on_title(x, y) { self.run(Act::Win(2)); } else { self.on_down(h, 0, x, y); }
+            }
+            Ev::Wheel(h, d) => {
+                if h == self.bar.surf.hwnd.0 as isize {
+                    if let (Some(a), Some((v, _))) = (&self.audio, self.bar.vol) { a.set(v + d as f32 / 120.0 * 0.02); }
+                } else if h == self.dock.surf.hwnd.0 as isize { self.dock_wheel(d); }
+                else if self.is_pop(h) { self.pop_wheel(d); }
+            }
+            Ev::Key(h, k) => if self.is_pop(h) { self.pop_key(k) },
+            Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
+            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.commit(),
+            Ev::Blur(h) => if self.is_pop(h) {
+                let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
+                self.close_pop();
+                self.closed_at = Some((k, Instant::now()));
+            },
+            Ev::Drop(h, f, x, _) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x) },
+        }
+    }
+
+    fn relocate(&mut self) {
+        let (s, k) = primary();
+        self.close_pop();
+        self.toast = None;
+        if k != self.scale {
+            self.scale = k;
+            self.prefs = None;
+            if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
+                self.bar.surf = b.surf;
+                self.dock.surf = d.surf;
+                self.dock.sensor = d.sensor;
+            }
+            self.icons.retain(|_| false);
+            self.eq = None;
+            self.island = None;
+        }
+        self.screen = s;
+        self.wall();
+        taskbar::keep_hidden();
+        self.arrange();
+        self.island_sync();
+        self.timer(T_RESERVE, 1500);
+        self.dirty();
+    }
+
+    pub fn rebuild_surfaces(&mut self) {
+        if let (Ok(b), Ok(d)) = (Bar::new(&self.g, self.scale), Dock::new(&self.g, self.scale)) {
+            self.bar.surf = b.surf;
+            self.dock.surf = d.surf;
+            self.dock.sensor = d.sensor;
+        }
+        self.arrange();
+    }
+
+    fn note(&mut self, n: usize) {
+        match n {
+            NOTE_WALL => { self.draw_bar(); self.dock.dirty = true; }
+            NOTE_TRAY => { self.draw_bar(); if matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { self.draw_pop(); } }
+            NOTE_TASKS => self.dock.dirty = true,
+            NOTE_EXPLORER => {
+                // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
+                if self.cfg.hide_taskbar { taskbar::hide(); }
+                self.top.release();
+                self.bot.release();
+                self.arrange();
+            }
+            NOTE_STATUS => { self.bar_status(); self.draw_bar(); }
+            NOTE_VOLUME => {
+                let old = std::mem::replace(&mut self.bar.vol, self.audio.as_ref().and_then(|a| a.get()));
+                self.draw_bar();
+                if let (true, Some((v, m))) = (old != self.bar.vol, self.bar.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
+                if matches!(self.pop, Some(Popup { kind: Kind::Control, .. })) { self.draw_pop(); }
+            }
+            NOTE_AUDIODEV => {
+                if let Some(a) = &mut self.audio { a.rebind(); }
+                self.note(NOTE_VOLUME);
+            }
+            NOTE_NOTIF => {
+                self.next_toast();
+                self.draw_bar();
+                if matches!(self.pop, Some(Popup { kind: Kind::Clock, .. })) { self.draw_pop(); }
+            }
+            NOTE_ICON => {
+                let (apps, other) = self.icons.drain(&self.g);
+                if other { self.dock.dirty = true; }
+                // 图标陆续到达，攒一批再重绘整个面板
+                if apps && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
+                if self.toast.is_some() { self.draw_toast(); }
+            }
+            NOTE_INFO => if matches!(self.pop, Some(Popup { kind: Kind::Control | Kind::Apps, .. })) { self.draw_pop(); },
+            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); self.dock.dirty |= self.plugins.at(plugin::Place::Dock).any(|p| p.cover); self.anim(); }
+            NOTE_PLUGIN => {
+                if self.plugins.drain() {
+                    self.draw_bar();
+                    self.island_update();
+                    self.dock.dirty = true;
+                    self.draw_prefs();
+                }
+            }
+            NOTE_PICKED => {
+                let v = std::mem::take(&mut *PICKED.lock().unwrap());
+                for (k, f) in v { self.set_icon(&k, f); }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_pop(&self, h: isize) -> bool { self.pop.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
+
+    pub fn active(&self) -> Option<&Win> { self.wins.iter().find(|w| w.hwnd == self.fg) }
+
+    pub fn name_of(&self, w: &Win) -> String {
+        if let Some(i) = self.dock.items.iter().chain(&self.dock.others).find(|i| i.key == w.key) { return i.name.clone(); }
+        w.title.clone()
+    }
+}

@@ -1,0 +1,4 @@
+target/
+# 只保留应急恢复脚本，exe 和插件副本不入库
+dist/*
+!dist/*.cmd

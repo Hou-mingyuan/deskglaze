@@ -1,0 +1,639 @@
+//! 设置窗口：左侧分类、右侧分组卡片，每一行对应配置里的一个键，改完立即生效。
+//! 与弹出面板不同，它是一个普通窗口：可拖动、最小化、拉高，点别处不会消失。
+use crate::app::*;
+use crate::config::*;
+use crate::gfx::*;
+use crate::plugin::Ctl;
+use crate::popup::*;
+use crate::*;
+use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
+
+/// 边栏与内容区的宽度
+const SIDE: f32 = 176.0;
+const W: f32 = 520.0;
+/// 内容区左边缘
+const CX: f32 = M + SIDE;
+/// 标题行高度
+const TOP: f32 = 52.0;
+const TABS: [(&str, u32, u32); 6] = [("风格", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
+const PLUG: usize = 5;
+const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
+const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm", "yyyy-MM-dd HH:mm", "M/d ddd tth:mm"];
+const APP_KEYS: [(&str, &str); 4] = [("关闭", ""), ("Alt+空格", "alt+space"), ("Ctrl+`", "ctrl+`"), ("Ctrl+Alt+空格", "ctrl+alt+space")];
+
+/// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
+struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool }
+const PRESETS: [Preset; 6] = [
+    Preset { name: "液态玻璃", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true },
+    Preset { name: "清透玻璃", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true },
+    Preset { name: "毛玻璃", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true },
+    Preset { name: "经典", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false },
+    Preset { name: "透明", note: "只留图标", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true },
+    Preset { name: "纯色", note: "最省资源", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true },
+];
+impl Preset {
+    /// 顶栏始终贴边、满宽，与 macOS 一致
+    fn put(&self, o: &mut Opts) {
+        (o.style, o.alpha, o.blur, o.radius, o.margin, o.tile) = (self.style, self.alpha, self.blur, self.radius, self.margin, self.tile);
+        ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
+    }
+    fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
+}
+
+/// 逐行排版；滚出可视区的部分不接收点击。
+/// 卡片要先知道高度才能画底色：测量那一遍记下各组高度，正式绘制时取用
+struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32 }
+impl Rows<'_> {
+    const X: f32 = CX + 30.0;
+    /// 控件的左、右边缘
+    const L: f32 = CX + 172.0;
+    const R: f32 = CX + W - 30.0;
+    fn over(&self, r: R) -> bool { r.has(self.m.0, self.m.1) && self.m.1 >= self.top && self.m.1 < self.bot }
+    fn hit(&mut self, r: R, a: Act) {
+        let (t, b) = (r.y.max(self.top), (r.y + r.h).min(self.bot));
+        if b > t { self.hits.push((R::new(r.x, t, r.w, b - t), a)); }
+    }
+    /// 开始一行：需要时开新卡片，行间画细线
+    fn row(&mut self) {
+        if self.last == self.y { return; }
+        self.last = self.y;
+        if self.from.is_some() { self.g.fill(R::new(Self::X, self.y - 0.5, Self::R - Self::X, 0.7), 0.0, self.g.line()); return; }
+        self.from = Some(self.y);
+        if !self.g.dry.get() { if let Some(h) = self.tall.borrow().get(self.gi) { self.g.fill(R::new(CX + 18.0, self.y, W - 36.0, *h), 12.0, self.g.card()); } }
+        self.gi += 1;
+    }
+    /// 结束当前卡片
+    fn end(&mut self) {
+        let Some(f) = self.from.take() else { return };
+        if self.g.dry.get() { self.tall.borrow_mut().push(self.y - f); }
+        self.y += 8.0;
+    }
+    fn head(&mut self, t: &str) {
+        self.end();
+        self.y += 6.0;
+        self.g.text(t, R::new(CX + 26.0, self.y, 400.0, 20.0), 12.5, true, Al::L, self.g.fg());
+        self.y += 26.0;
+    }
+    fn note(&mut self, t: &str) {
+        self.end();
+        self.g.text(t, R::new(CX + 26.0, self.y - 3.0, W - 52.0, 18.0), 11.0, false, Al::L, self.g.fg2());
+        self.y += 20.0;
+    }
+    fn label(&self, t: &str) { self.g.text(t, R::new(Self::X, self.y, Self::L - Self::X, 38.0), 13.0, false, Al::L, self.g.fg()); }
+    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) {
+        self.row();
+        let g = self.g;
+        let h = if sub.is_empty() { 38.0 } else { 50.0 };
+        g.text(t, R::new(Self::X, self.y + if sub.is_empty() { 0.0 } else { 7.0 }, W - 160.0, if sub.is_empty() { h } else { 20.0 }), 13.0, false, Al::L, g.fg());
+        if !sub.is_empty() { g.text(sub, R::new(Self::X, self.y + 26.0, W - 150.0, 16.0), 11.0, false, Al::L, g.fg2()); }
+        let b = R::new(Self::R - 40.0, self.y + h / 2.0 - 10.5, 40.0, 21.0);
+        g.fill(b, 10.5, if v { g.accent } else { g.track() });
+        g.knob(R::new(b.x + if v { 15.0 } else { 2.0 }, b.y + 2.0, 23.0, 17.0));
+        self.hit(R::new(CX + 18.0, self.y, W - 36.0, h), a);
+        self.y += h;
+    }
+    fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, "", v, Act::Toggle(k)); }
+    fn slide_at(&mut self, t: &str, v: f32, show: &str, a: Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
+        g.text(show, R::new(Self::R - 64.0, self.y, 64.0, 38.0), 12.0, false, Al::R, g.fg2());
+        let mut h = vec![];
+        slider(g, &mut h, Self::L, self.y + 6.0, Self::R - Self::L - 74.0, v, 0, a);
+        for (r, a) in h { self.hit(r, a); }
+        self.y += 38.0;
+    }
+    fn slide(&mut self, t: &str, k: &'static str, show: impl Fn(f32) -> String) {
+        let Some((v, lo, hi)) = self.o.num(k) else { return };
+        let v = *v;
+        self.slide_at(t, (v - lo) / (hi - lo), &show(v), Act::Slide(k));
+    }
+    /// 右侧分段选择
+    fn seg(&mut self, t: &str, x: f32, opts: &[&str], cur: Option<usize>, a: impl Fn(usize) -> Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
+        let bg = R::new(x, self.y + 6.0, Self::R - x, 26.0);
+        g.fill(bg, 13.0, g.track());
+        // 按文字长短分配宽度，长选项不会被截断
+        let tw: Vec<f32> = opts.iter().map(|s| g.width(s, 12.0, false) + 12.0).collect();
+        let extra = (bg.w - tw.iter().sum::<f32>()) / opts.len() as f32;
+        let mut x = bg.x;
+        for (i, s) in opts.iter().enumerate() {
+            let r = R::new(x, bg.y, tw[i] + extra, 26.0);
+            x += r.w;
+            let on = cur == Some(i);
+            if on { g.knob(r.inset(2.0)); } else if self.over(r) { g.fill(r.inset(2.0), 11.0, g.hover()); }
+            g.text(s, r, 12.0, on, Al::C, if on { g.on_knob() } else { g.fg() });
+            self.hit(r, a(i));
+        }
+        self.y += 38.0;
+    }
+    fn pick(&mut self, t: &str, k: &'static str, opts: &[&str]) {
+        let c = self.o.pick(k).map(|p| *p.0 as usize);
+        self.seg(t, Self::L, opts, c, |i| Act::Pick(k, i as u8));
+    }
+    /// 颜色圆点；None 是「自动」
+    fn dots(&mut self, t: &str, cs: &[Option<u32>], cur: Option<u32>, a: impl Fn(Option<u32>) -> Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
+        let mut x = Self::R - cs.len() as f32 * 30.0;
+        for c in cs {
+            let q = R::new(x + 4.0, self.y + 6.0, 26.0, 26.0);
+            g.circle(q.x + 13.0, q.y + 13.0, 9.0, c.map(|c| rgba(c, 1.0)).unwrap_or(g.track()));
+            if c.is_none() { g.text("A", q, 11.0, true, Al::C, g.fg()); }
+            if *c == cur { g.stroke(q.inset(1.0), 12.0, if let Some(c) = c { rgba(*c, 1.0) } else { g.fg2() }, 1.8); }
+            self.hit(q, a(*c));
+            x += 30.0;
+        }
+        self.y += 38.0;
+    }
+    fn btn(&mut self, r: R, t: &str, c: C, a: Act) {
+        let g = self.g;
+        g.fill(r, r.h / 2.0, g.track());
+        if self.over(r) { g.fill(r, r.h / 2.0, g.hover()); }
+        g.text(t, r, 12.5, false, Al::C, c);
+        self.hit(r, a);
+    }
+    /// 一行等宽按钮
+    fn btns(&mut self, v: Vec<(&str, C, Act)>) {
+        self.end();
+        let n = v.len() as f32;
+        let w = (W - 36.0 - (n - 1.0) * 8.0) / n;
+        for (i, (t, c, a)) in v.into_iter().enumerate() { self.btn(R::new(CX + 18.0 + i as f32 * (w + 8.0), self.y, w, 30.0), t, c, a); }
+        self.y += 40.0;
+    }
+    fn field(&mut self, t: &str, v: &str, on: bool, a: Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
+        let r = R::new(Self::L, self.y + 6.0, Self::R - Self::L, 26.0);
+        g.fill(r, 7.0, g.track());
+        if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
+        // 太长时显示末尾，光标始终可见
+        let mut s = v;
+        while g.width(s, 12.5, false) > r.w - 20.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
+        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, g.fg());
+        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        self.hit(r, a);
+        self.y += 38.0;
+    }
+}
+
+fn px(v: f32) -> String { format!("{v:.0}") }
+fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
+
+impl App {
+    pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let s = self.scale;
+        let sh = (self.screen.bottom - self.screen.top) as f32 / s;
+        // 绿色按钮只拉高，与 macOS 的系统设置一致
+        let full = sh - self.cfg.bar_total() - if self.cfg.autohide { 0.0 } else { self.dock.reserve(&self.cfg) } - 12.0;
+        let h = if p.zoom { full } else { full.clamp(320.0, 620.0) };
+        let rad = self.pop_rad(&p.kind);
+        // 内容区近乎不透明，边栏透出玻璃
+        g.clip(Some(R::new(CX, M, W, h)));
+        g.fill(R::new(CX - 40.0, M, W + 40.0, h), rad, if g.dark { rgba(0x1E1E20, 0.86) } else { rgba(0xF7F7F9, 0.88) });
+        g.clip(None);
+        g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
+        hits.push((R::new(M, M, SIDE + W, TOP), Act::WinMove));
+
+        // 红黄绿按钮，鼠标靠近时显示符号
+        let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
+        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, 0xE740)].into_iter().enumerate() {
+            let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
+            g.circle(x, y, 6.3, rgba(c, 1.0));
+            g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
+            if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
+            hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
+        }
+        for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
+            let r = R::new(M + 10.0, M + TOP + i as f32 * 34.0, SIDE - 20.0, 32.0);
+            let on = p.tab == i;
+            if on { g.fill(r, 9.0, g.accent); } else if r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
+            let q = R::new(r.x + 8.0, r.y + 5.5, 21.0, 21.0);
+            g.fill(q, 5.5, rgba(c, 1.0));
+            g.fill(R::new(q.x, q.y, 21.0, 10.0), 5.5, rgba(0xFFFFFF, 0.12));
+            g.glyph(ic, q, 12.0, rgba(0xFFFFFF, 1.0));
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, 32.0), 13.0, false, Al::L, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+            hits.push((r, Act::Tab(i)));
+        }
+
+        // 标题；插件子页面多一个返回按钮
+        let page = p.page.as_ref().and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
+        let mut tx = CX + 24.0;
+        if page.is_some() {
+            let b = R::new(CX + 16.0, M + 11.0, 30.0, 28.0);
+            g.fill(b, 14.0, g.track());
+            if b.has(p.mouse.0, p.mouse.1) { g.fill(b, 14.0, g.hover()); }
+            g.glyph(0xE76B, b, 11.0, g.fg());
+            hits.push((b, Act::PlugPage(String::new())));
+            tx = CX + 58.0;
+        }
+        g.text(page.map(|x| x.name.as_str()).unwrap_or(TABS[p.tab].0), R::new(tx, M + 10.0, 380.0, 30.0), 16.0, true, Al::L, g.fg());
+
+        let (top, bot) = (M + TOP, M + h - 8.0);
+        if g.dry.get() { self.tall.borrow_mut().clear(); }
+        g.clip(Some(R::new(CX, top, W, bot - top)));
+        let mut r = Rows { g, hits, m: p.mouse, y: top - p.scroll, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN };
+        match (p.tab, page) {
+            (_, Some(x)) => self.page_plug(&mut r, x, p),
+            (0, _) => self.tab_style(&mut r),
+            (1, _) => self.tab_dock(&mut r),
+            (2, _) => self.tab_bar(&mut r),
+            (3, _) => self.tab_note(&mut r),
+            (4, _) => self.tab_sys(&mut r),
+            _ => self.tab_plug(&mut r),
+        }
+        r.end();
+        let max = (r.y + p.scroll - bot + 6.0).max(0.0);
+        g.clip(None);
+        if max > 0.0 {
+            let vh = bot - top;
+            let k = vh / (vh + max);
+            g.fill(R::new(CX + W - 9.0, top + vh * (1.0 - k) * p.scroll / max, 5.0, vh * k - 4.0), 2.5, g.track());
+        }
+        (SIDE + W, h, max)
+    }
+
+    fn tab_style(&self, r: &mut Rows) {
+        let g = r.g;
+        let cw = (W - 36.0 - 24.0) / 3.0;
+        for (i, p) in PRESETS.iter().enumerate() {
+            let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 12.0), r.y + 4.0 + (i / 3) as f32 * 142.0, cw, 132.0);
+            let b = R::new(q.x, q.y, cw, 92.0);
+            self.sample(g, b, p);
+            let on = p.on(&self.cfg.o);
+            g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
+            g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
+            if on || r.over(q) { g.stroke(b.inset(-2.5), 14.0, if on { g.accent } else { g.track() }, 2.4); }
+            r.hit(q, Act::Preset(i));
+        }
+        r.y += 288.0;
+        r.head("外观");
+        r.pick("模式", "theme", &["跟随系统", "浅色", "深色", "夜间自动"]);
+        r.dots("强调色", &ACCENTS.map(Some), Some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(0)));
+        r.flip("统一图标形状（圆角方块）", "tile");
+        r.head("Dock 与面板材质");
+        r.pick("材质", "style", &["毛玻璃", "液态玻璃", "透明", "纯色"]);
+        r.slide("底色浓度", "alpha", pc);
+        if self.cfg.needs_glass() { r.slide("模糊强度", "blur", pc); }
+        if !sys::transparency() { r.note("系统已关闭「透明效果」，毛玻璃与液态玻璃会显示为接近不透明"); }
+    }
+
+    /// 风格小样：一小块带顶栏和 Dock 的桌面
+    fn sample(&self, g: &Gfx, b: R, p: &Preset) {
+        for (i, c) in [0x1D3B8B, 0x2A56B0, 0x3F78CF, 0x6A9FE2, 0x9BC2EE].into_iter().enumerate() {
+            let k = i as f32 * 17.0;
+            g.clip(Some(R::new(b.x, b.y + k, b.w, b.h - k)));
+            g.fill(b, 12.0, rgba(c, 1.0));
+            g.clip(None);
+        }
+        g.clip(Some(b));
+        g.circle(b.x + b.w * 0.30, b.y + 70.0, 24.0, rgba(0xFF8FB5, 0.75));
+        g.circle(b.x + b.w * 0.74, b.y + 62.0, 20.0, rgba(0xFFD27A, 0.8));
+        let base = |a: f32| if g.dark { rgba(0x1E1E20, a) } else { rgba(0xF6F6F8, a) };
+        // 顶栏
+        if p.bar.0 != 3 {
+            g.clip(Some(R::new(b.x, b.y, b.w, 11.0)));
+            g.fill(b, 12.0, base(if p.bar.0 == 4 { 1.0 } else { p.bar.1 + 0.15 }));
+            g.clip(None);
+        }
+        let ink = if p.bar.0 == 3 || g.dark { rgba(0xFFFFFF, 0.95) } else { rgba(0, 0.75) };
+        for (x, w) in [(9.0, 4.0), (17.0, 12.0), (33.0, 8.0), (45.0, 8.0), (b.w - 41.0, 5.0), (b.w - 32.0, 5.0), (b.w - 23.0, 14.0)] { g.fill(R::new(b.x + x, b.y + 4.2, w, 3.0), 1.5, ink); }
+        // Dock
+        let d = R::new(b.x + 18.0, b.y + b.h - 30.0 - p.margin * 0.6, b.w - 36.0, 25.0 + if p.margin == 0.0 { 5.0 } else { 0.0 });
+        let rad = 25.0 * p.radius;
+        if p.style != CLEAR { g.fill(d, rad, base(if p.style == SOLID { 1.0 } else { p.alpha + 0.12 })); }
+        match p.style { LIQUID => g.liquid(d, rad), FROST => g.stroke(d.inset(0.4), rad, rgba(0xFFFFFF, if g.dark { 0.2 } else { 0.5 }), 0.7), _ => {} }
+        for (k, c) in [0x0A84FF, 0x30D158, 0xFF9F0A, 0xBF5AF2, 0xFF453A].into_iter().enumerate() {
+            let q = R::new(d.x + d.w / 2.0 - 47.0 + k as f32 * 19.5, d.y + 4.5, 16.0, 16.0);
+            if p.tile || k % 2 == 0 { g.fill(q, 4.6, rgba(c, 1.0)); } else { g.circle(q.x + 8.0, q.y + 8.0, 8.0, rgba(c, 1.0)); }
+        }
+        g.clip(None);
+    }
+
+    fn tab_dock(&self, r: &mut Rows) {
+        r.head("尺寸与位置");
+        r.slide("图标大小", "icon", px);
+        r.slide("图标间距", "gap", px);
+        r.slide("最小宽度", "dock_w", |v| if v == 0.0 { "自动".into() } else { format!("{v:.0}%") });
+        r.slide("额外高度", "dock_h", px);
+        r.slide("离屏幕底边", "margin", px);
+        r.slide("圆角", "radius", |v| pc(v * 2.0));
+        r.pick("对齐", "align", &["靠左", "居中", "靠右"]);
+        r.head("行为");
+        r.flip("鼠标经过时放大图标", "magnify");
+        if self.cfg.magnify { r.slide("放大倍率", "mag_scale", |v| format!("{v:.2}x")); }
+        r.flip("自动隐藏 Dock", "autohide");
+        r.flip("悬停显示窗口预览", "previews");
+        r.flip("悬停显示名称", "labels");
+        r.flip("启动时弹跳", "bounce");
+        r.flip("点击当前应用时最小化", "click_min");
+        r.flip("滚轮切换同一应用的窗口", "wheel");
+        r.pick("鼠标中键", "middle", &["新建窗口", "关闭窗口", "无"]);
+        r.head("显示内容");
+        r.flip("应用程序按钮", "apps_button");
+        r.flip("未固定但正在运行的应用", "show_running");
+        r.flip("回收站", "show_bin");
+        r.note("可以把应用、文件夹或网址快捷方式拖进 Dock 固定；右键固定项可更换图标");
+    }
+
+    fn tab_bar(&self, r: &mut Rows) {
+        r.y += 4.0;
+        r.flip("显示顶栏", "bar");
+        if !self.cfg.bar { return; }
+        r.head("背景与颜色");
+        r.pick("材质", "bar_style", &["跟随 Dock", "毛玻璃", "液态", "透明", "纯色"]);
+        if self.cfg.bar_style != 0 { r.slide("底色浓度", "bar_alpha", pc); }
+        r.pick("文字颜色", "bar_ink", &["自动", "浅色", "深色"]);
+        r.pick("窗口最大化时", "bar_max", &["不变", "加深", "跟随窗口颜色", "黑色"]);
+        r.note("透明时，文字按壁纸明暗自动变为黑色或白色。「不变」与 macOS 相同");
+        r.head("外形");
+        r.slide("高度", "bar_h", px);
+        r.slide("宽度", "bar_w", |v| format!("{v:.0}%"));
+        r.slide("悬浮边距", "bar_gap", px);
+        r.slide("圆角", "bar_radius", px);
+        r.slide("文字大小", "bar_font", px);
+        r.slide("图标大小", "bar_icon", px);
+        r.head("模块位置（箭头调整先后）");
+        let g = r.g;
+        for (i, (_, name)) in MODS.iter().enumerate() {
+            let m = i as u8;
+            let z = self.cfg.zone_of(m);
+            r.row();
+            if z < 3 {
+                for (k, (c, d)) in [(0xE76B, -1), (0xE76C, 1)].into_iter().enumerate() {
+                    let q = R::new(CX + 164.0 + k as f32 * 28.0, r.y + 6.0, 26.0, 26.0);
+                    if r.over(q) { g.fill(q, 13.0, g.hover()); }
+                    g.glyph(c, q, 10.0, g.fg2());
+                    r.hit(q, Act::Shift(m, d));
+                }
+            }
+            r.seg(name, CX + 232.0, &["左", "中", "右", "隐藏"], Some(z), |k| Act::Place(m, k));
+        }
+        r.head("时间");
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let base = self.cfg.clock.replace(":ss", "");
+        let cw = (W - 36.0 - 16.0) / 3.0;
+        for (i, f) in CLOCKS.into_iter().enumerate() {
+            let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 8.0), r.y + (i / 3) as f32 * 36.0, cw, 30.0);
+            if base == f { g.stroke(q.inset(-1.0), 16.0, g.accent, 1.8); }
+            r.btn(q, &fmt_time(f, &t), g.fg(), Act::ClockFmt(f));
+        }
+        r.y += 78.0;
+        r.switch("显示秒", "每秒重绘一次顶栏，关闭更省电", self.cfg.secs(), Act::Toggle("secs"));
+        r.note("想要别的格式：在配置文件里改 clock=，例如 yyyy/MM/dd ddd HH:mm");
+        r.head("图标");
+        r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星"]);
+        r.flip("电池", "st_battery");
+        if self.cfg.st_battery { r.flip("电池百分比", "st_percent"); }
+        r.flip("网络", "st_net");
+        r.flip("音量", "st_volume");
+        r.flip("控制中心", "st_control");
+        r.slide("托盘图标上限", "tray_max", px);
+        r.note("超出上限时，Windows 中设为「始终显示」的图标优先，其余收进「更多」");
+    }
+
+    fn tab_note(&self, r: &mut Rows) {
+        r.head("横幅");
+        r.flip("用 Dock 样式显示通知", "own_toasts");
+        r.flip("勿扰（不弹横幅，仍保留在通知列表）", "dnd");
+        r.pick("位置", "toast_pos", &["右上", "中上", "左上", "右下"]);
+        r.slide("停留时间", "toast_secs", |v| format!("{v:.0} 秒"));
+        if !notify::allowed() { r.note("还需要在 Windows 隐私设置中授权，未授权时使用系统通知"); }
+        r.note("顶栏的「通知铃铛」模块默认隐藏，可在「顶栏 → 模块位置」中打开");
+    }
+
+    fn tab_sys(&self, r: &mut Rows) {
+        r.head("系统");
+        r.flip("隐藏系统任务栏", "hide_taskbar");
+        r.flip("接管托盘图标", "tray_host");
+        r.switch("登录时自动启动", "", sys::autostart(), Act::Toggle("autostart"));
+        r.head("快捷键");
+        let key = self.cfg.apps_key();
+        r.seg("打开应用列表", CX + 140.0, &APP_KEYS.map(|k| k.0), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
+        if !self.hot_bad.is_empty() { r.note(&format!("被其他程序占用或无法识别：{}", self.hot_bad.join("、"))); }
+        r.note("更多快捷键可写在配置文件里，例如 hotkey=ctrl+alt+t|wt.exe");
+        r.head("配置");
+        let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
+        let ini = dir().join("config.ini").to_string_lossy().to_string();
+        r.btns(vec![("编辑配置文件", fg, Act::Launch("notepad.exe".into(), format!("\"{ini}\""))), ("重新载入", fg, Act::Reload)]);
+        r.btns(vec![("退出并恢复系统任务栏", red, Act::Quit)]);
+        r.note(&format!("当前占用私有内存 {} MB", crate::plugin::private_bytes() >> 20));
+    }
+
+    fn tab_plug(&self, r: &mut Rows) {
+        let g = r.g;
+        r.y += 4.0;
+        r.btns(vec![("打开插件文件夹", g.fg(), Act::PlugDir), ("重新载入", g.fg(), Act::PlugReload)]);
+        for (w, t) in [(plugin::Place::Bar, "顶栏"), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, "灵动岛")] {
+            let v: Vec<_> = self.plugins.list.iter().filter(|p| p.place == w).collect();
+            if v.is_empty() { continue; }
+            r.head(t);
+            for p in v {
+                let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { format!("{} · 运行 {}", p.desc, p.run) };
+                let q = R::new(Rows::R - 78.0, r.y + 11.0, 28.0, 28.0);
+                r.switch(&p.name, if sub.is_empty() { "无说明" } else { &sub }, p.on, Act::Plug(p.id.clone()));
+                if !p.fields.is_empty() {
+                    if r.over(q) { g.fill(q, 14.0, g.hover()); }
+                    g.glyph(0xE713, q, 14.0, g.fg2());
+                    r.hit(q, Act::PlugPage(p.id.clone()));
+                }
+            }
+        }
+        if self.plugins.list.is_empty() { r.note("还没有插件"); }
+        r.note("插件会运行其中写明的命令，只启用信任的插件。每次运行限内存、限 CPU、限时长");
+    }
+
+    /// 单个插件的设置：内容由它的 plugin.ini 中 set= 行声明
+    fn page_plug(&self, r: &mut Rows, x: &plugin::Plugin, p: &Popup) {
+        r.y += 4.0;
+        r.switch("启用", if x.desc.is_empty() { "无说明" } else { &x.desc }, x.on, Act::Plug(x.id.clone()));
+        r.end();
+        for f in &x.fields {
+            let v = self.cfg.val(&x.id, &f.key).unwrap_or(&f.def);
+            let k = f.key.clone();
+            match &f.ctl {
+                Ctl::Switch => r.switch(&f.name, "", v == "1", Act::PlugSet(k, if v == "1" { "0" } else { "1" }.into())),
+                Ctl::Slider { lo, hi, unit, .. } => { let n = v.parse().unwrap_or(*lo); r.slide_at(&f.name, (n - lo) / (hi - lo), &format!("{n} {unit}"), Act::PlugSlide(k)); }
+                Ctl::Choice(c) => r.seg(&f.name, Rows::L, &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())),
+                Ctl::Color => {
+                    let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
+                    r.dots(&f.name, &cs, u32::from_str_radix(v.trim_start_matches('#'), 16).ok(), |c| Act::PlugSet(k.clone(), c.map(|c| format!("#{c:06X}")).unwrap_or_default()));
+                }
+                Ctl::Text => r.field(&f.name, v, p.focus.as_ref() == Some(&k), Act::PlugFocus(k)),
+            }
+        }
+        r.end();
+        if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note("按回车或点别处保存"); }
+        if !x.err.is_empty() { r.note(&x.err); }
+        r.btns(vec![("恢复默认", r.g.fg(), Act::PlugReset), ("打开插件文件夹", r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new()))]);
+    }
+
+    // ---------- 窗口 ----------
+
+    /// 在设置窗口的上下文中执行：弹出面板的代码都围绕 self.pop，临时把设置窗口换进去
+    pub fn in_prefs(&mut self, f: impl FnOnce(&mut Self)) {
+        std::mem::swap(&mut self.pop, &mut self.prefs);
+        f(self);
+        std::mem::swap(&mut self.pop, &mut self.prefs);
+    }
+    pub fn is_prefs(&self, h: isize) -> bool { self.prefs.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
+    pub fn prefs_mut(&mut self) -> Option<&mut Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_mut() } else { self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Settings)) } }
+
+    /// 打开、还原或切到前台
+    pub fn open_prefs(&mut self) {
+        if self.prefs.is_none() {
+            let Ok(s) = self.prefs_surf() else { return };
+            self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
+        }
+        if let Some(p) = &mut self.prefs { p.min = false; }
+        self.draw_prefs();
+        if let Some(p) = &self.prefs {
+            p.surf.raise();
+            #[cfg(not(feature = "shot"))]
+            unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
+        }
+        self.sync_dock();
+    }
+    fn prefs_surf(&self) -> windows::core::Result<Surface> {
+        let s = Surface::new(&self.g, SURF_CLASS, true, self.scale)?;
+        s.normal();
+        unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
+        Ok(s)
+    }
+    /// 毛玻璃开关变化后换一个新的窗口表面
+    pub fn prefs_rebuild(&mut self) {
+        if self.prefs_mut().is_none() { return; }
+        let Ok(s) = self.prefs_surf() else { return };
+        if let Some(p) = self.prefs_mut() { p.surf = s; }
+    }
+    /// Dock 上的设置图标：前台时最小化，否则打开
+    pub fn prefs_click(&mut self) {
+        let front = unsafe { GetForegroundWindow() };
+        match &mut self.prefs {
+            Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => { p.min = true; p.surf.show(false); self.dock.dirty = true; }
+            _ => self.open_prefs(),
+        }
+    }
+    fn win(&mut self, k: u8) {
+        self.commit();
+        let Some(p) = &mut self.pop else { return };
+        match k {
+            0 => { self.pop = None; self.sync_dock(); }
+            1 => { p.min = true; p.surf.show(false); self.dock.dirty = true; }
+            _ => {
+                p.zoom ^= true;
+                p.scroll = 0.0;
+                if p.zoom {
+                    p.back = p.at;
+                    p.at = At::Free((p.surf.x - self.screen.left) as f32 / self.scale + M, self.cfg.bar_total() + 6.0);
+                } else { p.at = p.back; }
+                self.draw_pop();
+            }
+        }
+    }
+    /// 文字输入结束，保存并让插件用上新值
+    pub fn commit(&mut self) {
+        let Some(p) = self.prefs_mut() else { return };
+        if p.focus.take().is_none() { return; }
+        unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+        let c = self.cfg.clone();
+        self.apply(&c);
+    }
+    /// 编辑当前文本框
+    pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
+        let Some(p) = self.prefs_mut() else { return };
+        let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
+        let def = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.clone()).unwrap_or_default();
+        let mut v = self.cfg.val(&id, &k).map(String::from).unwrap_or(def);
+        f(&mut v);
+        self.cfg.put(&id, &k, v.chars().filter(|c| !c.is_control()).take(300).collect());
+        self.draw_pop();
+    }
+    /// 拖动插件滑块：只改数值，松手后插件才重新载入
+    pub fn plug_slide(&mut self, k: &str, v: f32) {
+        let Some(id) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
+        let Some(Ctl::Slider { lo, hi, step, .. }) = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.ctl.clone()) else { return };
+        let n = (lo + ((v * (hi - lo)) / step).round() * step).clamp(lo, hi);
+        self.cfg.put(&id, k, format!("{}", (n * 100.0).round() / 100.0));
+    }
+
+    // ---------- 修改 ----------
+
+    pub fn flip(&mut self, k: &str) {
+        let old = self.cfg.clone();
+        match k {
+            "autostart" => sys::set_autostart(!sys::autostart()),
+            "secs" => { let v = !self.cfg.secs(); self.cfg.set_secs(v); }
+            _ => if let Some(b) = self.cfg.flag(k) { *b ^= true },
+        }
+        self.apply(&old);
+    }
+
+    pub fn setting(&mut self, a: Act) {
+        let old = self.cfg.clone();
+        let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
+        match a {
+            Act::Win(k) => return self.win(k),
+            Act::Tab(i) => {
+                let i = i.min(PLUG);
+                if i == PLUG { self.plugins.load(&old, false); }
+                if let Some(p) = self.prefs_mut() { (p.tab, p.scroll, p.page) = (i, 0.0, None); }
+                return self.draw_pop();
+            }
+            Act::PlugPage(id) => {
+                self.plugins.load(&old, false);
+                if let Some(p) = self.prefs_mut() { (p.tab, p.scroll, p.page) = (PLUG, 0.0, Some(id).filter(|s| !s.is_empty())); }
+                return self.draw_pop();
+            }
+            Act::PlugFocus(k) => {
+                if let Some(p) = self.prefs_mut() {
+                    p.focus = Some(k);
+                    unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), windows::Win32::UI::Input::Ime::IACE_DEFAULT); }
+                }
+                return self.draw_pop();
+            }
+            Act::PlugSet(k, v) => self.cfg.put(&page, &k, v),
+            Act::PlugReset => self.cfg.sets.retain(|s| s.0 != page),
+            Act::Reload => return self.reload(),
+            Act::PlugReload => { self.plugins.load(&old, true); self.sync_dock(); self.plug_sync(); self.draw_bar(); return self.draw_pop(); }
+            Act::Pick(k, i) => {
+                if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
+                // 换材质时给一个合适的起始浓度，之后可再细调
+                let a = |s: u8| match s { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 };
+                if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
+                if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
+            }
+            Act::Accent(c) => self.cfg.accent = c,
+            Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
+            Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }
+            Act::AppsKey(k) => {
+                self.cfg.hotkeys.retain(|h| h.target != ":apps");
+                if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
+            }
+            Act::Place(m, z) => self.cfg.place(m, z),
+            Act::Shift(m, d) => self.cfg.shift(m, d),
+            Act::Plug(id) => { if old.plugins.contains(&id) { self.cfg.plugins.retain(|p| *p != id) } else { self.cfg.plugins.push(id) } }
+            _ => return,
+        }
+        self.apply(&old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn presets() {
+        for (i, p) in PRESETS.iter().enumerate() {
+            // 之前调成悬浮的顶栏，换预设后必须回到贴边满宽
+            let mut o = Opts { bar_gap: 9.0, bar_w: 60.0, bar_radius: 12.0, ..Default::default() };
+            p.put(&mut o);
+            assert_eq!((o.bar_gap, o.bar_w, o.bar_radius), (0.0, 100.0, 0.0), "{}", p.name);
+            assert_eq!(PRESETS.iter().position(|q| q.on(&o)), Some(i));
+        }
+    }
+}

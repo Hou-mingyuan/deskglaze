@@ -1,0 +1,298 @@
+//! 配置：%APPDATA%\DeskGlaze\config.ini，简单的 key=value。
+//! 标量设置集中在 Opts（Copy），动画每帧复制它不产生堆分配。
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pin {
+    pub name: String,
+    pub target: String,
+    pub args: String,
+    /// 自定义图标文件（png / jpg / ico / exe），空则用应用自带图标
+    pub icon: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
+
+/// 顶栏模块：(标识, 显示名)
+pub const MODS: [(&str, &str); 10] = [
+    ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
+    ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
+];
+
+pub const FROST: u8 = 0;
+pub const LIQUID: u8 = 1;
+pub const CLEAR: u8 = 2;
+pub const SOLID: u8 = 3;
+
+macro_rules! opts {
+    (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32 }
+        impl Default for Opts {
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF } }
+        }
+        impl Opts {
+            pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
+            /// (值, 最小, 最大)
+            pub fn num(&mut self, k: &str) -> Option<(&mut f32, f32, f32)> { match k { $(stringify!($n) => Some((&mut self.$n, $lo, $hi)),)* _ => None } }
+            /// (值, 选项个数)
+            pub fn pick(&mut self, k: &str) -> Option<(&mut u8, u8)> { match k { $(stringify!($p) => Some((&mut self.$p, $pm)),)* _ => None } }
+            fn write(&self, s: &mut String) {
+                $(*s += &format!("{}={}\n", stringify!($b), self.$b as u8);)*
+                $(*s += &format!("{}={}\n", stringify!($n), self.$n);)*
+                $(*s += &format!("{}={}\n", stringify!($p), self.$p);)*
+                *s += &format!("accent={:06X}\n", self.accent);
+            }
+        }
+    };
+}
+
+opts! {
+    flag {
+        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
+        apps_button = true, show_bin = true, show_running = true, labels = true, bounce = true, click_min = true, wheel = false,
+        bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false,
+    }
+    num {
+        icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
+        dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
+        alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
+        bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
+        bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
+    }
+    pick {
+        style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 4; toast_pos = 0, 4;
+    }
+}
+
+impl Opts {
+    /// 按主题设置决定是否深色
+    pub fn dark(&self) -> bool {
+        match self.theme {
+            1 => false,
+            2 => true,
+            3 => { let h = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour; !(7..19).contains(&h) }
+            _ => crate::sys::dark(),
+        }
+    }
+    /// 顶栏实际材质：(风格, 不透明度)
+    pub fn bar_look(&self) -> (u8, f32) { if self.bar_style == 0 { (self.style, self.alpha) } else { (self.bar_style - 1, self.bar_alpha) } }
+    /// 是否有任何地方用到系统模糊；都不用时不创建合成器，最省内存
+    pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR }
+    /// 顶栏占用的总高度
+    pub fn bar_total(&self) -> f32 { if self.bar { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub o: Opts,
+    /// 时间格式，见 fmt_time
+    pub clock: String,
+    /// 顶栏左 / 中 / 右各放哪些模块（MODS 下标），没列出的隐藏
+    pub zones: [Vec<u8>; 3],
+    pub hotkeys: Vec<Hotkey>,
+    /// 已启用的插件
+    pub plugins: Vec<String>,
+    /// 插件设置：(插件, 键, 值)，只存改过的
+    pub sets: Vec<(String, String, String)>,
+    pub pins: Vec<Pin>,
+    pub first_run: bool,
+}
+impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
+impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
+
+pub fn dir() -> PathBuf {
+    let p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("DeskGlaze");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+pub fn log(s: &str) {
+    use std::io::Write;
+    let p = dir().join("log.txt");
+    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
+}
+
+const CLOCK: &str = "M月d日 ddd  HH:mm";
+
+fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,clock")],
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], first_run: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        match std::fs::read_to_string(dir().join("config.ini")) { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        let mut c = Config { first_run: false, ..Default::default() };
+        let (mut secs, mut solid, mut styled, mut clock) = (false, false, false, false);
+        for l in s.trim_start_matches('\u{feff}').lines() {
+            let Some((k, v)) = l.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if let Some(b) = c.flag(k) { *b = v == "1"; continue; }
+            if let Some((x, lo, hi)) = c.num(k) {
+                if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()) { *x = n.clamp(lo, hi); }
+                continue;
+            }
+            if let Some((x, n)) = c.pick(k) {
+                styled |= k == "style";
+                if let Some(i) = v.parse::<u8>().ok().filter(|i| *i < n) { *x = i; }
+                continue;
+            }
+            match k {
+                "accent" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.accent = x & 0xFFFFFF; },
+                "clock" if !v.is_empty() => { clock = true; c.clock = v.into(); }
+                "bar_left" => c.zones[0] = zone(v),
+                "bar_center" => c.zones[1] = zone(v),
+                "bar_right" => c.zones[2] = zone(v),
+                // 旧版本的两个开关
+                "seconds" => secs = v == "1",
+                "glass" => solid = v == "0",
+                "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
+                "set" => {
+                    let mut p = v.splitn(3, '|');
+                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a, b, x.into()); }
+                }
+                "hotkey" => {
+                    let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
+                    if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
+                }
+                "pin" => {
+                    let mut p = v.splitn(4, '|').map(|s| s.to_string());
+                    if let (Some(name), Some(target)) = (p.next(), p.next()) {
+                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default() });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if secs && !clock { c.set_secs(true); }
+        if solid && !styled { c.style = SOLID; c.alpha = 0.96; }
+        // 同一模块只留第一次出现
+        let mut seen = [false; MODS.len()];
+        for z in &mut c.zones { z.retain(|m| !std::mem::replace(&mut seen[*m as usize], true)); }
+        c
+    }
+
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        self.o.write(&mut s);
+        let z = |v: &[u8]| v.iter().map(|i| MODS[*i as usize].0).collect::<Vec<_>>().join(",");
+        s += &format!("clock={}\nbar_left={}\nbar_center={}\nbar_right={}\n", self.clock, z(&self.zones[0]), z(&self.zones[1]), z(&self.zones[2]));
+        for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
+        for p in &self.plugins { s += &format!("plugin={p}\n"); }
+        for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
+        for p in &self.pins {
+            let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
+            s += &format!("pin={}|{}", f(&p.name), p.target);
+            if !p.args.is_empty() || !p.icon.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
+            s.push('\n');
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        // 先写临时文件再替换，断电也不会丢配置
+        let (tmp, dst) = (dir().join("config.tmp"), dir().join("config.ini"));
+        if std::fs::write(&tmp, self.text()).is_ok() {
+            let _ = std::fs::rename(tmp, dst);
+        }
+    }
+
+    pub fn val(&self, id: &str, k: &str) -> Option<&str> { self.sets.iter().find(|s| s.0 == id && s.1 == k).map(|s| s.2.as_str()) }
+    pub fn put(&mut self, id: &str, k: &str, v: String) {
+        match self.sets.iter_mut().find(|s| s.0 == id && s.1 == k) { Some(s) => s.2 = v, None => self.sets.push((id.into(), k.into(), v)) }
+    }
+    pub fn has(&self, m: &str) -> bool { self.bar && self.zones.iter().flatten().any(|i| MODS[*i as usize].0 == m) }
+    /// 模块所在区域：0 左 1 中 2 右 3 隐藏
+    pub fn zone_of(&self, m: u8) -> usize { self.zones.iter().position(|z| z.contains(&m)).unwrap_or(3) }
+    pub fn place(&mut self, m: u8, to: usize) {
+        if self.zone_of(m) == to { return; }
+        for z in &mut self.zones { z.retain(|x| *x != m); }
+        if let Some(z) = self.zones.get_mut(to) { z.push(m); }
+    }
+    pub fn shift(&mut self, m: u8, d: i32) {
+        for z in &mut self.zones {
+            if let Some(i) = z.iter().position(|x| *x == m) {
+                let j = i as i32 + d;
+                if j >= 0 && (j as usize) < z.len() { z.swap(i, j as usize); }
+                return;
+            }
+        }
+    }
+    pub fn secs(&self) -> bool { self.clock.contains("ss") }
+    pub fn set_secs(&mut self, on: bool) {
+        self.clock = self.clock.replace(":ss", "");
+        if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
+    }
+    pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
+}
+
+/// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午)，其余字符原样输出
+pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
+    let mut o = String::new();
+    let mut it = f.chars().peekable();
+    while let Some(c) = it.next() {
+        if !"yMdHhmst".contains(c) { o.push(c); continue; }
+        let mut n = 1;
+        while it.peek() == Some(&c) && n < 4 { it.next(); n += 1; }
+        let h12 = (t.wHour + 11) % 12 + 1;
+        let v = match c {
+            'y' if n >= 4 => t.wYear, 'y' => t.wYear % 100, 'M' => t.wMonth, 'H' => t.wHour, 'h' => h12, 'm' => t.wMinute, 's' => t.wSecond,
+            'd' if n >= 3 => { o += crate::bar::WEEK[t.wDayOfWeek as usize % 7]; continue; }
+            'd' => t.wDay,
+            _ => { o += if t.wHour < 12 { "上午" } else { "下午" }; continue; }
+        };
+        if n >= 2 { o += &format!("{v:02}"); } else { o += &v.to_string(); }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_config() {
+        let c = Config::parse("icon=28\nmagnify=1\nglass=1\nseconds=1\npin=文件资源管理器|C:\\Windows\\explorer.exe\n");
+        assert_eq!((c.icon, c.style, c.clock.as_str()), (28.0, FROST, "M月d日 ddd  HH:mm:ss"));
+        assert_eq!(c.pins[0].target, "C:\\Windows\\explorer.exe");
+        assert_eq!(Config::parse("glass=0").style, SOLID);
+    }
+    #[test]
+    fn roundtrip() {
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
+        assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
+        assert_eq!(Config::parse(&c.text()), c);
+        c.place(9, 0);
+        c.shift(9, -1);
+        assert_eq!(c.zones[0], [0, 1, 9, 2]);
+        c.place(9, 3);
+        assert!(!c.has("clock"));
+        c.set_secs(true);
+        assert!(c.secs());
+        c.set_secs(false);
+        assert_eq!(c.clock, CLOCK);
+    }
+    #[test]
+    fn time() {
+        let t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 5, wDayOfWeek: 6, wHour: 0, wMinute: 7, wSecond: 9, wMilliseconds: 0 };
+        assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
+        assert_eq!(fmt_time("M月d日 tth:mm", &t), "12月5日 上午12:07");
+    }
+}

@@ -1,0 +1,635 @@
+//! 绘图层：软件 Direct2D 画到分层窗口（不加载显卡驱动，省内存），
+//! 毛玻璃由下方独立窗口的系统合成器完成（DWM 模糊，本进程不参与）。
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::core::{implement, w, Interface, Result, HSTRING, PCWSTR};
+use windows::System::DispatcherQueueController;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Graphics::Direct2D::*;
+use windows::Graphics::Effects::*;
+use windows::Win32::System::WinRT::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+impl R {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
+    pub fn has(&self, x: f32, y: f32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
+    pub fn inset(&self, d: f32) -> R { R::new(self.x + d, self.y + d, self.w - 2.0 * d, self.h - 2.0 * d) }
+    fn d2(&self) -> D2D_RECT_F { D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h } }
+}
+
+pub type C = D2D1_COLOR_F;
+pub const fn rgba(hex: u32, a: f32) -> C {
+    C { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Al { L, C, R }
+
+pub struct Gfx {
+    dw: IDWriteFactory,
+    rt: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
+    comp: Option<(Compositor, DispatcherQueueController)>,
+    pub dark: bool,
+    pub accent: C,
+    /// 当前材质：风格、底色不透明度、模糊强度
+    pub style: u8,
+    pub alpha: f32,
+    pub blur: f32,
+    /// 文字颜色覆盖：0 跟随主题 1 浅色 2 深色
+    pub ink: std::cell::Cell<u8>,
+    /// 液态玻璃的渐变画刷（表面、边缘），首次使用时创建
+    grads: std::cell::OnceCell<Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>>,
+    /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
+    pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
+    /// 边缘折射位图，尺寸位置不变时复用
+    lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
+    /// 测量模式：只排版不落笔
+    pub dry: std::cell::Cell<bool>,
+}
+
+impl Gfx {
+    pub fn new() -> Result<Gfx> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let rt = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0,
+                ..Default::default()
+            })?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
+            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, dark: false, accent: rgba(0x0A84FF, 1.0), style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false) })
+        }
+    }
+
+    /// 毛玻璃合成器；失败时界面自动退回半透明纯色
+    pub fn enable_glass(&mut self, on: bool) {
+        if !on || !crate::sys::transparency() { self.comp = None; return; }
+        if self.comp.is_some() { return; }
+        let mk = || -> Result<_> {
+            let q = unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE,
+                })?
+            };
+            Ok((Compositor::new()?, q))
+        };
+        match mk() {
+            Ok(c) => self.comp = Some(c),
+            Err(e) => crate::config::log(&format!("毛玻璃不可用: {e}")),
+        }
+    }
+    pub fn has_glass(&self) -> bool { self.comp.is_some() }
+
+    // 主题色
+    pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
+    pub fn fg(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
+    pub fn fg2(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.58) } else { rgba(0x000000, 0.52) } }
+    pub fn tint(&self, style: u8, alpha: f32) -> C {
+        use crate::config::*;
+        let a = match style {
+            // 系统关闭了透明效果时没有模糊，提高不透明度保证可读
+            FROST | LIQUID if !self.has_glass() => alpha.max(0.96),
+            SOLID => alpha.max(0.9),
+            _ => alpha,
+        };
+        rgba(match (self.dark, style == SOLID) { (true, false) => 0x1E1E20, (true, true) => 0x242426, (false, false) => 0xF6F6F8, _ => 0xF2F2F4 }, a)
+    }
+    /// 面板里字多，再通透的风格也要保证能看清
+    pub fn panel(&self) -> (u8, f32) {
+        use crate::config::*;
+        // 浅色面板压在深色内容上容易发灰，需要更厚的底色
+        let low = if self.dark { 0.60 } else { 0.80 };
+        match self.style { LIQUID => (LIQUID, self.alpha.max(low)), SOLID => (SOLID, self.alpha), _ => (FROST, self.alpha.max(low)) }
+    }
+    pub fn card(&self) -> C { if self.dark { rgba(0xFFFFFF, 0.10) } else { rgba(0xFFFFFF, 0.55) } }
+    /// 控件凹槽：滑轨、分段、输入框
+    pub fn track(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.15) } else { rgba(0x000000, 0.085) } }
+    /// 白色滑块
+    pub fn knob(&self, r: R) {
+        let rad = r.h / 2.0;
+        for (d, a) in [(1.6, 0.05), (0.7, 0.10)] { self.fill(R::new(r.x - d, r.y - d + 0.8, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, a)); }
+        self.fill(r, rad, if self.dark { rgba(0xD6D6DA, 1.0) } else { rgba(0xFFFFFF, 1.0) });
+    }
+    pub fn on_knob(&self) -> C { rgba(0x1C1C1E, 1.0) }
+    /// 液态玻璃的控件更圆
+    pub fn soft(&self, r: f32) -> f32 { if self.style == crate::config::LIQUID { r * 1.45 } else { r } }
+    /// 自上而下淡出，让透明顶栏的文字在花哨壁纸上仍清楚
+    pub fn fade(&self, r: R, c: C) {
+        for i in 0..8 { self.fill(R::new(r.x, r.y + r.h * i as f32 / 8.0, r.w, r.h / 8.0), 0.0, C { a: c.a * (1.0 - (i as f32 + 0.5) / 8.0), ..c }); }
+    }
+    pub fn hover(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.08) } }
+    pub fn line(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.10) } }
+
+    fn br(&self, c: C) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&c) }; &self.brush }
+
+    pub fn fill(&self, r: R, rad: f32, c: C) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        unsafe {
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), self.br(c)) }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.br(c)) }
+        }
+    }
+    pub fn stroke(&self, r: R, rad: f32, c: C, w: f32) {
+        if self.dry.get() { return; }
+        unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.br(c), w, None) }
+    }
+    pub fn circle(&self, x: f32, y: f32, r: f32, c: C) {
+        if self.dry.get() { return; }
+        unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, self.br(c)) }
+    }
+    pub fn image(&self, b: &ID2D1Bitmap, r: R, op: f32) {
+        if self.dry.get() { return; }
+        unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
+    }
+    /// 圆角图片
+    pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) {
+        if self.dry.get() { return; }
+        unsafe {
+            let z = b.GetSize();
+            let p = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2 { M11: r.w / z.width, M12: 0.0, M21: 0.0, M22: r.h / z.height, M31: r.x, M32: r.y } };
+            let q = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            if let Ok(br) = self.rt.CreateBitmapBrush(b, Some(&q), Some(&p)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &br);
+            }
+        }
+    }
+    /// 环形进度，v 为 0..1，从正上方顺时针
+    pub fn ring(&self, x: f32, y: f32, rad: f32, w: f32, v: f32, c: C) {
+        if self.dry.get() { return; }
+        // 用小圆点连成弧：点距小于线宽，看起来连续，不必创建几何对象
+        let n = (v.clamp(0.0, 1.0) * 72.0).round() as i32;
+        for i in 0..=n {
+            let a = i as f32 / 72.0 * std::f32::consts::TAU;
+            self.circle(x + rad * a.sin(), y - rad * a.cos(), w / 2.0, c);
+        }
+    }
+    pub fn clip(&self, r: Option<R>) {
+        if self.dry.get() { return; }
+        unsafe { match r { Some(r) => self.rt.PushAxisAlignedClip(&r.d2(), D2D1_ANTIALIAS_MODE_ALIASED), None => self.rt.PopAxisAlignedClip() } }
+    }
+
+    fn fmt(&self, size: f32, weight: u32, icon: bool, al: Al) -> Option<IDWriteTextFormat> {
+        let k = ((size * 4.0) as u32, weight, icon, al);
+        if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
+        unsafe {
+            let fam = if icon { w!("Segoe Fluent Icons") } else { w!("Segoe UI Variable Text") };
+            let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
+            let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
+                let _ = f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign);
+            }
+            self.fmts.borrow_mut().insert(k, f.clone());
+            Some(f)
+        }
+    }
+    pub fn text(&self, s: &str, r: R, size: f32, bold: bool, al: Al, c: C) {
+        if self.dry.get() || s.is_empty() { return; }
+        let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, al) else { return };
+        let u: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.rt.DrawText(&u, &f, &r.d2(), self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL) }
+    }
+    /// Segoe Fluent Icons 字形，居中于 r
+    pub fn glyph(&self, code: u32, r: R, size: f32, c: C) {
+        if self.dry.get() { return; }
+        let Some(f) = self.fmt(size, 400, true, Al::C) else { return };
+        let mut b = [0u16; 2];
+        let u = char::from_u32(code).unwrap_or(' ').encode_utf16(&mut b);
+        unsafe { self.rt.DrawText(u, &f, &r.d2(), self.br(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
+    }
+    pub fn width(&self, s: &str, size: f32, bold: bool) -> f32 {
+        let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, Al::L) else { return 0.0 };
+        let u: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            m.widthIncludingTrailingWhitespace
+        }
+    }
+
+    pub fn bitmap(&self, size: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+        let p = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
+        };
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: size, height: size }, Some(px.as_ptr() as _), size * 4, &p).ok() }
+    }
+
+    fn grads(&self) -> Option<&(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)> {
+        self.grads.get_or_init(|| unsafe {
+            let mk = |s: &[(f32, f32)]| -> Result<ID2D1LinearGradientBrush> {
+                let s: Vec<_> = s.iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: rgba(0xFFFFFF, a) }).collect();
+                let c = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                self.rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &c)
+            };
+            let body = mk(&[(0.0, 0.20), (0.12, 0.07), (0.5, 0.0), (0.88, 0.02), (1.0, 0.10)]).ok()?;
+            let rim = mk(&[(0.0, 0.92), (0.22, 0.42), (0.55, 0.20), (0.82, 0.26), (1.0, 0.62)]).ok()?;
+            Some((body, rim))
+        }).as_ref()
+    }
+    /// 液态玻璃的表面光泽：顶部高光、极细的亮边、外侧加深的轮廓
+    pub fn liquid(&self, r: R, rad: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        let Some((body, rim)) = self.grads() else { return };
+        let k = if self.dark { 0.62 } else { 1.0 };
+        unsafe {
+            body.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+            body.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
+            body.SetOpacity(k);
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
+            for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k), 1.2); }
+            let q = r.inset(0.5);
+            rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+            rim.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
+            rim.SetOpacity(if self.dark { 0.75 } else { 1.0 });
+            self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.5).max(0.0), radiusY: (rad - 0.5).max(0.0) }, rim, 1.0, None);
+        }
+        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
+    }
+    /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
+    fn refract(&self, r: R, rad: f32) {
+        let (Some((ox, oy, s)), Some(w)) = (self.origin.get(), crate::wall::get()) else { return };
+        if self.dry.get() || r.w < 8.0 || r.h < 8.0 { return; }
+        let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
+        let (pw, ph) = ((r.w * s).ceil() as i32 + 1, (r.h * s).ceil() as i32 + 1);
+        let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
+        let mut c = self.lens.borrow_mut();
+        if c.as_ref().is_none_or(|c| c.0 != key) {
+            let (hw, hh, rad) = (r.w * s / 2.0, r.h * s / 2.0, (rad * s).min(r.h * s / 2.0));
+            let (cx, cy) = (r.x * s - x0 + hw, r.y * s - y0 + hh);
+            let band = (10.0 * s).min(hh);
+            let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
+            let mut o = vec![0u8; (pw * ph * 4) as usize];
+            for y in 0..ph {
+                let mid = y >= bi && y < ph - bi;
+                // 中间一段没有折射，直接跳过
+                let skip = if !mid { pw } else if y >= ri && y < ph - ri { bi } else { ri };
+                let mut x = 0;
+                while x < pw {
+                    if x == skip && pw - skip > x { x = pw - skip; }
+                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                    let (qx, qy) = (dx.abs() - hw + rad, dy.abs() - hh + rad);
+                    let len = qx.max(0.0).hypot(qy.max(0.0));
+                    let d = rad - len - qx.max(qy).min(0.0);
+                    if d > -0.5 && d < band {
+                        let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
+                        let e = 1.0 - (d / band).clamp(0.0, 1.0);
+                        let m = 34.0 * s * e * e;
+                        let p = w.at(x as f32 + key[0] as f32 - nx * dx.signum() * m, y as f32 + key[1] as f32 - ny * dy.signum() * m);
+                        let l = crate::wall::lum(p[0], p[1], p[2]);
+                        let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
+                        let i = ((y * pw + x) * 4) as usize;
+                        for k in 0..3 { o[i + k] = ((l + (p[k] - l) * 1.45) * 1.05 + 10.0).clamp(0.0, 255.0).mul_add(a, 0.0) as u8; }
+                        o[i + 3] = (255.0 * a) as u8;
+                    }
+                    x += 1;
+                }
+            }
+            let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+            *c = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(o.as_ptr() as _), pw as u32 * 4, &p) }.ok().map(|b| (key, b));
+        }
+        if let Some((_, b)) = &*c { self.image(b, R::new(x0 / s, y0 / s, pw as f32 / s, ph as f32 / s), 1.0); }
+    }
+
+    /// 玻璃板：阴影、底色、描边
+    pub fn plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
+        if style == crate::config::CLEAR {
+            self.fill(r, rad, self.tint(style, alpha));
+            return;
+        }
+        // 柔和的投影：越往外越淡
+        for i in 0..8 {
+            let d = i as f32 * 1.35 + 0.6;
+            let k = 1.0 - i as f32 / 8.0;
+            self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k), 1.5);
+        }
+        self.fill(r, rad, self.tint(style, alpha));
+        if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
+        self.stroke(r.inset(0.5), rad - 0.5, if self.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0xFFFFFF, 0.65) }, 1.0);
+        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.45 } else { 0.14 }), 0.8);
+    }
+}
+
+/// 提高模糊背景的饱和度：macOS 毛玻璃鲜亮通透的关键。由系统合成器在显卡上完成
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Vivid(IGraphicsEffectSource);
+impl IGraphicsEffect_Impl for Vivid_Impl {
+    fn Name(&self) -> Result<HSTRING> { Ok(HSTRING::new()) }
+    fn SetName(&self, _: &HSTRING) -> Result<()> { Ok(()) }
+}
+impl IGraphicsEffectSource_Impl for Vivid_Impl {}
+impl IGraphicsEffectD2D1Interop_Impl for Vivid_Impl {
+    fn GetEffectId(&self) -> Result<windows::core::GUID> { Ok(CLSID_D2D1Saturation) }
+    fn GetNamedPropertyMapping(&self, _: &PCWSTR, _: *mut u32, _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> { Err(E_INVALIDARG.into()) }
+    fn GetPropertyCount(&self) -> Result<u32> { Ok(1) }
+    fn GetProperty(&self, _: u32) -> Result<windows::Foundation::IPropertyValue> { windows::Foundation::PropertyValue::CreateSingle(1.7)?.cast() }
+    fn GetSource(&self, _: u32) -> Result<IGraphicsEffectSource> { Ok(self.0.clone()) }
+    fn GetSourceCount(&self) -> Result<u32> { Ok(1) }
+}
+fn vivid(c: &Compositor) -> Result<CompositionBrush> {
+    let back = c.CreateHostBackdropBrush()?;
+    let mk = || -> Result<CompositionBrush> {
+        let n = HSTRING::from("b");
+        let e: IGraphicsEffect = Vivid(CompositionEffectSourceParameter::Create(&n)?.cast()?).into();
+        let b = c.CreateEffectFactory(&e)?.CreateBrush()?;
+        b.SetSourceParameter(&n, &back)?;
+        b.cast()
+    };
+    match mk() { Ok(b) => Ok(b), Err(e) => { crate::config::log(&format!("增强饱和度不可用: {e}")); back.cast() } }
+}
+
+struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32> }
+
+/// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
+pub struct Surface {
+    pub hwnd: HWND,
+    dc: HDC,
+    bmp: HBITMAP,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f32,
+    glass: Option<Glass>,
+    /// 普通窗口不置顶
+    top: std::cell::Cell<bool>,
+    #[cfg(feature = "shot")]
+    last: std::cell::Cell<(R, f32, f32)>,
+    pub shown: std::cell::Cell<bool>,
+}
+
+impl Surface {
+    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale) }
+    /// 不带毛玻璃的表面
+    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale) }
+    /// 鼠标穿透（只用于装饰性叠加层）
+    pub fn pass(&self) { unsafe { SetWindowLongW(self.hwnd, GWL_EXSTYLE, GetWindowLongW(self.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as i32); } }
+    /// 改为普通窗口（设置窗口用），不再置顶
+    pub fn normal(&self) {
+        self.top.set(false);
+        for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+    }
+    /// 提到同层最前，玻璃紧跟在内容后面
+    pub fn raise(&self) {
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
+            if let Some(g) = &self.glass { let _ = SetWindowPos(g.hwnd, Some(self.hwnd), 0, 0, 0, 0, f); }
+        }
+    }
+    /// 只移动，不重绘
+    pub fn shift(&mut self, x: i32, y: i32) {
+        (self.x, self.y) = (x, y);
+        for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); } }
+    }
+    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> {
+        unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
+            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|(c, _)| Self::make_glass(c, hi).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let hwnd = CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+            let on: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+            // Win+D / Aero Peek 时不隐藏
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, top: std::cell::Cell::new(true), #[cfg(feature = "shot")] last: Default::default(), shown: std::cell::Cell::new(false) })
+        }
+    }
+
+    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE) -> Result<Glass> {
+        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        let target = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
+        let s = c.CreateSpriteVisual()?;
+        s.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        s.SetBrush(&vivid(c)?)?;
+        let clip = c.CreateRectangleClip()?;
+        s.SetClip(&clip)?;
+        target.SetRoot(&s)?;
+        Ok(Glass { hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0) })
+    }
+
+    /// 物理像素位置与大小；尺寸变化才重建位图
+    pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            if (w, h) != (self.w, self.h) || self.bmp.is_invalid() {
+                let bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                if let Ok(b) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    SelectObject(self.dc, b.into());
+                    if !self.bmp.is_invalid() { let _ = DeleteObject(self.bmp.into()); }
+                    self.bmp = b;
+                }
+            }
+            (self.x, self.y, self.w, self.h) = (x, y, w, h);
+            if let Some(gl) = &self.glass {
+                let _ = SetWindowPos(gl.hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
+    }
+
+    /// 玻璃区域（逻辑坐标）；None 表示无玻璃
+    /// op 是模糊强度：小于 1 时与清晰的背景混合，看起来更通透
+    pub fn glass(&self, r: Option<R>, rad: f32, op: f32) {
+        #[cfg(feature = "shot")]
+        self.last.set((r.unwrap_or_default(), rad, op));
+        let Some(gl) = &self.glass else { return };
+        if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
+        let s = self.scale;
+        let r = r.unwrap_or_default();
+        let v = Vector2 { X: rad * s, Y: rad * s };
+        let c = &gl.clip;
+        let _ = c.SetLeft(r.x * s);
+        let _ = c.SetTop(r.y * s);
+        let _ = c.SetRight((r.x + r.w) * s);
+        let _ = c.SetBottom((r.y + r.h) * s);
+        let _ = c.SetTopLeftRadius(v);
+        let _ = c.SetTopRightRadius(v);
+        let _ = c.SetBottomLeftRadius(v);
+        let _ = c.SetBottomRightRadius(v);
+    }
+
+    pub fn draw(&self, g: &Gfx, f: impl FnOnce(&Gfx)) {
+        self.draw_a(g, 255, f)
+    }
+
+    pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) {
+        if self.w <= 0 || self.h <= 0 { return; }
+        unsafe {
+            if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
+            g.rt.BeginDraw();
+            g.rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0.0, M21: 0.0, M22: self.scale, M31: 0.0, M32: 0.0 });
+            g.rt.Clear(Some(&rgba(0, 0.0)));
+            f(g);
+            let _ = g.rt.EndDraw(None, None);
+            let _ = GdiFlush();
+            let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }),
+                Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
+        }
+        if !self.shown.get() { self.show(true); }
+    }
+
+    pub fn show(&self, on: bool) {
+        self.shown.set(on);
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        unsafe {
+            let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            if let Some(gl) = &self.glass { let _ = ShowWindow(gl.hwnd, cmd); }
+            let _ = ShowWindow(self.hwnd, cmd);
+            if on { self.raise(); }
+        }
+    }
+
+    /// 自检用：存为带透明度的 BMP，玻璃参数写在旁边的 txt，由脚本合成到壁纸上
+    #[cfg(feature = "shot")]
+    pub fn save(&self, path: &std::path::Path) {
+        let mut bm = BITMAP::default();
+        let n = (self.w * self.h * 4) as usize;
+        let px = unsafe {
+            if GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() { return; }
+            std::slice::from_raw_parts(bm.bmBits as *const u8, n)
+        };
+        let mut o = Vec::with_capacity(n + 54);
+        o.extend_from_slice(b"BM");
+        for v in [n as u32 + 54, 0, 54, 40, self.w as u32, -self.h as u32, 1 | 32 << 16, 0, n as u32, 0, 0, 0, 0] { o.extend_from_slice(&v.to_le_bytes()); }
+        for (i, p) in px.chunks_exact(4).enumerate() {
+            let _ = i;
+            o.extend_from_slice(p);
+        }
+        let _ = std::fs::write(path, o);
+        let (r, rad, op) = self.last.get();
+        let s = self.scale;
+        let _ = std::fs::write(path.with_extension("txt"), format!("{} {} {} {} {} {} {} {} {}", self.x, self.y, r.x * s, r.y * s, r.w * s, r.h * s, rad * s, op, self.shown.get() as u8));
+    }
+
+    /// 自检用：截取屏幕上本窗口所在的区域
+    #[cfg(feature = "shot")]
+    pub fn save_screen(&self, path: &std::path::Path) {
+        unsafe {
+            let (sd, md) = (GetDC(None), CreateCompatibleDC(None));
+            let b = CreateCompatibleBitmap(sd, self.w, self.h);
+            let old = SelectObject(md, b.into());
+            let _ = BitBlt(md, 0, 0, self.w, self.h, Some(sd), self.x, self.y, SRCCOPY | CAPTUREBLT);
+            SelectObject(md, old);
+            if let Some((w, h, px)) = dib_bits(b) {
+                let mut o = b"BM".to_vec();
+                for v in [px.len() as u32 + 54, 0, 54, 40, w as u32, -h as u32, 1 | 32 << 16, 0, px.len() as u32, 0, 0, 0, 0] { o.extend_from_slice(&v.to_le_bytes()); }
+                o.extend_from_slice(&px);
+                let _ = std::fs::write(path, o);
+            }
+            let _ = DeleteObject(b.into());
+            let _ = DeleteDC(md);
+            ReleaseDC(None, sd);
+        }
+    }
+
+    /// 供 DWM 缩略图使用的窗口（在内容之下）
+    pub fn to_logical(&self, x: i32, y: i32) -> (f32, f32) { (x as f32 / self.scale, y as f32 / self.scale) }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
+            let _ = DeleteDC(self.dc);
+            if !self.bmp.is_invalid() { let _ = DeleteObject(self.bmp.into()); }
+        }
+    }
+}
+
+// ---------- 图标 → 预乘 BGRA 像素 ----------
+
+pub unsafe fn dib_bits(hb: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
+    let mut bm = BITMAP::default();
+    if GetObjectW(hb.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 { return None; }
+    let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 { return None; }
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+        ..Default::default()
+    };
+    let mut v = vec![0u8; (w * h * 4) as usize];
+    let dc = GetDC(None);
+    let n = GetDIBits(dc, hb, 0, h as u32, Some(v.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+    ReleaseDC(None, dc);
+    (n > 0).then_some((w, h, v))
+}
+
+/// Shell 图标位图（已预乘）转为正方形像素
+pub fn hbitmap_pixels(hb: HBITMAP) -> Option<(u32, Vec<u8>)> {
+    let (w, h, v) = unsafe { dib_bits(hb) }?;
+    Some(square(w, h, v))
+}
+
+pub fn square(w: i32, h: i32, v: Vec<u8>) -> (u32, Vec<u8>) {
+    if w == h { return (w as u32, v); }
+    let n = w.max(h);
+    let mut o = vec![0u8; (n * n * 4) as usize];
+    let (dx, dy) = ((n - w) / 2, (n - h) / 2);
+    for y in 0..h {
+        let s = (y * w * 4) as usize;
+        let d = (((y + dy) * n + dx) * 4) as usize;
+        o[d..d + (w * 4) as usize].copy_from_slice(&v[s..s + (w * 4) as usize]);
+    }
+    (n as u32, o)
+}
+
+pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
+    unsafe {
+        let mut ii = ICONINFO::default();
+        GetIconInfo(hi, &mut ii).ok()?;
+        let r = (|| {
+            let (w, h, mut v) = dib_bits(ii.hbmColor)?;
+            let opaque = v.chunks_exact(4).all(|p| p[3] == 0);
+            if opaque {
+                // 老图标没有 alpha，用掩码生成
+                let m = dib_bits(ii.hbmMask).map(|m| m.2);
+                for (i, p) in v.chunks_exact_mut(4).enumerate() {
+                    let on = m.as_ref().is_none_or(|m| m.get(i * 4).copied().unwrap_or(0) == 0);
+                    if on { p[3] = 255 } else { p.fill(0) }
+                }
+            } else {
+                for p in v.chunks_exact_mut(4) {
+                    let a = p[3] as u32;
+                    for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
+                }
+            }
+            Some(square(w, h, v))
+        })();
+        let _ = DeleteObject(ii.hbmColor.into());
+        let _ = DeleteObject(ii.hbmMask.into());
+        r
+    }
+}
+
+#[allow(dead_code)]
+pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }

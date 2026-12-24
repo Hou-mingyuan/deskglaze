@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" role="img" aria-label="DeskGlaze 琉璃桌面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b1145"/><stop offset=".5" stop-color="#243a8f"/><stop offset="1" stop-color="#0d6e84"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#c9e4ff"/><stop offset="1" stop-color="#a5fff0"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".38"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="i1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ac8fa"/><stop offset="1" stop-color="#0a6cff"/></linearGradient>
+    <linearGradient id="i2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd35c"/><stop offset="1" stop-color="#ff8a00"/></linearGradient>
+    <linearGradient id="i3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a5068"/><stop offset="1" stop-color="#171a26"/></linearGradient>
+    <linearGradient id="i4" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff8fb8"/><stop offset="1" stop-color="#f0306e"/></linearGradient>
+    <linearGradient id="i5" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7cf29c"/><stop offset="1" stop-color="#17a854"/></linearGradient>
+    <linearGradient id="i6" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#c8a2ff"/><stop offset="1" stop-color="#7236e8"/></linearGradient>
+    <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="55"/></filter>
+    <clipPath id="card"><rect width="1200" height="420" rx="28"/></clipPath>
+  </defs>
+  <style>
+    text { font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+    .blob { animation: drift 14s ease-in-out infinite alternate; }
+    .b2 { animation-duration: 18s; animation-direction: alternate-reverse; }
+    .bar { transform-box: fill-box; transform-origin: bottom; animation: beat 1s ease-in-out infinite alternate; }
+    @keyframes drift { to { transform: translate(70px, 28px); } }
+    @keyframes beat { from { transform: scaleY(.35); } to { transform: scaleY(1); } }
+    @media (prefers-reduced-motion: reduce) { .blob, .bar { animation: none; } }
+  </style>
+  <g clip-path="url(#card)">
+    <rect width="1200" height="420" fill="url(#bg)"/>
+    <g filter="url(#blur)">
+      <circle class="blob" cx="210" cy="330" r="130" fill="#e0489b" opacity=".65"/>
+      <circle class="blob b2" cx="900" cy="110" r="150" fill="#28d2d6" opacity=".55"/>
+      <circle class="blob" cx="610" cy="390" r="120" fill="#7a5cff" opacity=".7"/>
+    </g>
+
+    <rect width="1200" height="34" fill="#fff" opacity=".14"/>
+    <g fill="#fff" font-size="14">
+      <path d="M24 10l7 7-7 7-7-7z"/>
+      <text x="44" y="22" font-weight="600">DeskGlaze</text>
+      <text x="1176" y="22" text-anchor="end">12:00</text>
+    </g>
+    <rect x="525" y="6" width="150" height="24" rx="12" fill="#07070d"/>
+    <circle cx="541" cy="18" r="6" fill="url(#i4)"/>
+    <g fill="#7cf29c">
+      <rect class="bar" x="640" y="11" width="3" height="14" rx="1.5"/>
+      <rect class="bar" x="646" y="11" width="3" height="14" rx="1.5" style="animation-delay:-.4s"/>
+      <rect class="bar" x="652" y="11" width="3" height="14" rx="1.5" style="animation-delay:-.75s"/>
+      <rect class="bar" x="658" y="11" width="3" height="14" rx="1.5" style="animation-delay:-.2s"/>
+    </g>
+
+    <g text-anchor="middle">
+      <text x="600" y="156" font-size="86" font-weight="700" fill="url(#title)" letter-spacing="-1">DeskGlaze</text>
+      <text x="606" y="206" font-size="30" fill="#fff" letter-spacing="12">琉璃桌面</text>
+      <text x="600" y="246" font-size="20" fill="#fff" opacity=".85">Your Windows desktop, any layout, any look.</text>
+    </g>
+
+    <rect x="362" y="312" width="464" height="84" rx="26" fill="url(#glass)" stroke="#fff" stroke-opacity=".5"/>
+    <rect x="380" y="326" width="56" height="56" rx="14" fill="url(#i1)"/>
+    <rect x="452" y="326" width="56" height="56" rx="14" fill="url(#i2)"/>
+    <rect x="521" y="308" width="74" height="74" rx="18" fill="url(#i3)"/>
+    <rect x="608" y="326" width="56" height="56" rx="14" fill="url(#i4)"/>
+    <rect x="680" y="326" width="56" height="56" rx="14" fill="url(#i5)"/>
+    <rect x="752" y="326" width="56" height="56" rx="14" fill="url(#i6)"/>
+    <g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M396 342h9v9h-9zM411 342h9v9h-9zM396 357h9v9h-9zM411 357h9v9h-9z" stroke-width="3"/>
+      <path d="M465 364v-20h11l4 5h15v15z"/>
+      <path d="M538 333l12 12-12 12M557 359h18" stroke-width="5"/>
+      <path d="M630 364v-22l18-4v21"/><circle cx="626" cy="364" r="4"/><circle cx="644" cy="359" r="4"/>
+      <path d="M693 357h8l5-14 7 22 5-8h6"/>
+      <circle cx="780" cy="354" r="14"/><path d="M780 346v8l6 4"/>
+    </g>
+    <g fill="#fff"><circle cx="408" cy="389" r="2.5"/><circle cx="558" cy="389" r="2.5"/><circle cx="636" cy="389" r="2.5"/></g>
+  </g>
+</svg>

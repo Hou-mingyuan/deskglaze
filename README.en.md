@@ -1,0 +1,152 @@
+<div align="center">
+
+<img src="assets/banner.svg" alt="DeskGlaze" width="100%">
+
+<br>
+
+**A customizable desktop shell for Windows 11: a Dock and top bar that replace the taskbar, with adjustable looks and plugin support.**
+
+*可自由定制的 Windows 11 桌面外壳：用 Dock + 顶栏替代系统任务栏，外观随心调，功能可用插件扩展。*
+
+<br>
+
+[![License](https://img.shields.io/github/license/perfree/deskglaze?style=for-the-badge&color=7a5cff)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/perfree/deskglaze?style=for-the-badge&logo=github&color=e0489b)](https://github.com/perfree/deskglaze/stargazers)
+[![Last commit](https://img.shields.io/github/last-commit/perfree/deskglaze?style=for-the-badge&color=17a854)](https://github.com/perfree/deskglaze/commits/main)
+<br>
+![Windows 11](https://img.shields.io/badge/Windows_11-0078D4?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
+![Win32](https://img.shields.io/badge/Pure_Win32-0d6e84?style=for-the-badge)
+
+### 🌏 [简体中文](README.md) ｜ **English**
+
+[✨ Features](#-features) · [🚀 Usage](#-usage) · [🧩 Plugins](#-plugins) · [🎨 Customization](#-customization) · [🗺️ Roadmap](#%EF%B8%8F-roadmap) · [🔨 Building](#-building)
+
+</div>
+
+---
+
+> [!NOTE]
+> The app's interface and the plugin guide are currently in Chinese only.
+
+## 💎 Highlights
+
+| | |
+| :---: | --- |
+| 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 6 built-in presets |
+| 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`. 10 are included |
+| 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
+
+## ✨ Features
+
+- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin, auto-hide
+- 🎨 **Styles**: 4 materials and 6 presets; light, dark, follow system or automatic at night; accent color, opacity and blur strength
+- 🔍 **App list**: all apps, with search
+- 📏 **Top bar**: menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops
+- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls
+- 🏝️ **Dynamic island**: provided by a plugin; shows the current track, lyrics, and volume or charging alerts
+- 🔔 **Notifications**: banners, notification list and calendar. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
+- ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
+
+## 🚀 Usage
+
+| Action | How |
+| --- | --- |
+| ▶️ Start | Double-click `deskglaze.exe` (the system taskbar is hidden) |
+| ⏹️ Quit and restore the taskbar | Leftmost top bar icon → 退出并恢复系统任务栏 (Quit and restore the system taskbar) |
+| 🛟 **Emergency restore** | Double-click `恢复系统任务栏.cmd` (keep it next to the exe), or run `deskglaze.exe --restore` |
+| 🔁 Start at login | Turn on 登录时自动启动 in Settings (off by default) |
+
+There is no packaged release yet, so please [build it yourself](#-building) for now.
+
+## 🧩 Plugins
+
+Plugins can appear in the top bar, the Dock or the dynamic island. A simple one takes only a few lines:
+
+```ini
+name=System monitor
+icon=E9D9
+text={cpu}%  {mem}%
+every=2
+menu=Task Manager | open=taskmgr.exe
+```
+
+Included: `sysmon`, `netspeed`, `disk`, `links`, `music`, `lyrics`, `island`, `dock-clock`, `dock-cpu` and `dock-music`. All are off by default; turn them on in Settings → 插件 (Plugins).
+
+📖 See the [plugin guide](plugins/README.md) (in Chinese) for the full format.
+
+## 🎨 Customization
+
+Click the leftmost top bar icon and open Settings (设置), or right-click an empty part of the Dock.
+
+- **Dock**: icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; right-click an icon to change its image
+- **Icons**: can be unified into rounded squares, with a backing plate behind irregular shapes
+- **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
+- **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, number of tray icons
+- **Notifications**: banner position, duration, do not disturb
+- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`
+
+Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
+
+## 🗺️ Roadmap
+
+- [x] Bottom Dock + top bar
+- [x] Plugin system
+- [ ] **Layout presets**: classic taskbar, side Dock, minimal single panel and more, with custom panel position, length and contents
+- [ ] **More modules**: Windows terminal, title bars, close buttons and more, as separate optional modules
+
+## 🔨 Building
+
+Requires Windows 11 and [Rust](https://rustup.rs/).
+
+```sh
+git clone https://github.com/perfree/deskglaze.git
+cd deskglaze
+cargo test
+cargo build --release
+```
+
+The program is built to `target\release\deskglaze.exe`. Put it in one folder with the `plugins\` folder and `dist\恢复系统任务栏.cmd`, and it is ready to use.
+
+## ⚠️ Known limitations
+
+<details>
+<summary>Click to expand</summary>
+
+- Liquid glass edges refract the desktop wallpaper only. Windows behind the Dock are blurred but not refracted, because that would require constant screen capture and a lot of CPU
+- The Dock can only sit at the bottom of the screen
+- With multiple monitors, it only appears on the primary one
+- Notification banners do not support buttons or quick replies; use the system notification center for those
+- Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
+- Windows running as administrator may not be controllable
+- Explorer keeps running (the desktop and file management need it), so its memory use does not go away
+- The tray, progress bars, jump lists and notification detection rely on undocumented system behavior and may need updates after major Windows releases
+
+</details>
+
+## 🔄 Upgrading from Perfree Dock
+
+<details>
+<summary>DeskGlaze was formerly Perfree Dock and migrates automatically at startup</summary>
+
+- Asks a running old version to exit normally
+- On first launch, copies settings, plugins and lyrics from `%APPDATA%\PerfreeDock\` to the new folder. The old folder is kept; delete it once everything looks right
+- If the old version started at login, the new one takes over
+
+</details>
+
+## 💖 Acknowledgements
+
+The design draws on publicly shared ideas from MacDock, glassbar, WiMac, AetherShell, ManagedShell and RetroBar. No code was copied from them.
+
+## 📄 License
+
+[MIT](LICENSE) © perfree
+
+<div align="center">
+<br>
+
+**If you like it, please give it a ⭐!**
+
+</div>
