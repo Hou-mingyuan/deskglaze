@@ -34,23 +34,23 @@
 | | |
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
-| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 9 built-in styles and 12 layouts |
-| 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`. 10 are included |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
+| 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
 
 ## ✨ Features
 
 - 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
-- 🎨 **Styles**: 4 materials and 9 presets; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
+- 🎨 **Styles**: 4 materials and 15 presets; 12 color schemes (Nord, Catppuccin, Dracula, Gruvbox, Tokyo Night, Rosé Pine and more), each with a light and a dark version; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
 - 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
-- 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); lists apps only, without uninstallers, documents or URLs
+- 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); icons can zoom, rise, bounce or just highlight on hover; lists apps only, without uninstallers, documents or URLs
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
-- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; drag task icons and window buttons to reorder them; modules can be grouped into pills
+- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; each tray icon can stay visible or go into the overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills
 - 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
 - 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
 - 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order
-- 🏝️ **Dynamic island**: provided by a plugin; shows several activities at once: music and lyrics, timers, stopwatch, download progress, microphone and camera use; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
+- 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → 插件 → 在线安装); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app). Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
 
@@ -64,7 +64,7 @@
 | 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → 系统 (System) |
 | 🔁 Start at login | Turn on 登录时自动启动 in Settings (off by default) |
 
-There is no packaged release yet, so please [build it yourself](#-building) for now.
+Download `DeskGlaze-…-x64.zip` from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
 
 ## 🧩 Plugins
 
@@ -78,18 +78,20 @@ every=2
 menu=Task Manager | open=taskmgr.exe
 ```
 
-Included: `sysmon`, `netspeed`, `disk`, `links`, `music`, `lyrics`, `island`, `dock-clock`, `dock-cpu` and `dock-music`. All are off by default; turn them on in Settings → 插件 (Plugins).
+The program itself ships without plugins. The dynamic island, weather, lunar calendar, to-do list, network speed, system monitor, now playing, lyrics, quick links, Dock clock and more are available under Settings → 插件 (Plugins) → 在线安装 (Install online), with one-click install and update. The list comes live from the [plugin repository](https://github.com/perfree/deskglaze-plugins). If GitHub is slow, switch to jsDelivr, a proxy or your own proxy address; every file is checked against its SHA-256 and rejected if it does not match.
 
-📖 See the [plugin guide](plugins/README.md) (in Chinese) for the full format.
+Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
+
+📖 See the [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md) (in Chinese) for the full format. Pull requests with your own plugins are welcome in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
 ## 🎨 Customization
 
 Click the leftmost top bar icon and open Settings (设置), or right-click an empty part of the Dock.
 
-- **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; right-click an icon to change its image
+- **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; app button first or last; optional dimming of apps that are not running; pinned folders can list their contents on click; right-click an icon to change its image
 - **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icons can be unified into rounded squares
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
-- **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, number of tray icons
+- **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, bold text, number of tray icons; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
 - **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`
@@ -114,7 +116,7 @@ cargo test
 cargo build --release
 ```
 
-The program is built to `target\release\deskglaze.exe`. Put it in one folder with the `plugins\` folder and `dist\恢复系统任务栏.cmd`, and it is ready to use.
+The program is built to `target\release\deskglaze.exe`. Put it in one folder with `dist\恢复系统任务栏.cmd`, and it is ready to use.
 
 ## ⚠️ Known limitations
 
@@ -122,7 +124,9 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 <summary>Click to expand</summary>
 
 - By default, liquid glass edges refract the wallpaper only and windows are just blurred. Turn on 真正的液态玻璃 (real liquid glass) to refract windows too
-- With real liquid glass on, the Dock and panels do not appear in screenshots or recordings (otherwise the glass would refract itself), and about 50 MB more memory is used
+- Real liquid glass uses noticeably more memory (in one comparison, about 90 MB → 135–151 MB)
+- Whether the island's progress bar can be dragged depends on the player: QQ Music does not let the system seek, so there it is display only
+- The island's weather goes online only after you enter a city; the city name and its coordinates are sent to Open-Meteo
 - With multiple monitors, it only appears on the primary one
 - Notification banners do not support buttons or quick replies; use the system notification center for those
 - The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation

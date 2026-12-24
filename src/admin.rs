@@ -127,7 +127,7 @@ fn schtasks(args: &[&str]) -> bool {
     std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW.0).output().is_ok_and(|o| o.status.success())
 }
 
-fn user_sid() -> Option<String> {
+pub fn user_sid() -> Option<String> {
     unsafe {
         let mut t = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;

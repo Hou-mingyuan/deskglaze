@@ -4,6 +4,7 @@
 mod admin;
 mod app;
 mod bar;
+mod beat;
 mod center;
 mod config;
 mod dock;
@@ -18,6 +19,7 @@ mod lens;
 mod media;
 mod migrate;
 mod monitor;
+mod panel;
 mod notify;
 mod plugin;
 mod popup;
@@ -27,7 +29,10 @@ mod shot;
 mod sys;
 mod taskbar;
 mod tile;
+mod store;
+mod user;
 mod wall;
+mod weather;
 mod tasks;
 mod tray;
 
@@ -67,6 +72,9 @@ pub const NOTE_APPS: usize = 16;
 pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
+pub const NOTE_BORN: usize = 20;
+pub const NOTE_STORE: usize = 21;
+pub const NOTE_PICS: usize = 22;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -93,6 +101,8 @@ pub enum Ev {
     /// 在别的窗口的标题栏按钮上按下了鼠标 / 开始拖动别的窗口
     Press(isize),
     Drag(isize),
+    /// 新窗口已被藏住，等着做打开动画
+    Born(isize),
     Dirty,
     Display,
     Theme,
@@ -170,6 +180,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     match m {
         WM_TIMER => emit(Ev::Timer(wp.0)),
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
+        WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
@@ -232,7 +243,9 @@ pub fn watch_windows(genie: bool, wobble: bool) {
         }
     }
     HOOKS.set(v);
+    if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::arm(false); }
 }
+static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
@@ -290,6 +303,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let (top, bot) = (mk(w!("top"))?, mk(w!("bottom"))?);
     MSGS.with(|m| *m.borrow_mut() = (RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));
 
+    let _ = APP_CTL.set(ctl.0 as isize);
     let a = app::App::new(ctl, top, bot)?;
     APP.with(|c| *c.borrow_mut() = Some(a));
     let _ = RegisterShellHookWindow(ctl);

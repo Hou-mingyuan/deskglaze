@@ -1,5 +1,5 @@
 //! 正在播放：订阅系统媒体会话事件，不轮询；没有插件用到时线程不启动。
-//! 歌词先找本地 lyrics\歌手 - 歌名.lrc；插件写明 lyrics=online 时才向 lrclib.net 查询并缓存到本地。
+//! 歌词先找本地 lyrics\歌手 - 歌名.lrc；插件写明 lyrics=online 时才联网查询（QQ 音乐、lrclib.net）并缓存到本地。
 use crate::tasks::Pixels;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
@@ -28,6 +28,10 @@ pub struct Now {
     /// 换歌或封面更新时递增
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
+    /// 封面主色；播放器是否允许拖进度；播放器的应用标识
+    pub tone: u32,
+    pub seek: bool,
+    pub app: String,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -37,7 +41,7 @@ static LYRICS: AtomicBool = AtomicBool::new(false);
 static ONLINE: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Stop }
+enum Msg { Session, Props, State, /** 歌词查到了：(歌, 歌词) */ Lyric(String, Vec<(f64, String)>), Seek(f64), Stop }
 
 /// 按启用的插件决定是否工作
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -60,16 +64,24 @@ pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
 
 /// 自检用：假装正在播放
 #[cfg(feature = "shot")]
+static FAKE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "shot")]
 pub fn fake(playing: bool) {
+    FAKE.store(true, Relaxed);
     let px: Vec<u8> = (0..64 * 64).flat_map(|i| { let (x, y) = (i % 64, i / 64); [(200 - x * 2) as u8, (60 + y) as u8, (x * 3 + 40) as u8, 255] }).collect();
     *NOW.lock().unwrap() = Some(Now {
-        title: "晴天 | icon=x".into(), artist: "周杰伦".into(), playing, pos: 62.0, dur: 269.0, at: Some(Instant::now()), cover: Some((64, px)), rev: 7,
-        lyrics: vec![(60.0, "从前从前 有个人爱你很久".into()), (64.0, "但偏偏 风渐渐 把距离吹得好远".into()), (70.0, "好不容易".into())],
+        title: if std::env::var_os("DESKGLAZE_DPI").is_some() { "星光旅行" } else { "星光旅行 | icon=x" }.into(), artist: "示例歌手".into(), playing, pos: 62.0, dur: 269.0, at: Some(Instant::now()), cover: Some((64, px)), rev: 7,
+        lyrics: vec![(60.0, "这里显示正在唱的歌词".into()), (68.0, "下一句歌词会提前出现在这里".into()), (76.0, "再下一句".into())], tone: 0xC85A3C, seek: true, app: "QQMusic.exe".into(),
     });
     tell();
 }
 
 pub fn get<R>(f: impl FnOnce(&Now) -> R) -> Option<R> { NOW.lock().unwrap().as_ref().map(f) }
+/// 跳到某处，k 为 0..1
+pub fn seek(k: f64) {
+    // 先按新位置显示，播放器稍后上报的真实位置会再校正
+    if let Some(n) = NOW.lock().unwrap().as_mut() { (n.pos, n.at) = (k * n.dur, Some(Instant::now())); }
+    if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Seek(k)); } }
 pub fn playing() -> bool { get(|n| n.playing).unwrap_or(false) }
 
 impl Now {
@@ -78,6 +90,9 @@ impl Now {
         if self.dur > 0.0 { p.clamp(0.0, self.dur) } else { p.max(0.0) }
     }
     pub fn name(&self) -> String { if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) } }
+    /// 全部歌词和正在唱的是第几句
+    pub fn lines(&self) -> (&[(f64, String)], Option<usize>) { self.lines_at(self.position()) }
+    pub fn lines_at(&self, p: f64) -> (&[(f64, String)], Option<usize>) { (&self.lyrics, self.lyrics.partition_point(|l| l.0 <= p + 0.15).checked_sub(1)) }
     /// (当前这句歌词, 距离下一句的秒数)
     pub fn lyric(&self) -> (Option<&str>, Option<f64>) {
         let p = self.position() + 0.15;
@@ -117,19 +132,25 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
     let mut watch: Option<Watch> = None;
     let mut song = String::new();
     let mut msg = Msg::Session;
+    #[allow(unused_assignments)]
     loop {
         // 播放器常一次触发好几个事件，合并处理
         std::thread::sleep(Duration::from_millis(40));
-        let mut props = msg != Msg::State;
-        let mut again = msg == Msg::Session;
-        for n in rx.try_iter() {
-            if n == Msg::Stop { msg = Msg::Stop; break; }
-            props |= n != Msg::State;
-            again |= n == Msg::Session;
+        let (mut props, mut again, mut stop, mut found) = (false, false, false, None);
+        for n in std::iter::once(msg).chain(rx.try_iter()) {
+            match n {
+                Msg::Stop => { stop = true; break; }
+                Msg::Session => (props, again) = (true, true),
+                Msg::Props => props = true,
+                Msg::State => {}
+                Msg::Lyric(k, v) => found = Some((k, v)),
+                Msg::Seek(k) => if let Some(w) = &watch { let d = get(|n| n.dur).unwrap_or(0.0); let _ = w.s.TryChangePlaybackPositionAsync((k * d * 1e7) as i64).and_then(|o| o.join()); },
+            }
         }
-        if msg == Msg::Stop { break; }
+        if stop { break; }
         if again { watch = m.GetCurrentSession().ok().map(|s| Watch::new(s, &tx)); song.clear(); }
-        update(watch.as_ref().map(|w| &w.s), props, &mut song);
+        update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx);
+        if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } }
         tell();
         msg = match rx.recv() { Ok(Msg::Stop) | Err(_) => break, Ok(n) => n };
     }
@@ -137,10 +158,14 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
     let _ = m.RemoveCurrentSessionChanged(token);
 }
 
-fn update(s: Option<&Session>, props: bool, song: &mut String) {
+fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>) {
+    #[cfg(feature = "shot")]
+    if FAKE.load(Relaxed) { return; }
     let Some(s) = s else { *NOW.lock().unwrap() = None; return };
     let mut n = NOW.lock().unwrap().take().unwrap_or_default();
     n.playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    n.seek = s.GetPlaybackInfo().and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
+    n.app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     if let Ok(t) = s.GetTimelineProperties() {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
         n.dur = sec(t.EndTime());
@@ -159,16 +184,14 @@ fn update(s: Option<&Session>, props: bool, song: &mut String) {
             if fresh { n.lyrics.clear(); }
             if fresh || n.cover.is_none() {
                 let c = p.Thumbnail().ok().and_then(|t| cover(&t));
-                if fresh || c.is_some() { n.cover = c; n.rev += 1; }
+                if fresh || c.is_some() { n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0); n.cover = c; n.rev += 1; }
             }
             if fresh {
                 *song = key;
                 if !n.title.is_empty() && LYRICS.load(Relaxed) {
-                    // 联网可能要几秒，先让歌名显示出来
-                    let (a, t) = (n.artist.clone(), n.title.clone());
-                    *NOW.lock().unwrap() = Some(n.clone());
-                    tell();
-                    n.lyrics = lyrics(&a, &t);
+                    // 联网可能要几秒，另开线程查，不耽误歌名和进度
+                    let (a, t, d, k, tx) = (n.artist.clone(), n.title.clone(), n.dur, song.clone(), tx.clone());
+                    let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || { let v = lyrics(&a, &t, d); if !v.is_empty() { let _ = tx.send(Msg::Lyric(k, v)); } });
                 }
             }
         }
@@ -197,21 +220,50 @@ fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<
 
 fn dir() -> PathBuf { crate::config::dir().join("lyrics") }
 
-fn lyrics(artist: &str, title: &str) -> Vec<(f64, String)> {
+fn curl(url: &str) -> Option<String> {
+    crate::plugin::exec(&format!("curl.exe -sf --max-time 8 -e https://y.qq.com/ \"{url}\""), &crate::config::dir(), 10, 64).ok()
+}
+/// 比较歌名用：去掉空格和括号里的说明，不分大小写
+fn plain(s: &str) -> String {
+    let mut deep = 0;
+    s.to_lowercase().chars().filter(|c| { match c { '(' | '（' | '[' | '【' => deep += 1, ')' | '）' | ']' | '】' => { deep -= 1; return false; } _ => {} } deep <= 0 && !c.is_whitespace() }).collect()
+}
+/// 搜索结果里最像的一首：歌名、歌手要对得上，时长越接近越好（同名的现场版、翻唱很多）
+fn best(s: &str, artist: &str, title: &str, dur: f64) -> Option<String> {
+    let (a, t) = (plain(artist), plain(title));
+    s.split("\"albumid\":").skip(1).filter_map(|x| {
+        let (mid, name) = (json_str(x, "songmid")?, json_str(x, "songname")?);
+        let sec: f64 = x.split("\"interval\":").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+        let who = x.split("\"singer\":").nth(1).unwrap_or("").split(']').next().unwrap_or("").split("\"name\":").skip(1).filter_map(|n| json_str(&format!("\"n\":{n}"), "n")).map(|n| plain(&n)).any(|n| !n.is_empty() && (a.contains(&n) || n.contains(&a)));
+        let same = plain(&name) == t;
+        if !who || !same && !plain(&name).contains(&t) && !t.contains(&plain(&name)) { return None; }
+        let off = if dur > 0.0 { (sec - dur).abs() } else { 0.0 };
+        Some((mid, off + if same { 0.0 } else { 20.0 } + if name.to_lowercase() == title.to_lowercase() { 0.0 } else { 2.0 }))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).filter(|b| b.1 < 40.0).map(|b| b.0)
+}
+/// QQ 音乐的公开歌词，中文歌最全
+fn from_qq(artist: &str, title: &str, dur: f64) -> Option<String> {
+    let s = curl(&format!("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&n=8&p=1&cr=1&w={}", enc(&format!("{title} {artist}"))))?;
+    let mid = best(&s, artist, title, dur)?;
+    let l = json_str(&curl(&format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", enc(&mid)))?, "lyric")?;
+    let l = l.replace("&apos;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&#10;", "\n").replace("&amp;", "&");
+    (parse_lrc(&l).len() > 2).then_some(l)
+}
+
+fn lyrics(artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
     let name: String = format!("{artist} - {title}").chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(120).collect();
     let f = dir().join(format!("{name}.lrc"));
     if let Ok(s) = std::fs::read_to_string(&f) { return parse_lrc(&s); }
     if !ONLINE.load(Relaxed) || artist.is_empty() { return vec![]; }
     // 参数全部百分号编码，歌名里的引号等字符不会影响命令行
-    let url = format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title));
-    let Ok(s) = crate::plugin::exec(&format!("curl.exe -sf --max-time 8 \"{url}\""), &crate::config::dir(), 10, 64) else { return vec![] };
-    let Some(l) = json_str(&s, "syncedLyrics") else { return vec![] };
+    let l = from_qq(artist, title, dur).or_else(|| json_str(&curl(&format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title)))?, "syncedLyrics"));
+    let Some(l) = l else { return vec![] };
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(f, &l);
     parse_lrc(&l)
 }
 
-fn enc(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
+pub fn enc(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
 
 /// 从 JSON 中取一个字符串字段
 fn json_str(s: &str, key: &str) -> Option<String> {
@@ -260,6 +312,17 @@ mod tests {
         let n = Now { pos: 12.0, ..n };
         assert_eq!(n.lyric().0, Some("二"));
         assert!((n.lyric().1.unwrap() - 47.85).abs() < 0.01);
+    }
+    #[test]
+    fn choose() {
+        // 取自真实的搜索结果格式
+        let song = |mid: &str, name: &str, sec: u32, who: &str| format!(r#"{{"albumid":1,"albumname":"x","interval":{sec},"singer":[{{"id":1,"mid":"m","name":"{who}","name_hilight":"y"}}],"songid":2,"songmid":"{mid}","songname":"{name}","songname_hilight":"z"}}"#);
+        let s = format!("[{}]", [song("live", "三国恋 (Live)", 157, "Tank吕建忠"), song("ok", "三国恋", 246, "Tank吕建忠"), song("cover", "三国恋", 246, "别人")].join(","));
+        assert_eq!(best(&s, "Tank吕建忠", "三国恋", 246.2).as_deref(), Some("ok"));
+        assert_eq!(best(&s, "Tank吕建忠", "三国恋", 157.0).as_deref(), Some("live"));
+        assert_eq!(best(&s, "周杰伦", "三国恋", 246.0), None);
+        assert_eq!(best(&s, "Tank吕建忠", "晴天", 246.0), None);
+        assert_eq!(plain("晴天 (Live版) "), "晴天");
     }
     #[test]
     fn json() {

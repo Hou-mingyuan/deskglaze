@@ -5,6 +5,9 @@
 use crate::config::log;
 use crate::tasks::{self, hw};
 use std::cell::Cell;
+use std::sync::atomic::*;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -217,12 +220,121 @@ pub fn menuish(h: HWND) -> bool {
     ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 || st & WS_MINIMIZEBOX.0 == 0
 }
 /// 普通的应用主窗口才做打开动画：有标题栏、可调大小、没有所有者
-pub fn main_window(h: HWND) -> bool {
+fn main_like(h: HWND) -> bool {
     unsafe {
         let st = GetWindowLongW(h, GWL_STYLE) as u32;
-        st & WS_CAPTION.0 == WS_CAPTION.0 && st & WS_THICKFRAME.0 != 0 && !menuish(h) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !layered(h) && there(h) && tasks::cloaked(h) == 0 && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
+        st & WS_CAPTION.0 == WS_CAPTION.0 && st & WS_THICKFRAME.0 != 0 && !menuish(h) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && there(h) && tasks::cloaked(h) == 0 && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
     }
 }
+
+// ---------- 新窗口 ----------
+// 等系统通知「有新窗口」时它早已显示，再藏起来重播就会看到两次。
+// 系统自带的打开动画一旦开始，藏窗口也打断不了它，画面上仍会先弹一次。
+// 所以分两步：窗口刚创建（或刚隐藏）、还没显示时，先关掉它的系统动画，并趁应用处理消息的空当提前藏好；
+// 没能提前藏的，露面的瞬间立刻藏。都没赶上就不做我们的动画，保证只出现一次。
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static HUSH: AtomicU64 = AtomicU64::new(0);
+static EYE: AtomicIsize = AtomicIsize::new(0);
+/// 已藏住、还没开始动画的窗口。界面卡住时到点自动放出来
+static HELD: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
+/// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好)
+static PREP: Mutex<Vec<(isize, Instant, bool)>> = Mutex::new(Vec::new());
+/// 这么久还没显示就不再等，恢复原样
+const WAIT: Duration = Duration::from_secs(4);
+const HOLD: Duration = Duration::from_millis(400);
+/// 露面后超过这么久才轮到我们，就不再藏了
+const LATE: u32 = 10;
+
+pub fn arm(on: bool) { ARMED.store(on, Ordering::Relaxed); }
+/// 刚点过托盘右键：随后出现的窗口多半是菜单
+pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
+pub fn eye(ui: HWND) {
+    if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 { return; }
+    let _ = std::thread::Builder::new().name("eye".into()).stack_size(256 * 1024).spawn(|| unsafe {
+        let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
+        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WM_TIMER {
+                let mut v = HELD.lock().unwrap();
+                let old: Vec<isize> = v.iter().filter(|x| x.1.elapsed() > HOLD).map(|x| x.0).collect();
+                v.retain(|x| !old.contains(&x.0));
+                let idle = v.is_empty();
+                drop(v);
+                for h in old { fade(hw(h), false); quiet(hw(h), false); }
+                if !early() && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
+            } else { DispatchMessageW(&m); }
+        }
+    });
+}
+static TICK: AtomicUsize = AtomicUsize::new(0);
+/// 眼线程的定时器：只在有窗口要照看时开着
+fn tick() { if TICK.load(Ordering::Relaxed) == 0 { TICK.store(unsafe { SetTimer(None, 0, 10, None) }, Ordering::Relaxed); } }
+/// 对方线程此刻能马上处理消息
+fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0 } }
+/// 趁窗口还没显示、应用又恰好在处理消息，提前藏好；返回还有没有要等的
+fn early() -> bool {
+    let v = PREP.lock().unwrap().clone();
+    let mut left = false;
+    for (id, t, done) in v {
+        let h = hw(id);
+        if unsafe { IsWindowVisible(h) }.as_bool() { continue; }
+        if t.elapsed() > WAIT {
+            if done && awake(h, 5) { fade(h, false); PREP.lock().unwrap().iter_mut().filter(|x| x.0 == id).for_each(|x| x.2 = false); } else if done { left = true; }
+            continue;
+        }
+        left = true;
+        if done || !maybe_main(h) || menuish(h) || layered(h) || !awake(h, 4) || unsafe { IsWindowVisible(h) }.as_bool() { continue; }
+        if fade(h, true) {
+            let mut v = PREP.lock().unwrap();
+            match v.iter_mut().find(|x| x.0 == id) { Some(x) => x.2 = true, None => { drop(v); fade(h, false); } }
+        }
+    }
+    left
+}
+/// 可能是应用主窗口：顶层、有标题栏、没有所有者
+fn maybe_main(h: HWND) -> bool {
+    let st = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+    st & WS_CHILD.0 == 0 && st & WS_CAPTION.0 == WS_CAPTION.0 && style(h) as u32 & WS_EX_TOOLWINDOW.0 == 0 && unsafe { GetWindow(h, GW_OWNER) }.unwrap_or_default().0.is_null()
+}
+unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, at: u32) {
+    if obj != 0 || child != 0 || h.0.is_null() { return; }
+    let id = h.0 as isize;
+    if ev != EVENT_OBJECT_SHOW {
+        if ev == EVENT_OBJECT_DESTROY { PREP.lock().unwrap().retain(|x| x.0 != id); return; }
+        // 刚创建或刚隐藏。已经在显示的来不及了
+        if ARMED.load(Ordering::Relaxed) && !IsWindowVisible(h).as_bool() && maybe_main(h) && quiet(h, true) {
+            let mut v = PREP.lock().unwrap();
+            v.retain(|x| x.0 != id);
+            v.push((id, Instant::now(), false));
+            tick();
+            // 处理的空当里它已经显示了：系统动画可能已开始
+            if IsWindowVisible(h).as_bool() && ev == EVENT_OBJECT_CREATE { v.retain(|x| x.0 != id); drop(v); quiet(h, false); }
+        }
+        return;
+    }
+    let Some(done) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| v.remove(i).2) }) else { return };
+    if hold(h, at, done) { return; }
+    if done { fade(h, false); }
+    quiet(h, false);
+}
+/// 藏住刚露面的窗口并通知界面；返回是否藏住了
+unsafe fn hold(h: HWND, at: u32, done: bool) -> bool {
+    if !ARMED.load(Ordering::Relaxed) { return false; }
+    let late = || GetTickCount().wrapping_sub(at);
+    if GetTickCount64() < HUSH.load(Ordering::Relaxed) || !main_like(h) || frame(h).is_none() { return false; }
+    // 提前藏好的直接用；否则现在藏。改样式要等对方线程处理消息，它正忙时会拖很久，先试一下
+    if !(done && layered(h)) && (late() > LATE || layered(h) || !awake(h, LATE.saturating_sub(late()).max(1)) || !fade(h, true)) { return false; }
+    #[cfg(feature = "shot")]
+    log(&format!("藏住新窗口用时 {} ms 提前={done}", late()));
+    HELD.lock().unwrap().push((h.0 as isize, Instant::now()));
+    tick();
+    let _ = PostMessageW(Some(HWND(EYE.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_BORN), LPARAM(h.0 as isize));
+    true
+}
+/// 动画线程接手；已经到点放出来的不再处理
+fn take(h: isize) -> bool { let mut v = HELD.lock().unwrap(); let n = v.len(); v.retain(|x| x.0 != h); v.len() < n }
 
 // ---------- 显卡 ----------
 
@@ -531,6 +643,7 @@ fn run(rx: Receiver<Cmd>) {
             match Gpu::new() { Ok(g) => f.gpu = Some(g), Err(e) => { log(&format!("动画不可用: {e}")); plain(&c); continue; } }
         }
         let mut done = false;
+        #[allow(clippy::let_and_return)]
         let r = f.play(&c, &mut done);
         if let Some(g) = &f.gpu { g.hide(); }
         if let Err(e) = r { log(&format!("动画中断: {e}")); f.gpu = None; }
@@ -616,9 +729,11 @@ impl Fx {
     }
 
     fn appear(&mut self, c: &Cmd, h: HWND, s: Spot, done: &mut bool) -> Result<()> {
-        if !quiet(h, true) { return Ok(()); }
+        let open = matches!(c, Cmd::Open(..));
+        if open && !take(h.0 as isize) || !quiet(h, true) { return Ok(()); }
         let _q = Quiet(h);
-        if !fade(h, true) { return Ok(()); }
+        // 新窗口在露面时就已藏住
+        if !open && !fade(h, true) { return Ok(()); }
         let _f = Fade(h);
         *done = true;
         plain(c);

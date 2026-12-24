@@ -1,6 +1,7 @@
 //! 真正的液态玻璃：实时取得屏幕画面，在显卡上按凸透镜折射后显示在玻璃区域。
 //! 系统自带的背景模糊只能整块模糊，做不出边缘弯折，所以要自己捕获画面。
-//! 我们自己的窗口必须从捕获中排除，否则玻璃会折射到自己；代价是截图、录屏里也看不到它们。
+//! 玻璃折射的画面里不能有我们自己，但截图、录屏、会议共享屏幕时又必须能看到我们，所以分两路：
+//! 系统的屏幕捕获只用来判断哪里变了；真正取景走放大镜接口，它可以只对自己排除指定的窗口。
 //! 独立线程；玻璃后面的画面没变就不重画；没有可见的玻璃时停止捕获。
 use crate::config::log;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::Magnification::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 设备与交换链可以跨线程使用；立即上下文只在本模块的线程里用
@@ -42,6 +44,14 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 /// 自检统计：捕获到的帧数、实际重画的次数
 pub static SEEN: AtomicU32 = AtomicU32::new(0);
 pub static DREW: AtomicU32 = AtomicU32::new(0);
+
+/// 取景时要略过的窗口（我们自己的）
+static KIN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+pub fn hide(h: HWND, on: bool) {
+    let mut v = KIN.lock().unwrap();
+    v.retain(|x| *x != h.0 as isize);
+    if on { v.push(h.0 as isize); }
+}
 
 pub fn on() -> bool { CORE.lock().unwrap().is_some() }
 fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } } }
@@ -235,6 +245,67 @@ fn capture(winrt: &IDirect3DDevice, ev: isize) -> Result<Cap> {
     Ok(Cap { pool, session, size })
 }
 
+/// 取景器：取屏幕上一块的画面，不含 KIN 里的窗口。每次约等一个显示帧
+struct Finder { host: HWND, mag: HWND, kin: Vec<isize>, size: (i32, i32) }
+thread_local! { static VIEW: std::cell::RefCell<(i32, i32, Vec<u8>)> = const { std::cell::RefCell::new((0, 0, vec![])) }; }
+unsafe extern "system" fn view(_: HWND, src: *mut core::ffi::c_void, s: MAGIMAGEHEADER, _: *mut core::ffi::c_void, _: MAGIMAGEHEADER, _: RECT, _: RECT, _: windows::Win32::Graphics::Gdi::HRGN) -> windows::core::BOOL {
+    if src.is_null() || s.stride < s.width * 4 { return false.into(); }
+    VIEW.with(|v| {
+        let v = &mut *v.borrow_mut();
+        (v.0, v.1) = (s.width as i32, s.height as i32);
+        v.2.clear();
+        for y in 0..s.height as usize { v.2.extend_from_slice(std::slice::from_raw_parts((src as *const u8).add(s.offset as usize + y * s.stride as usize), s.width as usize * 4)); }
+    });
+    true.into()
+}
+impl Finder {
+    fn new() -> Result<Finder> {
+        unsafe {
+            let hi: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
+            MagInitialize().ok()?;
+            // 从不显示的窗口，只用来承载放大镜控件
+            let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, crate::GLASS_CLASS, None, WS_POPUP, 0, 0, 8, 8, None, None, Some(hi), None)?;
+            let mut f = Finder { host, mag: HWND::default(), kin: vec![0], size: (8, 8) };
+            f.mag = CreateWindowExW(Default::default(), WC_MAGNIFIERW, None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, Some(host), None, Some(hi), None)?;
+            #[allow(deprecated)]
+            MagSetImageScalingCallback(f.mag, Some(view)).ok()?;
+            Ok(f)
+        }
+    }
+    /// 结果在 VIEW 里；大小不符（正在切换分辨率）时返回 false
+    fn take(&mut self, r: RECT) -> Result<bool> {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        unsafe {
+            let kin = KIN.lock().unwrap().clone();
+            if kin != self.kin {
+                let mut v: Vec<HWND> = kin.iter().map(|h| HWND(*h as _)).filter(|h| IsWindow(Some(*h)).as_bool()).collect();
+                MagSetWindowFilterList(self.mag, MW_FILTERMODE_EXCLUDE, v.len() as i32, v.as_mut_ptr()).ok()?;
+                self.kin = kin;
+            }
+            if self.size != (w, h) {
+                for q in [self.host, self.mag] { let _ = SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
+                self.size = (w, h);
+            }
+            VIEW.with(|v| v.borrow_mut().0 = 0);
+            MagSetWindowSource(self.mag, r).ok()?;
+            Ok(VIEW.with(|v| { let v = v.borrow(); (v.0, v.1) == (w, h) && v.2.len() == (w * h * 4) as usize }))
+        }
+    }
+}
+impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
+
+/// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
+struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
+/// 取景范围：玻璃外扩一圈，给模糊采样留余地
+fn reach(q: &Slot, w: i32, h: i32) -> RECT {
+    let f = |i: usize, far: bool| q.shapes.iter().map(move |(r, _)| if far { r[i] + r[i + 2] } else { r[i] });
+    let m = 40.0;
+    let lo = |v: f32, o: i32, max: i32| (o + (v - m) as i32).clamp(0, max);
+    let hi = |v: f32, o: i32, max: i32| (o + (v + m) as i32).clamp(0, max);
+    RECT { left: lo(f(0, false).fold(f32::MAX, f32::min), q.x, w), top: lo(f(1, false).fold(f32::MAX, f32::min), q.y, h), right: hi(f(0, true).fold(0.0, f32::max), q.x, w), bottom: hi(f(1, true).fold(0.0, f32::max), q.y, h) }
+}
+fn within(a: &RECT, b: &RECT) -> bool { a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom }
+
 fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
     let none = windows::core::Error::empty;
     let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
@@ -255,10 +326,16 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
         let (mut cap, mut screen): (Option<Cap>, Option<Screen>) = (None, None);
+        let mut find: Option<Finder> = None;
+        let mut seen: HashMap<usize, Seen> = HashMap::new();
         let mut sizes: HashMap<usize, (u32, u32)> = HashMap::new();
         let (mut idle, mut drawn) = (Instant::now(), Instant::now() - Duration::from_secs(1));
         loop {
-            WaitForSingleObject(HANDLE(ev as _), if cap.is_some() { 1000 } else { INFINITE });
+            // 有推迟的取景就按时醒来；取景器是窗口，消息要及时处理，否则会拖住系统广播
+            let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if cap.is_some() { 1000 } else { INFINITE });
+            MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
             if !alive() { return Ok(()); }
             // 高刷新率屏幕上也不超过每秒 60 次
             let gap = drawn.elapsed();
@@ -269,11 +346,12 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 let out = v.iter().filter(|s| s.on && s.w > 0 && s.h > 0 && s.shapes.iter().any(|r| r.0[2] > 1.0 && r.0[3] > 1.0)).cloned().collect();
                 v.iter_mut().for_each(|s| s.dirty = false);
                 sizes.retain(|k, _| v.iter().any(|s| s.id == *k));
+                seen.retain(|k, _| v.iter().any(|s| s.id == *k && s.on));
                 out
             };
             if live.is_empty() {
                 // 全屏、Dock 隐藏时：两秒后停掉捕获
-                if idle.elapsed() > Duration::from_secs(2) { (cap, screen) = (None, None); }
+                if idle.elapsed() > Duration::from_secs(2) { (cap, screen, find) = (None, None, None); seen.clear(); }
                 continue;
             }
             idle = Instant::now();
@@ -314,9 +392,44 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 }
             }
             let Some(sc) = &screen else { continue };
+            let mut fresh: Vec<usize> = vec![];
+            if !fake {
+                if find.is_none() { find = Some(Finder::new()?); }
+                let fi = find.as_mut().unwrap();
+                for q in &live {
+                    let need = reach(q, sc.w as i32, sc.h as i32);
+                    if need.right <= need.left || need.bottom <= need.top { continue; }
+                    let touched = !diff.is_empty() && sc.touched(&diff, q);
+                    let old = seen.get_mut(&q.id).filter(|s| within(&need, &s.r));
+                    let (r, wait) = match old {
+                        Some(s) => {
+                            s.due |= touched;
+                            if !s.due || s.at.elapsed() < s.wait { continue; }
+                            (s.r, s.wait)
+                        }
+                        None => (need, Duration::ZERO),
+                    };
+                    let ok = fi.take(r)?;
+                    let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
+                    if same {
+                        let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
+                        if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), wait, !ok); }
+                        continue;
+                    }
+                    // 每块玻璃只存自己附近的一小片，不占整屏的显存
+                    let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                    let (back, mut px) = match seen.remove(&q.id) { Some(s) if (s.back.w, s.back.h) == (w, h) => (s.back, s.px), _ => (Screen::new(dev, w, h)?, vec![]) };
+                    VIEW.with(|v| std::mem::swap(&mut px, &mut v.borrow_mut().2));
+                    ctx.UpdateSubresource(&back.tex, 0, None, px.as_ptr() as _, w * 4, 0);
+                    ctx.GenerateMips(&back.srv);
+                    seen.insert(q.id, Seen { back, r, px, at: Instant::now(), wait: Duration::ZERO, due: false });
+                    fresh.push(q.id);
+                }
+            }
 
             for q in &live {
-                if !q.dirty && sizes.contains_key(&q.id) && !(!diff.is_empty() && sc.touched(&diff, q)) { continue; }
+                let (back, ox, oy) = match seen.get(&q.id) { Some(s) => (&s.back, s.r.left, s.r.top), None if fake => (sc, 0, 0), None => continue };
+                if !q.dirty && sizes.contains_key(&q.id) && !fresh.contains(&q.id) && !(fake && !diff.is_empty() && sc.touched(&diff, q)) { continue; }
                 let size = (q.w as u32, q.h as u32);
                 let chain = &q.chain.0;
                 if sizes.get(&q.id) != Some(&size) {
@@ -331,7 +444,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 let rtv = rtv.ok_or_else(none)?;
                 ctx.ClearRenderTargetView(&rtv, &[0.0; 4]);
                 ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
-                ctx.PSSetShaderResources(0, Some(&[Some(sc.srv.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(back.srv.clone())]));
                 let mut rs = None;
                 dev.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() }, Some(&mut rs))?;
                 ctx.RSSetState(rs.as_ref());
@@ -340,7 +453,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if r[2] <= 1.0 || r[3] <= 1.0 { continue; }
                     let short = r[2].min(r[3]);
                     let band = (short * 0.42).min(26.0 * q.scale).max(2.0);
-                    let c = Consts { rect: *r, off: [q.x as f32, q.y as f32], tex: [sc.w as f32, sc.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7, lod: q.blur * 3.6 };
+                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7, lod: q.blur * 3.6 };
                     ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as _, 0, 0);
                     ctx.RSSetScissorRects(Some(&[RECT { left: r[0] as i32 - 1, top: r[1] as i32 - 1, right: (r[0] + r[2]) as i32 + 2, bottom: (r[1] + r[3]) as i32 + 2 }]));
                     ctx.Draw(3, 0);

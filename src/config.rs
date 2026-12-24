@@ -15,10 +15,10 @@ pub struct Pin {
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
-pub const MODS: [(&str, &str); 12] = [
+pub const MODS: [(&str, &str); 13] = [
     ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
     ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
-    ("start", "开始按钮"), ("tasks", "任务图标"),
+    ("start", "开始按钮"), ("tasks", "任务图标"), ("user", "当前用户"),
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
@@ -71,7 +71,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -85,13 +85,38 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_tab = 1, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
+        palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
     }
 }
 
+/// 一套配色：深色、浅色模式各自的 (底色, 文字)，以及强调色
+pub struct Pal { pub name: &'static str, pub dark: (u32, u32), pub light: (u32, u32), pub accent: u32 }
+const fn pal(name: &'static str, dark: (u32, u32), light: (u32, u32), accent: u32) -> Pal { Pal { name, dark, light, accent } }
+pub const PALS: [Pal; 12] = [
+    pal("默认", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
+    pal("Nord", (0x2E3440, 0xECEFF4), (0xECEFF4, 0x2E3440), 0x5E81AC),
+    pal("Catppuccin", (0x1E1E2E, 0xCDD6F4), (0xEFF1F5, 0x4C4F69), 0x8839EF),
+    pal("Dracula", (0x282A36, 0xF8F8F2), (0xF8F8F2, 0x282A36), 0xBD93F9),
+    pal("Gruvbox", (0x282828, 0xEBDBB2), (0xFBF1C7, 0x3C3836), 0xD65D0E),
+    pal("Tokyo Night", (0x1A1B26, 0xC0CAF5), (0xE1E2E7, 0x343B58), 0x7AA2F7),
+    pal("Rosé Pine", (0x191724, 0xE0DEF4), (0xFAF4ED, 0x575279), 0xEB6F92),
+    pal("Everforest", (0x2D353B, 0xD3C6AA), (0xFDF6E3, 0x5C6A72), 0x8DA101),
+    pal("Solarized", (0x002B36, 0xEEE8D5), (0xFDF6E3, 0x586E75), 0x268BD2),
+    pal("One Dark", (0x282C34, 0xD7DAE0), (0xFAFAFA, 0x383A42), 0x4078F2),
+    pal("樱花", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
+    pal("午夜", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
+];
+
 impl Opts {
+    /// 换配色，强调色一起换；回到默认时，主人自己挑过的强调色保留
+    pub fn set_pal(&mut self, i: u8) {
+        let old = &PALS[self.palette as usize];
+        if i > 0 { (self.accent, self.accent_auto) = (PALS[i as usize].accent, false); } else if self.accent == old.accent { self.accent = PALS[0].accent; }
+        self.palette = i;
+    }
     /// 按主题设置决定是否深色
     pub fn dark(&self) -> bool {
         match self.theme {
@@ -138,6 +163,8 @@ pub struct Config {
     pub kinds: Vec<(String, u8)>,
     /// 不弹横幅的应用
     pub mutes: Vec<String>,
+    /// 托盘图标：(程序, 常驻显示 / 收进「更多」)
+    pub trays: Vec<(String, bool)>,
     /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
     pub control: Vec<u8>,
     /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
@@ -173,7 +200,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], control: ctls(CONTROL), icons: vec![], first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], first_run: true,
         }
     }
 }
@@ -219,6 +246,7 @@ impl Config {
                 }
                 "hide" => c.hidden.push(v.into()),
                 "mute" => c.mutes.push(v.into()),
+                "tray" => if let Some((k, on)) = v.rsplit_once('|') { c.trays.push((k.into(), on.trim() == "1")); },
                 // 旧版本保存的清单里没有电池和资源占用，补上；之后按新键原样读
                 "control" => {
                     c.control = ctls(v);
@@ -259,6 +287,7 @@ impl Config {
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
+        for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
         s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for p in &self.pins {
@@ -289,6 +318,12 @@ impl Config {
         if self.zone_of(m) == to { return; }
         for z in &mut self.zones { z.retain(|x| *x != m); }
         if let Some(z) = self.zones.get_mut(to) { z.push(m); }
+    }
+    /// 左上角的当前用户：打开时放在系统菜单后面
+    pub fn flip_user(&mut self) {
+        let id = |k: &str| MODS.iter().position(|m| m.0 == k).unwrap() as u8;
+        let (u, logo) = (id("user"), id("logo"));
+        if self.zone_of(u) < 3 { self.place(u, 3); } else { let at = self.zones[0].iter().position(|m| *m == logo).map(|i| i + 1).unwrap_or(0); self.zones[0].insert(at, u); }
     }
     pub fn shift(&mut self, m: u8, d: i32) {
         for z in &mut self.zones {
@@ -355,9 +390,11 @@ mod tests {
     }
     #[test]
     fn roundtrip() {
-        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
         assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
+        assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe".to_string(), false)]);
+        assert_eq!(Config::parse(&c.text()).trays, c.trays);
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
         let mut k = c.clone();

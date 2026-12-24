@@ -50,6 +50,8 @@ pub struct Gfx {
     /// 每个线程只能建一次，关掉玻璃也要留着，否则再打开会失败
     queue: Option<DispatcherQueueController>,
     pub dark: bool,
+    /// 配色方案（PALS 下标）
+    pub pal: u8,
     pub accent: C,
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
@@ -86,7 +88,7 @@ impl Gfx {
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
-            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -113,8 +115,11 @@ impl Gfx {
 
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
-    pub fn fg(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
-    pub fn fg2(&self) -> C { if self.lit() { rgba(0xFFFFFF, 0.58) } else { rgba(0x000000, 0.52) } }
+    /// 当前配色的 (底色, 文字)
+    fn duo(&self) -> (u32, u32) { let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
+    pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
+    pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); } if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
+    pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.62); } if self.lit() { rgba(0xFFFFFF, 0.58) } else { rgba(0x000000, 0.52) } }
     pub fn tint(&self, style: u8, alpha: f32) -> C {
         use crate::config::*;
         let a = match style {
@@ -123,6 +128,7 @@ impl Gfx {
             SOLID => alpha.max(0.9),
             _ => alpha,
         };
+        if self.pal > 0 { return self.base(a); }
         rgba(match (self.dark, style == SOLID) { (true, false) => 0x1E1E20, (true, true) => 0x242426, (false, false) => 0xF6F6F8, _ => 0xF2F2F4 }, a)
     }
     /// 面板里字多，再通透的风格也要保证能看清
@@ -177,15 +183,83 @@ impl Gfx {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
+    /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
+    pub fn image_wide(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_in(b, r, rad, 1.0) }
+    pub fn image_in(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w; self.image_part(b, R::new(r.x, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
+    /// 加载占位：底色上一道流光，t 为 0..1
+    pub fn shine(&self, r: R, rad: f32, t: f32) {
+        self.fill(r, rad, self.track());
+        if self.dry.get() { return; }
+        let (w, c) = (r.w * 0.55, if self.lit() { rgba(0xFFFFFF, 0.13) } else { rgba(0xFFFFFF, 0.95) });
+        // 浅色面板上底色要深一点，流光才看得见
+        if !self.lit() { self.fill(r, rad, rgba(0x000000, 0.05)); }
+        let x = r.x - w + (r.w + 2.0 * w) * t;
+        unsafe {
+            let s: Vec<_> = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
+            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: x - w / 2.0, Y: r.y }, endPoint: Vector2 { X: x + w / 2.0, Y: r.y + r.h * 0.35 } };
+            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
+            }
+        }
+    }
     /// 圆角图片
-    pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) {
+    pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
+    /// 图片铺在 r，只露出圆角框 q 里的部分
+    fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
         if self.dry.get() { return; }
         unsafe {
             let z = b.GetSize();
-            let p = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2 { M11: r.w / z.width, M12: 0.0, M21: 0.0, M22: r.h / z.height, M31: r.x, M32: r.y } };
-            let q = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
-            if let Ok(br) = self.rt.CreateBitmapBrush(b, Some(&q), Some(&p)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &br);
+            let p = D2D1_BRUSH_PROPERTIES { opacity, transform: Matrix3x2 { M11: r.w / z.width, M12: 0.0, M21: 0.0, M22: r.h / z.height, M31: r.x, M32: r.y } };
+            let m = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            if let Ok(br) = self.rt.CreateBitmapBrush(b, Some(&m), Some(&p)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: rad, radiusY: rad }, &br);
+            }
+        }
+    }
+    /// 贴着上沿的「刘海」：两肩内凹 s，底角外凸 b；open 时只要侧面和底边的轮廓线
+    pub fn notch(&self, r: R, s: f32, b: f32, open: bool) -> Option<ID2D1Geometry> {
+        if self.dry.get() { return None; }
+        let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        let (l, t, e, d) = (r.x, r.y, r.x + r.w, r.y + r.h);
+        // 比圆弧更柔和的连续曲率：控制点离角更近
+        let k = 0.36;
+        unsafe {
+            let p = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
+            let o = p.Open().ok()?;
+            let c = |a: Vector2, b: Vector2, c: Vector2| o.AddBezier(&D2D1_BEZIER_SEGMENT { point1: a, point2: b, point3: c });
+            o.BeginFigure(v(l - s, t), if open { D2D1_FIGURE_BEGIN_HOLLOW } else { D2D1_FIGURE_BEGIN_FILLED });
+            c(v(l - s * k, t), v(l, t + s * k), v(l, t + s));
+            o.AddLine(v(l, d - b));
+            c(v(l, d - b * k), v(l + b * k, d), v(l + b, d));
+            o.AddLine(v(e - b, d));
+            c(v(e - b * k, d), v(e, d - b * k), v(e, d - b));
+            o.AddLine(v(e, t + s));
+            c(v(e, t + s * k), v(e + s * k, t), v(e + s, t));
+            o.EndFigure(if open { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
+            o.Close().ok()?;
+            p.cast().ok()
+        }
+    }
+    pub fn round(&self, r: R, rad: f32) -> Option<ID2D1Geometry> {
+        if self.dry.get() { return None; }
+        unsafe { self.rt.GetFactory().ok()?.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }).ok()?.cast().ok() }
+    }
+    pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
+    pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
+    pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
+        let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
+        unsafe { self.rt.PushLayer(&q, None); std::mem::ManuallyDrop::drop(&mut q.geometricMask); }
+    }
+    pub fn unlayer(&self) { unsafe { self.rt.PopLayer() } }
+    /// 形状里的一团柔光，向外渐隐
+    pub fn glow(&self, r: &ID2D1Geometry, (x, y): (f32, f32), size: f32, c: C) {
+        if self.dry.get() { return; }
+        unsafe {
+            let s: Vec<_> = [(0.0, 1.0), (0.35, 0.62), (0.7, 0.2), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
+            let p = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: x, Y: y }, gradientOriginOffset: Vector2::default(), radiusX: size, radiusY: size };
+            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateRadialGradientBrush(&p, None, &s)) {
+                self.rt.FillGeometry(r, &b, None);
             }
         }
     }
@@ -439,7 +513,7 @@ impl Surface {
             let on: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // 玻璃折射的画面里不能有我们自己
-            if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) { crate::config::log(&format!("无法从捕获中排除: {e}")); } } }
+            if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
             Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, top: std::cell::Cell::new(true), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false) })
@@ -593,6 +667,21 @@ impl Surface {
         if !self.shown.get() { self.show(true); }
     }
 
+    /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
+    pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
+        let mut bm = BITMAP::default();
+        unsafe {
+            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() { return; }
+            let _ = GdiFlush();
+            let px = std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize);
+            px.fill(0);
+            f(px, self.w, self.h);
+            let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
+        }
+        if !self.shown.get() { self.show(true); }
+    }
+
     pub fn show(&self, on: bool) {
         self.shown.set(on);
         if let Some((p, _)) = self.glass.as_ref().and_then(|g| g.pane.as_ref()) { p.show(on); }
@@ -678,6 +767,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
+            for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { crate::lens::hide(h, false); }
             let _ = DestroyWindow(self.hwnd);
             if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
             let _ = DeleteDC(self.dc);

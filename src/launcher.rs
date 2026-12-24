@@ -123,6 +123,22 @@ fn initials(s: &str) -> String { s.chars().filter_map(initial).collect() }
 /// 应用标识（小写） → (次数, 上次使用的 FILETIME)
 pub type Used = HashMap<String, (u32, u64)>;
 
+/// 一个格子的悬浮程度，弹簧驱动：0 平常，1 完全抬起
+pub struct Lift { at: (i32, i32), name: String, pub x: f32, v: f32, pub hot: bool }
+impl Lift {
+    pub fn moving(&self) -> bool { let to = self.hot as u8 as f32; (self.x - to).abs() > 0.004 || self.v.abs() > 0.05 }
+    pub fn step(&mut self, dt: f32, bouncy: bool) {
+        // 弹跳只在抬起时来回晃，放下时干脆
+        let (w, z) = match (self.hot, bouncy) { (true, true) => (20.0, 0.28), (true, false) => (24.0, 0.62), _ => (20.0, 1.0) };
+        let to = self.hot as u8 as f32;
+        for _ in 0..4 {
+            self.v += (w * w * (to - self.x) - 2.0 * z * w * self.v) * dt / 4.0;
+            self.x += self.v * dt / 4.0;
+        }
+        if !self.moving() { (self.x, self.v) = (to, 0.0); }
+    }
+}
+
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000).unwrap_or(0) }
 fn id_of(target: &str) -> String { target.strip_prefix(PREFIX).unwrap_or(target).to_lowercase() }
 fn rot13(s: &str) -> String {
@@ -312,7 +328,7 @@ impl App {
 
     /// 让键盘输入落到搜索框，输入法候选窗口跟着光标
     pub fn apps_focus(&self) {
-        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps)) else { return };
+        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps | Kind::Panel(_))) else { return };
         use windows::Win32::UI::Input::Ime::*;
         let (x, y) = self.caret.get();
         let pt = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };
@@ -343,13 +359,31 @@ impl App {
             }
         }
     }
+    /// 画悬浮底色，返回图标此刻的位置
+    fn app_lift(&self, g: &Gfx, name: &str, r: R, q: R, rad: f32, hot: bool) -> R {
+        let fx = self.cfg.apps_fx;
+        if fx == 3 { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
+        let at = (r.x as i32, r.y as i32);
+        let mut v = self.lift.borrow_mut();
+        let i = v.iter().position(|l| l.at == at && l.name == name);
+        let k = match i {
+            Some(i) => { v[i].hot = hot; v[i].x }
+            // 省电模式下不做动画，直接到位
+            None if hot => { let x = crate::sys::saver() as u8 as f32; v.push(Lift { at, name: name.into(), x, v: 0.0, hot }); x }
+            None => return q,
+        };
+        let h = g.hover();
+        g.fill(r.inset(3.0), rad, crate::gfx::C { a: h.a * k.clamp(0.0, 1.0), ..h });
+        let (s, up) = match fx { 1 => (1.04, 6.0), 2 => (1.10, 7.0), _ => (1.17, 0.0) };
+        let w = q.w * (1.0 + (s - 1.0) * k);
+        R::new(q.x + (q.w - w) / 2.0, q.y + (q.h - w) / 2.0 - up * k, w, w)
+    }
     /// 一个应用格子；rows 为真时图标在左、名称在右。只登记可视区 (上, 下) 内的部分
     #[allow(clippy::too_many_arguments)]
     fn app_cell(&self, g: &Gfx, hits: &mut Vec<(R, Act)>, a: &Item, r: R, rows: bool, ic: f32, hot: bool, (top, bot): (f32, f32)) {
         if g.dry.get() || r.y + r.h < top || r.y > bot { return; }
-        if hot { g.fill(r.inset(3.0), if rows { 9.0 } else { 14.0 }, g.hover()); }
         let q = if rows { R::new(r.x + 10.0, r.y + (r.h - ic) / 2.0, ic, ic) } else { R::new(r.x + (r.w - ic) / 2.0, r.y + 11.0, ic, ic) };
-        self.app_icon(g, a, q);
+        self.app_icon(g, a, self.app_lift(g, &a.target, r, q, if rows { 9.0 } else { 14.0 }, hot));
         if rows { g.text(&a.name, R::new(r.x + ic + 20.0, r.y, r.w - ic - 28.0, r.h), 12.5, false, Al::L, g.fg()); }
         else if r.h > ic + 30.0 { g.text(&a.name, R::new(r.x + 6.0, r.y + ic + 16.0, r.w - 12.0, 20.0), 11.5, false, Al::C, g.fg()); }
         let t = r.y.max(top);
@@ -404,6 +438,8 @@ impl App {
     }
 
     pub fn apps(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        // 这一遍没画到的格子（翻页、滚走了）自动放下
+        if !g.dry.get() { self.lift.borrow_mut().iter_mut().for_each(|l| l.hot = false); }
         match self.cfg.apps_view { 3 => self.apps_start(g, p, hits), 4 => self.apps_split(g, p, hits), 6 => self.apps_spot(g, p, hits), _ => self.apps_plain(g, p, hits) }
     }
     fn app_room(&self) -> (f32, f32) {
@@ -486,8 +522,7 @@ impl App {
             for (i, it) in pins.iter().enumerate() {
                 let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
                 if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
-                if has && r.has(mx, my) { g.fill(r.inset(3.0), 14.0, g.hover()); }
-                let q = R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0);
+                let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, has && r.has(mx, my));
                 match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
                 g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, cw - 8.0, 20.0), 11.5, false, Al::C, g.fg());
                 let t = r.y.max(top);
@@ -658,6 +693,19 @@ mod tests {
     use super::*;
     fn it(n: &str, id: &str, p: &str, a: &str) -> Item { Item::new(n, id, p, a) }
 
+    #[test]
+    fn lift() {
+        for (bouncy, over) in [(false, 1.03..1.15), (true, 1.25..1.55)] {
+            let mut l = Lift { at: (0, 0), name: String::new(), x: 0.0, v: 0.0, hot: true };
+            let (mut top, mut n) = (0f32, 0);
+            while l.moving() && n < 200 { l.step(1.0 / 60.0, bouncy); top = top.max(l.x); n += 1; }
+            assert!(over.contains(&top) && n < 80 && l.x == 1.0, "{bouncy} 最高 {top} 帧数 {n}");
+            l.hot = false;
+            n = 0;
+            while l.moving() { l.step(1.0 / 60.0, bouncy); assert!(l.x > -0.01); n += 1; }
+            assert!(n < 40 && l.x == 0.0);
+        }
+    }
     #[test]
     fn tiers() {
         let t = |n: &str, id: &str, p: &str, a: &str| it(n, id, p, a).tier;

@@ -33,6 +33,15 @@ fn pump(ms: u64) -> (Duration, Duration) {
     (worst, sum)
 }
 
+/// 等插件脚本跑完，最多 20 秒
+fn uiwait() {
+    let t = Instant::now();
+    pump(120);
+    let busy = || { let mut b = false; with(|a| if let Some(id) = a.panel_id() { b = a.plugins.list.iter().any(|p| p.id == id && p.waiting()); }); b };
+    while busy() && t.elapsed() < Duration::from_secs(20) { pump(50); }
+    pump(100);
+    with(|a| { let id = a.panel_id(); config::log(&format!("面板 {id:?} 用时 {} ms，{:?}", t.elapsed().as_millis(), a.plugins.list.iter().find(|p| Some(&p.id) == id.as_ref()).map(|p| (p.els().len(), p.bar.text.clone(), p.err.clone())))); });
+}
 fn cpu() -> Duration {
     use windows::Win32::System::Threading::*;
     let mut t = [FILETIME::default(); 4];
@@ -86,7 +95,90 @@ pub fn run() {
                 for d in 0..40 { let p = at(d % 3); emit(Ev::Move(h, p.0, p.1)); pump(30); }
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
-            "isle" => { with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); }); pump(700); }
+            "isle" => {
+                island::FRAMES.lock().unwrap().clear();
+                with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
+                pump(900);
+                let mut f = std::mem::take(&mut *island::FRAMES.lock().unwrap());
+                f.sort_by(f32::total_cmp);
+                if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
+            }
+            // 托盘：三个图标，逐个指定常驻 / 收起
+            "trayset" => {
+                let mk = |k: u32| tray::Icon { hwnd: 1000 + k as isize, uid: k, guid: None, cbmsg: 0, version: 0, tip: format!("图标 {k}"), hidden: false, promoted: k == 1, px: Some((16, (0..256).flat_map(|_| [(k * 70) as u8, 160, 250 - (k * 60) as u8, 255]).collect())), rev: 880000 + k as u64, exe: format!("C:\\x\\t{k}.exe"), rect: RECT::default() };
+                *tray::ICONS.lock().unwrap() = (1..=v.parse().unwrap_or(3)).map(mk).collect();
+                with(|a| { a.draw_bar(); say(format!("托盘 直接显示/收起 {:?}", a.cfg.tray_split(&tray::snap(|_| true)))); });
+            }
+            "traykeep" => with(|a| {
+                let (k, on) = v.split_once('/').unwrap_or((v, "1"));
+                a.run(popup::Act::TrayKeep(k.into(), on == "1"));
+                say(format!("托盘 {v} 之后 {:?} 配置 {:?}", a.cfg.tray_split(&tray::snap(|_| true)), a.cfg.trays));
+            }),
+            "trayedit" => with(|a| a.run(popup::Act::TrayEdit)),
+            // 应用面板：鼠标移到第 v 个应用上，隔几帧存图，报告每帧耗时
+            "applift" => {
+                let (k, most) = v.split_once('/').map(|(a, b)| (a.parse().unwrap_or(0usize), b.parse().unwrap_or(60))).unwrap_or((v.parse().unwrap_or(0), 60));
+                with(|a| { let Some(p) = &mut a.pop else { return }; let c = p.apps_at(k); p.mouse = c; a.draw_pop(); });
+                let mut t = vec![];
+                for _ in 0..most {
+                    let mut go = false;
+                    with(|a| { go = a.animating(); if go { let s = std::time::Instant::now(); a.tick(); t.push(s.elapsed().as_secs_f32() * 1000.0); } });
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    if !go { break; }
+                }
+                let n = t.len();
+                t.sort_by(f32::total_cmp);
+                with(|a| say(format!("悬浮动画 {n} 帧，每帧中位 {:.1} ms 最慢 {:.1} ms，停稳后格子 {:?}", t.get(n / 2).unwrap_or(&0.0), t.last().unwrap_or(&0.0), a.lift.borrow().iter().map(|l| l.x).collect::<Vec<_>>())));
+            }
+            "userflip" => { with(|a| a.flip("user")); pump(500); }
+            "usermenu" => { with(|a| { let r = a.bar.rect(&bar::Hit::User); a.bar_click(0, ((r.x + 4.0) * a.scale) as i32, 10); }); pump(300); }
+            // 点固定的文件夹
+            "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
+            "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
+            // 商店：选分类、输入搜索词
+            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.parse().unwrap_or(0))))); pump(200); }
+            "storefind" => { with(|a| a.in_prefs(|a| { a.run(popup::Act::PlugFocus("find".into())); for c in v.encode_utf16() { a.pop_char(c); } })); pump(200); }
+            // 插件面板：打开、执行动作、输入文字后回车
+            "ui" => { with(|a| { let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.open_panel(v, popup::At::Mid(w / 2.0)); }); uiwait(); }
+            "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
+            "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
+            "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
+            // 音乐条停在好看的高度
+            "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
+            // 在线安装：等清单或下载结束，最多 v 秒
+            "store" => {
+                with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
+                storewait(v.parse().unwrap_or(30));
+            }
+            "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
+            "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
+            "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }
+            // 模拟主人改过文件
+            "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(); pump(100); storewait(1); }
+            "storedrop" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugDrop(v.into())))); pump(300); storewait(1); say(format!("卸载 {v}: 还在={} 旧文件夹 {}", plugin::user_dir().join(v).exists(), std::fs::read_dir(config::dir().join("plugins-old")).map(|d| d.count()).unwrap_or(0))); }
+            // 拖动进度条到 v%，松手前后各报告一次
+            "idrag" => with(|a| {
+                let Some(q) = a.island.as_ref().and_then(|i| i.hits.iter().find(|h| h.1 == island::Do::Seek).map(|h| h.0)) else { say("没有可拖的进度条".into()); return };
+                let s = a.scale;
+                let to = v.parse::<f32>().unwrap_or(50.0) / 100.0;
+                let (y, x) = (((q.y + q.h / 2.0) * s) as i32, |k: f32| ((q.x + q.w * k) * s) as i32);
+                let p0 = media::get(|n| n.position());
+                a.island_down(0, x(0.1), y);
+                a.island_move(x(0.5 * to), y + 60);
+                a.island_leave();
+                a.island_settle();
+                a.island_move(x(to), y + 90);
+                let (d, p1) = (a.island.as_ref().and_then(|i| i.drag), media::get(|n| n.position()));
+                a.island_up(0, x(to), y + 90);
+                let i = a.island.as_ref().unwrap();
+                say(format!("拖动: 之前 {p0:.1?} 拖着时 {d:?} 位置未变 {p1:.1?} 松手后 {:.1?} 仍展开 {} 拖动结束 {}", media::get(|n| n.position()), i.open, i.drag.is_none()));
+            }),
+            // 把展开 / 收起过程隔几帧存下来
+            "islefilm" => {
+                with(|a| if let Some(i) = &mut a.island { i.open = v.starts_with('o'); a.island_update(); });
+                for k in 0..10 { pump(38); with(|a| if let Some(i) = &a.island { i.surf.save(&out.join(format!("{v}{k}-island.bmp"))); }); }
+                pump(400);
+            }
             // 灵动岛的各种活动：act:timer|watch|jobs|shelf|mic|msg|all
             "wall" => {
                 let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -266,6 +358,7 @@ pub fn run() {
                 pump(5000);
                 say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
             }
+            "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
@@ -479,4 +572,17 @@ fn private() -> usize {
     let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe { let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32); }
     m.PrivateUsage
+}
+
+fn storewait(secs: u64) {
+    let t = std::time::Instant::now();
+    loop {
+        pump(50);
+        let s = store::SHOP.lock().unwrap();
+        if !s.loading && s.busy.is_none() || t.elapsed().as_secs() >= secs {
+            config::log(&format!("清单 {:?} 错误 {:?} 忙 {}", s.list.iter().map(|e| (e.id.as_str(), e.have)).collect::<Vec<_>>(), s.err, s.loading || s.busy.is_some()));
+            break;
+        }
+    }
+    pump(100);
 }

@@ -213,6 +213,23 @@ fn same_exe(saved: &str, exe: &str) -> bool {
     match saved.strip_prefix('{').and_then(|s| s.split_once('}')) { Some((_, rest)) => rest.len() > 1 && exe.ends_with(rest), None => saved == exe }
 }
 
+impl Icon {
+    /// 记住主人的选择用：程序文件名；读不到程序路径时用图标编号
+    pub fn key(&self) -> String { match self.exe.rsplit('\\').next() { Some(n) if !n.is_empty() => n.to_lowercase(), _ => format!("#{}", self.uid) } }
+    pub fn name(&self) -> String {
+        let t = self.tip.lines().next().unwrap_or("").trim();
+        if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { "未命名图标".into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
+    }
+}
+/// 分成直接显示的和收进「更多」的：主人指定过的照办，其余自动
+pub fn split(want: &[Option<bool>], promoted: &[bool], max: usize) -> (Vec<usize>, Vec<usize>) {
+    let left: Vec<usize> = (0..want.len()).filter(|&i| want[i] != Some(false)).collect();
+    let (v, _) = pick(&left.iter().map(|&i| want[i] == Some(true) || promoted[i]).collect::<Vec<_>>(), max);
+    let show: Vec<usize> = v.into_iter().map(|k| left[k]).collect();
+    let rest = (0..want.len()).filter(|i| !show.contains(i)).collect();
+    (show, rest)
+}
+
 /// 决定哪些图标直接显示：超出上限时「始终显示」的优先，其余收进「更多」。返回 (按原顺序的下标, 是否有溢出)
 pub fn pick(promoted: &[bool], max: usize) -> (Vec<usize>, bool) {
     if promoted.len() <= max { return ((0..promoted.len()).collect(), false); }
@@ -222,7 +239,11 @@ pub fn pick(promoted: &[bool], max: usize) -> (Vec<usize>, bool) {
     (v, more)
 }
 
-fn record(d: &TrayData) {
+/// 顶栏在屏幕上的位置和贴着的边，应用问「任务栏在哪」时用它回答；没有顶栏时为空
+pub static BAR: Mutex<Option<(RECT, u32)>> = Mutex::new(None);
+
+/// 收下图标消息；返回我们这里是否办成了
+fn record(d: &TrayData) -> bool {
     let n = &d.nid;
     let hwnd = n.hwnd as i32 as isize;
     let guid = (n.flags & 0x20 != 0).then_some(n.guid);
@@ -258,10 +279,13 @@ fn record(d: &TrayData) {
             if n.flags & 8 != 0 && n.state_mask & 1 != 0 { i.hidden = n.state & 1 != 0; }
         }
         2 => l.retain(|i| !same(i)),
-        4 => if let Some(i) = l.iter_mut().find(|i| same(i)) { i.version = n.version },
-        _ => return,
+        4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
+        _ => return false,
     }
     l.retain(|i| unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool());
+    // 重新登记时 Explorer 里已经有这个图标，会回答「失败」；照搬的话应用就不再声明协议版本，
+    // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键
+    matches!(d.msg, 0 | 4)
 }
 
 unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -280,30 +304,48 @@ unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(r as isize)
 }
 
+/// Shell_NotifyIconGetRect 分两次问：第一次要左上角，第二次要宽和高（不是右下角）
+fn corner(r: RECT, what: u32) -> isize {
+    let (x, y) = if what == 1 { (r.left, r.top) } else { (r.right - r.left, r.bottom - r.top) };
+    ((x & 0xFFFF) | (y << 16)) as isize
+}
+/// 应用问任务栏位置（ABM_GETTASKBARPOS）：Explorer 答的是已隐藏的那条，改成我们的顶栏。
+/// 结果放在调用方给的共享内存里：前 40 字节是 APPBARDATA，边在 12，矩形在 16
+unsafe fn place_bar(b: &[u8]) {
+    let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    if u(40) != windows::Win32::UI::Shell::ABM_GETTASKBARPOS { return; }
+    let Some((r, edge)) = *BAR.lock().unwrap() else { return };
+    let p = windows::Win32::UI::Shell::SHLockShared(HANDLE((u(48) as u64 | (u(52) as u64) << 32) as _), u(56)) as *mut u8;
+    if p.is_null() { return; }
+    (p.add(12) as *mut u32).write_unaligned(edge);
+    (p.add(16) as *mut RECT).write_unaligned(r);
+    let _ = windows::Win32::UI::Shell::SHUnlockShared(p as _);
+}
+
 unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_COPYDATA if l.0 != 0 => {
             let c = &*(l.0 as *const COPYDATASTRUCT);
-            let mut noted = false;
+            let (mut noted, mut fine) = (false, false);
             if c.dwData == 1 && c.cbData >= 32 && !c.lpData.is_null() {
                 let mut d: TrayData = std::mem::zeroed();
                 let n = (c.cbData as usize).min(size_of::<TrayData>());
                 std::ptr::copy_nonoverlapping(c.lpData as *const u8, &mut d as *mut _ as *mut u8, n);
-                if d.sig == 0x3475_3423 { record(&d); tell_ui(crate::NOTE_TRAY); noted = true; }
+                if d.sig == 0x3475_3423 { fine = record(&d); tell_ui(crate::NOTE_TRAY); noted = true; }
             } else if c.dwData == 3 && c.cbData >= 40 && !c.lpData.is_null() {
                 // Shell_NotifyIconGetRect：回答我们画的位置，应用的弹窗才会出现在顶栏旁
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
                 let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
                 let (what, hw, uid) = (u(4), u(16) as i32 as isize, u(20));
-                let r = ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid && i.rect.right > 0).map(|i| i.rect);
-                if let Some(r) = r {
-                    let (x, y) = if what == 1 { (r.left, r.top) } else { (r.right, r.bottom) };
-                    return LRESULT(((x & 0xFFFF) | (y << 16)) as isize);
-                }
+                let id = GUID { data1: u(24), data2: u(28) as u16, data3: (u(28) >> 16) as u16, data4: b[32..40].try_into().unwrap() };
+                let same = |i: &&Icon| if id != GUID::zeroed() { i.guid == Some(id) } else { i.hwnd == hw && i.uid == uid };
+                let r = ICONS.lock().unwrap().iter().find(|i| i.rect.right > 0 && same(i)).map(|i| i.rect);
+                if let Some(r) = r { return LRESULT(corner(r, what)); }
             }
             let r = forward(crate::taskbar::explorer_tray(), m, w, l);
+            if c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null() { place_bar(std::slice::from_raw_parts(c.lpData as *const u8, 64)); }
             // Explorer 没回应时我们已经收下图标，报告成功，免得应用反复重试
-            if noted && r.0 == 0 && GATE.lock().unwrap().until.is_some() { LRESULT(1) } else { r }
+            if noted && r.0 == 0 && (fine || GATE.lock().unwrap().until.is_some()) { LRESULT(1) } else { r }
         }
         WM_RESYNC => {
             let due = SELF_CAST.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 30);
@@ -387,11 +429,25 @@ fn msgs(btn: u8, p: Phase, version: u32) -> Vec<u32> {
 }
 /// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 中键
 pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
+    unsafe { let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(HWND(i.hwnd as _))); }
+    tell(i, &msgs(btn, p, i.version), x, y);
+}
+/// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起
+pub fn hover(i: &Icon, k: Hover, x: i32, y: i32) {
+    match k {
+        Hover::Move => tell(i, &[WM_MOUSEMOVE], x, y),
+        Hover::Stay if i.version >= 4 => tell(i, &[WM_USER + 6], x, y),
+        Hover::Leave if i.version >= 4 => tell(i, &[WM_USER + 7], x, y),
+        _ => {}
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hover { Move, Stay, Leave }
+fn tell(i: &Icon, v: &[u32], x: i32, y: i32) {
     if i.cbmsg == 0 { return; }
     unsafe {
         let h = HWND(i.hwnd as _);
-        let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(h));
-        for m in msgs(btn, p, i.version) {
+        for &m in v {
             let (w, l) = if i.version >= 4 {
                 ((x as u16 as usize) | ((y as u16 as usize) << 16), (m as usize | ((i.uid as usize & 0xFFFF) << 16)) as isize)
             } else {
@@ -427,6 +483,11 @@ mod tests {
         assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
     }
     #[test]
+    fn icon_rect() {
+        let r = RECT { left: 1861, top: 0, right: 1895, bottom: 37 };
+        assert_eq!((corner(r, 1), corner(r, 2)), (1861, 34 | 37 << 16));
+    }
+    #[test]
     fn overflow() {
         assert_eq!(pick(&[false; 8], 8), ((0..8).collect(), false));
         // 第 9 个图标最后才来，但主人设为始终显示：必须可见
@@ -435,6 +496,11 @@ mod tests {
         assert_eq!(pick(&p, 8), (vec![0, 1, 2, 3, 4, 5, 8], true));
         assert_eq!(pick(&[true; 10], 8), ((0..10).collect(), false));
         assert_eq!(pick(&[false, true], 0), (vec![1], true));
+        // 主人指定的优先：常驻的不受上限影响，收起的即使 Windows 里设为始终显示也收起
+        let (y, n) = (Some(true), Some(false));
+        assert_eq!(split(&[None, n, y, None], &[false, true, false, false], 8), (vec![0, 2, 3], vec![1]));
+        assert_eq!(split(&[y; 5], &[false; 5], 3), ((0..5).collect(), vec![]));
+        assert_eq!(split(&[None, None, None, y], &[false; 4], 3), (vec![0, 3], vec![1, 2]));
     }
     #[test]
     fn cached_icon_stays_shown() {

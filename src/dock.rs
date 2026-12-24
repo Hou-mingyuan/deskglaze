@@ -15,6 +15,8 @@ pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
 #[derive(Clone, Debug)]
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String }
 impl Item {
+    /// 固定的本地文件夹（网络路径不查，免得卡住）
+    pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && std::path::Path::new(&self.target).is_dir() }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
 }
@@ -137,6 +139,22 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
     (out, off)
 }
 
+/// 固定的文件夹里有什么：文件夹在前，其余最近改过的在前
+fn folder_menu(dir: &str) -> Vec<crate::popup::Mi> {
+    use std::os::windows::fs::MetadataExt;
+    let mut v: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().take(2000).filter_map(|e| { let m = e.metadata().ok()?; (m.file_attributes() & 6 == 0).then(|| (!m.is_dir(), std::cmp::Reverse(m.last_write_time()), e.file_name().to_string_lossy().to_string(), e.path())) }).collect();
+    v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let n = v.len();
+    let mut o: Vec<_> = v.into_iter().take(16).map(|(file, _, name, p)| {
+        let short: String = if name.chars().count() > 34 { name.chars().take(33).chain(['…']).collect() } else { name };
+        popup::mi(&short, Act::Launch(p.to_string_lossy().into(), String::new())).hint(if file { "" } else { "›" })
+    }).collect();
+    if n == 0 { o.push(popup::mi("文件夹是空的", Act::None)); }
+    o.push(popup::sep());
+    o.push(popup::mi(&if n > 16 { format!("打开文件夹（还有 {} 项）", n - 16) } else { "打开文件夹".into() }, Act::Launch(dir.into(), String::new())));
+    o
+}
+
 /// 标题里的未读数，如「(12) 收件箱」
 pub fn unread(t: &str) -> Option<String> {
     let r = t.strip_prefix('(').or_else(|| t.strip_prefix('（'))?;
@@ -194,10 +212,12 @@ impl App {
             let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
+        if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
         let live: Vec<String> = v.iter().map(|i| i.icon_key().into_owned()).collect();
         self.dock.items = v;
         // 释放已关闭应用的图标
-        self.icons.retain(|k| k.starts_with("bin:") || live.iter().any(|l| l == k));
+        let store = self.panel_id().is_some() || self.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE));
+        self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
         self.layout_dock();
     }
 
@@ -337,7 +357,8 @@ impl App {
                     let t = t.elapsed().as_secs_f32();
                     r.y -= (t * std::f32::consts::PI / 0.6).sin().abs() * c.icon * 0.38 * (1.0 - t / 2.2);
                 }
-                let mut op = 1.0;
+                let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.folder() { 0.5 } else { 1.0 };
+                if c.hover_box && !c.magnify && hover == Some(i) { g.fill(out(r.inset(-3.0)), c.icon * 0.26, g.hover()); }
                 if let Some(d) = drag.as_ref().filter(|d| d.on && d.key == it.key) {
                     r.x = d.pos.0 - r.w / 2.0;
                     r.y = (d.pos.1 - r.h / 2.0).max(0.0);
@@ -485,7 +506,7 @@ impl App {
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
-        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor, .. }) => self.pop_from.clone(), _ => String::new() };
+        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
@@ -583,7 +604,14 @@ impl App {
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => { let at = self.above(i); self.open_panel(&it.target, at); self.pop_from = it.key; }
             K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
+            K::App if self.cfg.stack && it.folder() => {
+                if self.pressed == it.key { return; }
+                let (m, at) = (folder_menu(&it.target), self.above(i));
+                self.toggle(Kind::Menu(m), at);
+                self.pop_from = it.key;
+            }
             K::App => {
                 self.close_pop();
                 if it.wins.is_empty() || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { return self.start_app(&it); }

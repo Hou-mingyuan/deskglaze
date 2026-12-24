@@ -23,7 +23,7 @@ pub struct Wall {
     pub tone: u32,
 }
 /// 按色相分 24 组，按鲜艳程度投票，取票数最多的一组的平均色，再调到适合做强调色的明暗
-fn tone(px: &[u8]) -> u32 {
+pub fn tone(px: &[u8]) -> u32 {
     let mut b = [[0.0f32; 4]; 24];
     for p in px.chunks_exact(4).step_by(37) {
         let c: [f32; 3] = [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0];

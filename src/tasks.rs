@@ -332,6 +332,24 @@ pub fn copy_files(v: &[String]) {
     // 15 = CF_HDROP
     unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
 }
+/// 把文件拖出去（系统标准拖放，松手才返回）；返回是否放下了
+pub fn drag_files(v: &[String]) -> bool {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::*;
+    if v.is_empty() { return false; }
+    unsafe {
+        let ids: Vec<_> = v.iter().map(|f| ILCreateFromPathW(&HSTRING::from(f)).cast_const()).filter(|p| !p.is_null()).collect();
+        let r = (|| -> windows::core::Result<bool> {
+            let d: IDataObject = SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)?;
+            OleInitialize(None)?;
+            let r = SHDoDragDrop(None, &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            OleUninitialize();
+            Ok(r?.0 != 0)
+        })();
+        for p in ids { ILFree(Some(p)); }
+        r.unwrap_or(false)
+    }
+}
 pub fn copy_text(s: &str) {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
     unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)); }

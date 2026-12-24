@@ -2,6 +2,7 @@
 //! 两种写法：① 只用内置变量，由本进程按需取值，不启动任何进程；
 //! ② run=命令，定时运行后读取输出即结束，平时不占内存。
 //! 每次运行都在作业对象中：限内存、限 CPU、低优先级、超时连同子进程一起结束；所有插件排队执行，同一时刻最多一个。
+use crate::panel::El;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -47,7 +48,7 @@ fn field(s: &str) -> Option<Field> {
             (Ctl::Slider { lo, hi, step, unit: v.get(4..).unwrap_or(&[]).join(" ") }, format!("{}", def.clamp(lo, hi)))
         }
         "choice" => {
-            let v: Vec<(String, String)> = a.split(';').map(|c| { let (n, v) = c.split_once(':').unwrap_or((c, c)); (n.trim().into(), v.trim().into()) }).filter(|c: &(String, String)| !c.0.is_empty()).take(6).collect();
+            let v: Vec<(String, String)> = a.split(';').map(|c| { let (n, v) = c.split_once(':').unwrap_or((c, c)); (n.trim().into(), v.trim().into()) }).filter(|c: &(String, String)| !c.0.is_empty()).take(8).collect();
             let d = v.first()?.1.clone();
             (Ctl::Choice(v), d)
         }
@@ -66,20 +67,10 @@ pub fn line(s: &str) -> Line {
     if s == "---" { return Line { sep: true, ..Default::default() }; }
     let clean = |t: &str| t.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>();
     let plain = || Line { text: clean(s), ..Default::default() };
-    let Some((t, mut p)) = s.rsplit_once('|') else { return plain() };
+    let Some((t, p)) = s.rsplit_once('|') else { return plain() };
+    let Some(v) = opts(p).filter(|v| !v.is_empty()) else { return plain() };
     let mut l = Line { text: clean(t), ..Default::default() };
-    let mut any = false;
-    while !p.trim_start().is_empty() {
-        p = p.trim_start();
-        let k: String = p.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        p = &p[k.len()..];
-        let mut v = "";
-        if let Some(r) = p.strip_prefix('=') {
-            let (q, r) = match r.strip_prefix('"') { Some(r) => ('"', r), None => (' ', r) };
-            let e = r.find(q).unwrap_or(r.len());
-            v = &r[..e];
-            p = r.get(e + 1..).unwrap_or("");
-        } else if k.is_empty() { return plain(); }
+    for (k, v) in v {
         match k.as_str() {
             "icon" => l.icon = hex(v).unwrap_or(0),
             "color" => l.color = hex(v),
@@ -89,21 +80,42 @@ pub fn line(s: &str) -> Line {
             "value" => l.value = v.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8),
             _ => return plain(),
         }
-        any = true;
     }
-    if any { l } else { plain() }
+    l
 }
-fn hex(s: &str) -> Option<u32> { u32::from_str_radix(s.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) }
+/// 「键=值 键="值" 键」；不是这种格式返回 None
+pub fn opts(mut p: &str) -> Option<Vec<(String, &str)>> {
+    let mut o = vec![];
+    while !p.trim_start().is_empty() {
+        p = p.trim_start();
+        let k: String = p.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        p = &p[k.len()..];
+        if k.is_empty() { return None; }
+        let mut v = "";
+        if let Some(r) = p.strip_prefix('=') {
+            let (q, r) = match r.strip_prefix('"') { Some(r) => ('"', r), None => (' ', r) };
+            let e = r.find(q).unwrap_or(r.len());
+            v = &r[..e];
+            p = r.get(e + 1..).unwrap_or("");
+        }
+        o.push((k, v));
+    }
+    Some(o)
+}
+pub fn hex(s: &str) -> Option<u32> { u32::from_str_radix(s.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) }
 
-/// 输出 → (顶栏内容, 菜单)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单
-fn parse_out(s: &str) -> (Line, Vec<Line>) {
+/// 输出 → (顶栏内容, 菜单, 面板)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板
+fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>) {
+    let mut it = s.lines();
+    let head: Vec<&str> = it.by_ref().take_while(|l| l.trim() != "===").collect();
+    let ui = crate::panel::parse(it);
     let (mut bar, mut menu, mut below) = (None, vec![], false);
-    for l in s.lines().map(line) {
+    for l in head.into_iter().map(line) {
         if below { if menu.len() < MENU && (l.sep || !l.text.is_empty()) { menu.push(l); } }
         else if l.sep { below = true; }
         else if bar.is_none() && (!l.text.is_empty() || l.icon != 0) { bar = Some(l); }
     }
-    (bar.unwrap_or_default(), menu)
+    (bar.unwrap_or_default(), menu, ui)
 }
 
 #[derive(Clone, Default)]
@@ -115,6 +127,8 @@ pub struct Plugin {
     color: Option<u32>,
     /// 灵动岛打开了哪些功能：清单里的 flash_名称=1
     pub feats: Vec<String>,
+    /// 清单里的 opt_名称=值
+    pub opts: Vec<(String, String)>,
     pub name: String,
     pub desc: String,
     icon: u32,
@@ -128,8 +142,17 @@ pub struct Plugin {
     pub cover: bool,
     online: bool,
     pub run: String,
-    /// 点击时打开的内置面板，目前只有 monitor
+    /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
     pub panel: String,
+    pub width: f32,
+    /// 清单里 ui= 写的面板（含变量）、算好变量的、脚本输出的
+    ui_t: Vec<El>,
+    live: Vec<El>,
+    ui: Vec<El>,
+    /// 排队等着执行的面板动作：(动作, 输入框文字)
+    acts: VecDeque<(String, String)>,
+    acting: bool,
+    ran: Option<Instant>,
     every: u32,
     timeout: u32,
     memory: u32,
@@ -146,9 +169,9 @@ pub struct Plugin {
 
 impl Plugin {
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, feats: vec!["volume".into(), "power".into(), "hist".into()], dir, ..Default::default() };
+        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, feats: vec!["volume".into(), "power".into(), "hist".into()], dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
-        for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 20 { p.fields.extend(field(v)); } }
+        for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 32 { p.fields.extend(field(v)); } }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
         let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
@@ -168,12 +191,15 @@ impl Plugin {
                 "value" => p.value = v.into(),
                 "color" => p.color = hex(v),
                 _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
+                _ if k.starts_with("opt_") => p.opts.push((k[4..].into(), v.into())),
                 "anim" => p.anim = v == "bars" || v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
+                "width" => p.width = (n as f32).clamp(220.0, 520.0),
+                "ui" => if p.ui_t.len() < crate::panel::MAX { p.ui_t.extend(crate::panel::el(v)) },
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
                 "timeout" => p.timeout = n.clamp(1, 60),
                 "memory" => p.memory = n.clamp(16, 512),
@@ -193,7 +219,21 @@ impl Plugin {
         let d = self.dir.to_string_lossy();
         self.menu.iter().chain(&self.base).map(|l| Line { open: l.open.replace("{dir}", &d), args: l.args.replace("{dir}", &d), ..l.clone() }).collect()
     }
+    /// 面板内容：脚本输出的优先
+    pub fn els(&self) -> &[El] { if self.ui.is_empty() { &self.live } else { &self.ui } }
+    /// 正在等脚本返回面板内容
+    pub fn waiting(&self) -> bool { self.acting || !self.acts.is_empty() || self.busy && self.els().is_empty() }
+    fn task(&self, act: &str, text: &str) -> Task { Task { id: self.id.clone(), cmd: self.run.clone(), dir: self.dir.clone(), secs: self.timeout, mb: self.memory, act: act.into(), text: text.into() } }
+    fn next_act(&mut self, ui: isize) {
+        if self.busy { return; }
+        let Some((a, t)) = self.acts.pop_front() else { return };
+        (self.busy, self.acting) = (true, true);
+        enqueue(self.task(&a, &t), ui);
+    }
     fn reset(&mut self) {
+        self.ui.clear();
+        self.acts.clear();
+        self.ran = None;
         self.bar = Line::default();
         self.sub.clear();
         self.menu.clear();
@@ -302,7 +342,7 @@ pub fn private_bytes() -> usize {
 
 // ---------- 运行 ----------
 
-struct Task { id: String, cmd: String, dir: PathBuf, secs: u32, mb: u32 }
+struct Task { id: String, cmd: String, dir: PathBuf, secs: u32, mb: u32, act: String, text: String }
 struct Queue { q: VecDeque<Task>, running: bool }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), running: false });
 static DONE: Mutex<Vec<(String, Result<String, String>)>> = Mutex::new(Vec::new());
@@ -310,11 +350,15 @@ static DONE: Mutex<Vec<(String, Result<String, String>)>> = Mutex::new(Vec::new(
 /// 排队；没有工作线程时临时开一个，做完即退出
 fn enqueue(t: Task, ui: isize) {
     let mut q = QUEUE.lock().unwrap();
-    q.q.push_back(t);
+    // 主人正等着结果的排在前面
+    if t.act.is_empty() { q.q.push_back(t) } else { q.q.push_front(t) }
     if q.running { return; }
     q.running = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || loop {
         let t = { let mut q = QUEUE.lock().unwrap(); match q.q.pop_front() { Some(t) => t, None => { q.running = false; return; } } };
-        let r = exec(&t.cmd, &t.dir, t.secs, t.mb);
+        let d = data_dir(&t.id);
+        let _ = std::fs::create_dir_all(&d);
+        // 动作和输入的文字放在环境变量里，不拼进命令行
+        let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
         DONE.lock().unwrap().push((t.id, r));
         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); }
     }).is_ok();
@@ -324,7 +368,13 @@ struct Own(HANDLE);
 impl Drop for Own { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
 
 /// 在受限作业中运行命令并取得输出
-pub fn exec(cmd: &str, dir: &Path, secs: u32, mb: u32) -> Result<String, String> {
+pub fn exec(cmd: &str, dir: &Path, secs: u32, mb: u32) -> Result<String, String> { exec_env(cmd, dir, secs, mb, &[]) }
+fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut env: Vec<u16> = vec![];
+    for (k, v) in std::env::vars_os().filter(|(k, _)| !vars.iter().any(|x| k.eq_ignore_ascii_case(x.0))) { env.extend(k.encode_wide().chain([61]).chain(v.encode_wide()).chain([0])); }
+    for (k, v) in vars { env.extend(format!("{k}={}", v.replace('\0', "")).encode_utf16().chain([0])); }
+    env.push(0);
     let e = |what: &'static str| move |e: windows::core::Error| format!("{what}: {}", e.message());
     unsafe {
         let job = Own(CreateJobObjectW(None, None).map_err(e("作业"))?);
@@ -361,7 +411,7 @@ pub fn exec(cmd: &str, dir: &Path, secs: u32, mb: u32) -> Result<String, String>
         si.StartupInfo.hStdError = w.0;
         let mut pi = PROCESS_INFORMATION::default();
         let mut c: Vec<u16> = cmd.replace("{dir}", &dir.to_string_lossy()).encode_utf16().chain([0]).collect();
-        let made = set.and_then(|_| CreateProcessW(None, Some(PWSTR(c.as_mut_ptr())), None, None, true, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, None,
+        let made = set.and_then(|_| CreateProcessW(None, Some(PWSTR(c.as_mut_ptr())), None, None, true, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, Some(env.as_ptr() as _),
             &HSTRING::from(dir.as_os_str()), &si as *const _ as *const STARTUPINFOW, &mut pi));
         DeleteProcThreadAttributeList(al);
         drop(w);
@@ -413,6 +463,8 @@ pub fn load() -> (u32, u32) {
 // ---------- 宿主 ----------
 
 pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
+/// 插件自己存数据的地方，更新和卸载插件都不会动它
+pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
 pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)> }
@@ -422,16 +474,11 @@ impl Host {
     pub fn load(&mut self, c: &crate::config::Config, force: bool) {
         self.sets = c.sets.clone();
         let mut old = std::mem::take(&mut self.list);
-        // 用户目录优先于随程序附带的
-        let dirs = [Some(user_dir()), std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("plugins")))];
-        for d in dirs.iter().flatten() {
-            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                let id = e.file_name().to_string_lossy().to_string();
-                if self.list.iter().any(|p| p.id == id) { continue; }
-                let Ok(src) = std::fs::read_to_string(e.path().join("plugin.ini")) else { continue };
-                let kept = old.iter().position(|p| p.id == id && p.src == src && p.dir == e.path()).map(|i| old.swap_remove(i));
-                self.list.push(kept.unwrap_or_else(|| Plugin::parse(&id, e.path(), src, &c.sets)));
-            }
+        for e in std::fs::read_dir(user_dir()).into_iter().flatten().flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            let Ok(src) = std::fs::read_to_string(e.path().join("plugin.ini")) else { continue };
+            let kept = old.iter().position(|p| p.id == id && p.src == src).map(|i| old.swap_remove(i));
+            self.list.push(kept.unwrap_or_else(|| Plugin::parse(&id, e.path(), src, &c.sets)));
         }
         self.list.sort_by(|a, b| a.id.cmp(&b.id));
         self.sync(&c.plugins, force);
@@ -468,6 +515,28 @@ impl Host {
     pub fn refresh(&mut self, id: &str) {
         if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on) { p.fails = 0; p.next = Some(Instant::now()); }
     }
+    /// 面板打开了：内容超过一分钟没更新就重新运行
+    pub fn show(&mut self, id: &str) {
+        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty() && !p.busy) {
+            if p.ran.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { p.fails = 0; p.next = Some(Instant::now()); }
+        }
+    }
+    /// 算出 ui= 里的变量，返回是否需要每秒更新
+    pub fn view(&mut self, id: &str) -> bool {
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { return false };
+        if !p.ui.is_empty() || p.ui_t.is_empty() { return false; }
+        let (d, s) = (p.dir.to_string_lossy().to_string(), &mut self.s);
+        // 先解析再代入：歌名之类的外部文字不会变成选项
+        p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text), right: s.expand(&e.right), sub: s.expand(&e.sub), value: s.expand(&e.value), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
+        p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{')))
+    }
+    /// 面板里点了按钮或按了回车：带着动作重新运行脚本
+    pub fn act(&mut self, ui: HWND, id: &str, act: &str, text: &str) {
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty()) else { return };
+        p.fails = 0;
+        if p.acts.len() < 8 { p.acts.push_back((act.into(), text.chars().filter(|c| !c.is_control()).take(200).collect())); }
+        p.next_act(ui.0 as isize);
+    }
     /// 执行到期的插件，返回 [顶栏, Dock, 灵动岛] 的内容是否变化
     pub fn tick(&mut self, ui: HWND, saver: bool, bar: bool) -> [bool; 3] {
         // 相近的到期时间合并处理，减少唤醒
@@ -476,6 +545,8 @@ impl Host {
         // 顶栏没放「插件」模块时，顶栏类插件不运行
         for p in self.list.iter_mut().filter(|p| p.on && (bar || p.place != Place::Bar)) {
             if p.next.is_none_or(|t| t > due) { continue; }
+            // 上一次还没结束：稍后再来，不丢掉这次刷新
+            if p.busy { p.next = Some(Instant::now() + Duration::from_secs(1)); continue; }
             // 省电模式下降低频率；速率类变量第一次没有数据，一秒后补一次
             let mut every = p.every * if saver { 4 } else { 1 };
             if !p.warm && p.run.is_empty() && p.every > 0 { every = 1; }
@@ -501,9 +572,9 @@ impl Host {
                     }
                 }
                 if b != p.bar || sub != p.sub { (p.bar, p.sub) = (b, sub); changed[p.place as usize] = true; }
-            } else if !p.busy {
+            } else {
                 p.busy = true;
-                enqueue(Task { id: p.id.clone(), cmd: p.run.clone(), dir: p.dir.clone(), secs: p.timeout, mb: p.memory }, ui.0 as isize);
+                enqueue(p.task("", ""), ui.0 as isize);
             }
         }
         changed
@@ -512,16 +583,17 @@ impl Host {
     pub fn wait(&self, bar: bool) -> Option<u32> {
         self.list.iter().filter(|p| p.on && (bar || p.place != Place::Bar)).filter_map(|p| p.next).min().map(|t| t.saturating_duration_since(Instant::now()).as_millis().clamp(20, 86_400_000) as u32)
     }
-    pub fn drain(&mut self) -> bool {
+    pub fn drain(&mut self, ui: HWND) -> bool {
         let mut changed = false;
         for (id, r) in DONE.lock().unwrap().drain(..) {
             let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { continue };
-            p.busy = false;
+            (p.busy, p.acting) = (false, false);
             if !p.on { continue; }
             changed = true;
             match r {
                 Ok(s) => {
-                    let (mut b, m) = parse_out(&s);
+                    let (mut b, m, u) = parse_out(&s);
+                    (p.ui, p.ran) = (u, Some(Instant::now()));
                     if b.icon == 0 && !b.text.is_empty() { b.icon = p.icon; }
                     (p.bar, p.menu, p.fails) = (b, m, 0);
                     p.err.clear();
@@ -535,6 +607,7 @@ impl Host {
                     if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
             }
+            p.next_act(ui.0 as isize);
         }
         changed
     }
@@ -551,8 +624,9 @@ mod tests {
         assert_eq!(line("a |").text, "a |");
         assert!(line(" x | refresh").refresh && line("---").sep);
         assert_eq!(line("| icon=E9D9").icon, 0xE9D9);
-        let (b, m) = parse_out("\n主 | color=00FF00\n忽略\n---\n甲\n---\n乙 | open=x\n");
-        assert_eq!((b.text.as_str(), m.len(), m[2].open.as_str()), ("主", 3, "x"));
+        let (b, m, u) = parse_out("\n主 | color=00FF00\n忽略\n---\n甲\n---\n乙 | open=x\n===\ntitle 面板\n---\nrow 丙 | act=a\n");
+        assert_eq!((b.text.as_str(), m.len(), m[2].open.as_str(), u.len(), u[1].act.as_str()), ("主", 3, "x", 2, "a"));
+        assert!(parse_out("a\n---\nb").2.is_empty());
     }
     #[test]
     fn manifest() {
@@ -576,6 +650,23 @@ mod tests {
         let mut s = Sampler::default();
         let t = s.expand("{mem}% {nope} {self} {");
         assert!(t.contains("% {nope} ") && t.ends_with(" {") && !t.starts_with('{'), "{t}");
+    }
+    #[test]
+    fn panel_vars() {
+        let mut h = Host::default();
+        h.list.push(Plugin::parse("x", "C:\\p".into(), "panel=custom\nwidth=9999\nui=title 占用 | right={self}\nui=row 目录 | open=\"{dir}\\a\"".into(), &[]));
+        assert!(h.view("x") && !h.view("没有"));
+        let p = &h.list[0];
+        assert!(p.els()[0].right.parse::<u32>().is_ok(), "{:?}", p.els());
+        assert_eq!((p.els()[1].open.as_str(), p.width), ("C:\\p\\a", 520.0));
+    }
+    #[test]
+    fn exec_vars() {
+        // 输入的文字原样到达，不会被当成命令
+        let t = "a\" & echo 坏 | %PATH%";
+        let o = exec_env("powershell -NoProfile -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:DESKGLAZE_TEXT; $env:SystemRoot\"", &std::env::temp_dir(), 30, 256, &[("DESKGLAZE_TEXT", t)]).unwrap();
+        let v: Vec<&str> = o.lines().collect();
+        assert!(v[0] == t && v[1].to_lowercase().contains("windows"), "{v:?}");
     }
     #[test]
     fn exec_ok() {

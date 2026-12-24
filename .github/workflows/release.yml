@@ -1,0 +1,38 @@
+# 推送 v 开头的标签时：测试、构建、打包并发布。发布说明取自标签的附注
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: 核对版本号
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "标签 $env:GITHUB_REF_NAME 与 Cargo.toml 的 $v 不一致" }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: 打包
+        run: |
+          $d = "DeskGlaze"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/release/deskglaze.exe, LICENSE, dist/*.cmd $d
+          Compress-Archive $d "DeskGlaze-$env:GITHUB_REF_NAME-x64.zip"
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout 会把附注标签变成普通标签，重新取一次
+          git fetch --force origin "refs/tags/${env:GITHUB_REF_NAME}:refs/tags/${env:GITHUB_REF_NAME}"
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          git tag -l --format='%(contents)' $env:GITHUB_REF_NAME | Set-Content notes.md -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME "DeskGlaze-$env:GITHUB_REF_NAME-x64.zip" --verify-tag --title "DeskGlaze $env:GITHUB_REF_NAME" --notes-file notes.md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
