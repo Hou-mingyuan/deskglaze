@@ -45,8 +45,9 @@ memory=160
 | `cover=1` | 显示正在播放的封面（Dock、灵动岛） | |
 | `anim=bars` | 随音量跳动的音柱（顶栏、灵动岛） | |
 | `lyrics=online` | 本地没有歌词时，把歌名和歌手发给 lrclib.net 查询。启用后对灵动岛同样有效 | 只用本地 |
-| `flash_名称` | 灵动岛的内置功能，`1` 打开、`0` 关闭：`volume` 音量、`power` 充电、`low` 低电量、`device` 输出设备、`net` 网络、`lock` 大写锁定、`dnd` 勿扰、`jobs` 应用进度、`mic` 麦克风与摄像头占用、`note` 通知、`clip` 复制的网址、`idle` 没有活动时也显示 | 只有 `volume`、`power` 打开 |
+| `flash_名称` | 灵动岛的内置功能，`1` 打开、`0` 关闭：`volume` 音量、`power` 充电、`low` 低电量、`device` 输出设备、`net` 网络、`lock` 大写锁定、`dnd` 勿扰、`jobs` 应用进度、`mic` 麦克风与摄像头占用、`note` 通知、`clip` 复制的网址、`hist` 记录复制过的文字、`idle` 没有活动时也显示 | 只有 `volume`、`power`、`hist` 打开 |
 | `run` | 要运行的命令，`{dir}` 是插件文件夹 | |
+| `panel=monitor` | 点击时打开内置的资源监视面板，右键仍是菜单 | |
 | `every` | 刷新间隔秒数，`5m` 表示 5 分钟。0 = 只在载入时执行一次；脚本最小 5 | 0 |
 | `timeout` | 脚本超时秒数，1–60 | 10 |
 | `memory` | 脚本内存上限 MB，16–512 | 128 |

@@ -18,7 +18,7 @@ pub const LAYOUTS: [Layout; 12] = [
     Layout { name: "macOS", note: "顶栏 + 居中 Dock", put: |_| {} },
     Layout { name: "Windows 11", note: "图标居中的任务栏", put: |c| { taskbar(c, 48.0, 3); zones(c, "", "start,tasks", "plugins,tray,ime,status,clock,notif"); } },
     Layout { name: "Windows 10", note: "图标靠左，分栏菜单", put: |c| { taskbar(c, 40.0, 4); zones(c, "start,tasks", "", "plugins,tray,ime,status,clock,notif"); } },
-    Layout { name: "经典任务栏", note: "图标带窗口标题", put: |c| { taskbar(c, 38.0, 5); c.task_names = true; zones(c, "start,tasks", "", "plugins,tray,ime,status,clock"); } },
+    Layout { name: "经典任务栏", note: "快速启动 + 窗口标题", put: |c| { taskbar(c, 38.0, 5); c.task_names = true; zones(c, "start,tasks", "", "plugins,tray,ime,status,clock"); } },
     Layout { name: "Ubuntu", note: "左侧通栏 Dock", put: |c| {
         zones(c, "logo,app", "clock", RIGHT_NO_CLOCK);
         (c.dock_pos, c.dock_w, c.margin, c.radius, c.align, c.magnify, c.icon, c.apps_view, c.logo) = (1, 100.0, 0.0, 0.0, 0, false, 44.0, 2, 5);
@@ -32,7 +32,7 @@ pub const LAYOUTS: [Layout; 12] = [
         zones(c, "start,app", "clock", RIGHT_NO_CLOCK);
         (c.apps_button, c.margin, c.icon, c.magnify, c.apps_view, c.logo) = (false, 4.0, 44.0, false, 4, 4);
     } },
-    Layout { name: "Linux Mint", note: "分栏菜单，标题任务栏", put: |c| { taskbar(c, 40.0, 4); (c.task_names, c.logo) = (true, 3); zones(c, "start,tasks", "", RIGHT); } },
+    Layout { name: "Linux Mint", note: "分栏菜单，图标靠左", put: |c| { taskbar(c, 40.0, 4); c.logo = 3; zones(c, "start,tasks", "", RIGHT); } },
     Layout { name: "右侧 Dock", note: "给内容留出高度", put: |c| { (c.dock_pos, c.icon) = (2, 44.0); } },
     Layout { name: "触控", note: "大图标，全屏应用", put: |c| {
         zones(c, "logo,app", "clock", "tray,ime,status,notif");
@@ -46,7 +46,7 @@ impl Layout {
         // 先回到同一起点，切换来回结果一致
         let d = Opts::default();
         (c.bar, c.bar_pos, c.bar_h, c.bar_w, c.bar_gap, c.bar_radius, c.bar_font, c.bar_icon, c.logo) = (true, 0, d.bar_h, 100.0, 0.0, 0.0, d.bar_font, d.bar_icon, 0);
-        (c.dock, c.dock_pos, c.dock_w, c.dock_h, c.align, c.icon, c.gap, c.magnify, c.autohide) = (true, 0, 0.0, 0.0, 1, d.icon, d.gap, true, false);
+        (c.dock, c.dock_pos, c.dock_w, c.dock_h, c.align, c.icon, c.gap, c.magnify, c.autohide, c.hide_when) = (true, 0, 0.0, 0.0, 1, d.icon, d.gap, true, false, 0);
         (c.margin, c.radius, c.apps_button, c.show_running, c.task_names, c.apps_view, c.apps_icon) = (d.margin, d.radius, true, true, false, 0, d.apps_icon);
         zones(c, "logo,app,menu", "", RIGHT);
         (self.put)(c);

@@ -367,20 +367,31 @@ unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     forward(ex, m, w, l)
 }
 
-/// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 双击
-pub fn click(i: &Icon, btn: u8, x: i32, y: i32) {
-    if i.cbmsg == 0 { return; }
-    const NIN_SELECT: u32 = WM_USER;
-    let msgs: &[u32] = match btn {
-        1 => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
-        2 => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
-        _ => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase { Down, Up, Dbl }
+const NIN_SELECT: u32 = WM_USER;
+/// 一次动作对应的消息。按下和松开必须跟着真实鼠标分开发：
+/// 提前发「松开」，应用的菜单会在按键还没抬起时弹出，随后真正的松开又把它关掉
+fn msgs(btn: u8, p: Phase, version: u32) -> Vec<u32> {
+    let mut v = match (btn, p) {
+        (1, Phase::Up) => vec![WM_RBUTTONUP, WM_CONTEXTMENU],
+        (1, _) => vec![WM_MOUSEMOVE, WM_RBUTTONDOWN],
+        (2, Phase::Up) => vec![WM_MBUTTONUP],
+        (2, _) => vec![WM_MOUSEMOVE, WM_MBUTTONDOWN],
+        (_, Phase::Up) => vec![WM_LBUTTONUP, NIN_SELECT],
+        (_, Phase::Dbl) => vec![WM_LBUTTONDBLCLK],
+        _ => vec![WM_MOUSEMOVE, WM_LBUTTONDOWN],
     };
+    if version < 3 { v.retain(|m| *m != WM_CONTEXTMENU && *m != NIN_SELECT); }
+    v
+}
+/// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 中键
+pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
+    if i.cbmsg == 0 { return; }
     unsafe {
         let h = HWND(i.hwnd as _);
         let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(h));
-        for &m in msgs {
-            if (m == WM_CONTEXTMENU || m == NIN_SELECT) && i.version < 3 { continue; }
+        for m in msgs(btn, p, i.version) {
             let (w, l) = if i.version >= 4 {
                 ((x as u16 as usize) | ((y as u16 as usize) << 16), (m as usize | ((i.uid as usize & 0xFFFF) << 16)) as isize)
             } else {
@@ -405,6 +416,15 @@ mod tests {
         // 到期后放行一条试探，成功则要求重新登记，且只要求一次
         assert!(g.open(t + PAUSE) && g.done(true, t + PAUSE));
         assert!(g.open(t + PAUSE) && !g.done(true, t + PAUSE));
+    }
+    #[test]
+    fn clicks() {
+        // 旧协议的应用（如微信）靠 RBUTTONUP 弹菜单，按下时绝不能提前收到
+        assert!(!msgs(1, Phase::Down, 0).contains(&WM_RBUTTONUP));
+        assert_eq!(msgs(1, Phase::Up, 0), [WM_RBUTTONUP]);
+        assert_eq!(msgs(1, Phase::Up, 4), [WM_RBUTTONUP, WM_CONTEXTMENU]);
+        assert_eq!(msgs(0, Phase::Up, 4), [WM_LBUTTONUP, NIN_SELECT]);
+        assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
     }
     #[test]
     fn overflow() {

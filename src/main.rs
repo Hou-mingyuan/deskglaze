@@ -17,6 +17,7 @@ mod layout;
 mod lens;
 mod media;
 mod migrate;
+mod monitor;
 mod notify;
 mod plugin;
 mod popup;
@@ -65,6 +66,7 @@ pub const NOTE_NET: usize = 15;
 pub const NOTE_APPS: usize = 16;
 pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
+pub const NOTE_MON: usize = 19;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -214,7 +216,7 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
     if h.0.is_null() { return; }
     let h = GetAncestor(h, GA_ROOT);
     match ev {
-        EVENT_SYSTEM_CAPTURESTART if fx::on_buttons(h) => emit(Ev::Press(h.0 as isize)),
+        EVENT_SYSTEM_CAPTURESTART if !fx::menuish(h) && fx::on_buttons(h) => emit(Ev::Press(h.0 as isize)),
         EVENT_SYSTEM_MOVESIZESTART => emit(Ev::Drag(h.0 as isize)),
         _ => {}
     }
@@ -256,7 +258,7 @@ fn main() {
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
         Some("--open") => {
-            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
+            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(k), LPARAM(0)); } }
             return;
         }

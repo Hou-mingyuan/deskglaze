@@ -4,6 +4,29 @@ use crate::tasks::Pixels;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
+/// 图标配色：高 8 位是方式（0 原色 1 黑白 2 染色 3 淡雅），低 24 位是染色用的颜色
+pub static LOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 上传显示前处理；缓存里存的始终是原色，换配色不用重新提取图标
+pub fn tone(px: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let k = LOOK.load(Relaxed);
+    if k >> 24 == 0 { return px.into(); }
+    let t = [(k & 255) as f32, (k >> 8 & 255) as f32, (k >> 16 & 255) as f32];
+    let mut o = px.to_vec();
+    for p in o.chunks_exact_mut(4).filter(|p| p[3] > 0) {
+        let a = p[3] as f32;
+        // 像素是预乘的，亮度以自身不透明度为满格
+        let l = (p[0] as f32 * 0.0722 + p[1] as f32 * 0.7152 + p[2] as f32 * 0.2126).min(a);
+        for c in 0..3 {
+            p[c] = match k >> 24 {
+                1 => l,
+                // 暗处是压暗的强调色，亮处趋近白色
+                2 => { let v = l / a; a * if v < 0.5 { t[c] / 255.0 * (0.35 + v * 1.3) } else { let m = (v - 0.5) * 2.0; t[c] / 255.0 * (1.0 - m) + m } }
+                _ => (p[c] as f32 * 0.45 + l * 0.55) * 0.9 + a * 0.1,
+            }.clamp(0.0, a) as u8;
+        }
+    }
+    o.into()
+}
 /// 底板四周留白占比
 const PAD: f32 = 0.045;
 /// 图形在底板中的占比
@@ -92,6 +115,21 @@ mod tests {
     use super::*;
     fn make(f: impl Fn(f32, f32) -> bool) -> Pixels { (64, (0..64 * 64).flat_map(|i| if f((i % 64) as f32 - 31.5, (i / 64) as f32 - 31.5) { [0, 0, 255, 255] } else { [0; 4] }).collect()) }
     fn at(p: &Pixels, x: usize, y: usize) -> [u8; 4] { p.1[(y * 64 + x) * 4..][..4].try_into().unwrap() }
+    #[test]
+    fn tones() {
+        // 半透明红、不透明白：任何配色都不能超过自身不透明度（预乘），白色染色后仍是白
+        let px = [0, 0, 128, 128, 255, 255, 255, 255, 0, 0, 0, 0];
+        for k in 1..4u32 {
+            LOOK.store(k << 24 | 0x0A84FF, Relaxed);
+            let o = tone(&px).into_owned();
+            assert!(o.chunks(4).all(|p| p[..3].iter().all(|c| *c <= p[3])), "{k} {o:?}");
+            assert_eq!((o[3], o[7], &o[8..]), (128, 255, &[0u8; 4][..]));
+            assert!(o[4] > 250);
+            if k == 1 { assert!(o[0] == o[1] && o[1] == o[2]); }
+        }
+        LOOK.store(0, Relaxed);
+        assert_eq!(&*tone(&px), &px);
+    }
     #[test]
     fn shapes() {
         // 圆形图标放上白色底板；中心仍是原色，四角透明

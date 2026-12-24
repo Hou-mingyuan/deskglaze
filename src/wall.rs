@@ -19,6 +19,30 @@ pub struct Wall {
     pub top: f32,
     /// 屏幕底边同样高度的平均亮度
     pub bot: f32,
+    /// 壁纸里最有代表性的鲜艳颜色，用作强调色
+    pub tone: u32,
+}
+/// 按色相分 24 组，按鲜艳程度投票，取票数最多的一组的平均色，再调到适合做强调色的明暗
+fn tone(px: &[u8]) -> u32 {
+    let mut b = [[0.0f32; 4]; 24];
+    for p in px.chunks_exact(4).step_by(37) {
+        let c: [f32; 3] = [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0];
+        let (hi, lo) = (c.iter().copied().fold(0.0, f32::max), c.iter().copied().fold(1.0, f32::min));
+        let d = hi - lo;
+        if d < 0.12 { continue; }
+        let h = if hi == c[0] { ((c[1] - c[2]) / d).rem_euclid(6.0) } else if hi == c[1] { (c[2] - c[0]) / d + 2.0 } else { (c[0] - c[1]) / d + 4.0 };
+        let e = &mut b[(h * 4.0) as usize % 24];
+        for i in 0..3 { e[i] += c[i] * d; }
+        e[3] += d;
+    }
+    let m = b.iter().max_by(|a, b| a[3].total_cmp(&b[3])).unwrap();
+    // 几乎没有颜色的壁纸：用默认的蓝色
+    if m[3] < 1.0 { return 0x0A84FF; }
+    let c: [f32; 3] = std::array::from_fn(|i| m[i] / m[3]);
+    let (hi, lo) = (c.iter().copied().fold(0.0, f32::max), c.iter().copied().fold(1.0, f32::min));
+    // 饱和度拉到 0.72、明度 0.92
+    let q = |v: f32| ((((v - lo) / (hi - lo).max(0.001) * 0.72 + 0.28) * 0.92) * 255.0) as u32;
+    q(c[0]) << 16 | q(c[1]) << 8 | q(c[2])
 }
 static WALL: Mutex<Option<Arc<Wall>>> = Mutex::new(None);
 pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().clone() }
@@ -67,7 +91,7 @@ fn read(sw: i32, sh: i32, bar: i32) -> Option<Wall> {
     let rows = ((bar / 2).clamp(4, h) * w * 4) as usize;
     let avg = |b: &[u8]| (b.chunks_exact(4).map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32) as f64).sum::<f64>() / (rows / 4) as f64 / 255.0) as f32;
     let y0 = h - h / 4;
-    Some(Wall { w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), px: px[(y0 * w * 4) as usize..].to_vec() })
+    Some(Wall { w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
 }
 
 /// 自检：整张图片，尺寸同屏幕
@@ -106,7 +130,8 @@ pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
         let old = SelectObject(md, b.into());
         let ok = BitBlt(md, 0, 0, w, 1, Some(sd), x, y, SRCCOPY).is_ok();
         SelectObject(md, old);
-        let px = crate::gfx::dib_bits(b).filter(|_| ok).map(|d| d.2);
+        // 一行就有整个屏幕那么宽，不能用给图标准备的限制
+        let px = crate::gfx::dib_any(b, 16384).filter(|_| ok).map(|d| d.2);
         let _ = DeleteObject(b.into());
         let _ = DeleteDC(md);
         ReleaseDC(None, sd);
@@ -114,5 +139,19 @@ pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
         let mut v: Vec<(u32, u32)> = px.chunks_exact(4).step_by(7).map(|p| ((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)).collect();
         let m = v.len() / 2;
         Some(v.select_nth_unstable(m).1.1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accent() {
+        // 大片灰色里有一块暗橙：取橙色并提亮
+        let mut px = [90u8, 90, 90, 255].repeat(20000);
+        px.extend([20u8, 70, 140, 255].repeat(6000));
+        let t = tone(&px);
+        assert!(t >> 16 > 220 && (t >> 8 & 255) > (t & 255), "{t:06X}");
+        assert_eq!(tone(&[90u8, 90, 90, 255].repeat(20000)), 0x0A84FF);
     }
 }

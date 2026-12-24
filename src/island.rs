@@ -16,7 +16,7 @@ const RED: u32 = 0xFF453A;
 
 /// 岛上的操作
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(usize), Focus(isize), File(usize), CopyFiles, ClearFiles, Go }
+pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(usize), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Go }
 
 /// 短暂提示
 #[derive(Clone)]
@@ -38,6 +38,8 @@ pub struct Isle {
     watch: Option<(f32, Option<Instant>)>,
     jobs: Vec<Job>,
     pub shelf: Vec<String>,
+    /// 最近复制的文字，只在内存里，退出即消失
+    pub clips: Vec<String>,
     /// 正在使用麦克风 / 摄像头的应用
     mic: Option<String>,
     cam: Option<String>,
@@ -193,7 +195,10 @@ impl App {
     /// 展开后的高度
     fn isle_open_h(&self, a: A) -> f32 {
         let dots = if self.acts().len() > 1 { 12.0 } else { 0.0 };
-        dots + match a { A::Music(_) => 158.0, A::Timer | A::Watch => 112.0, A::Job(_) => 34.0 + self.isle.jobs.len().min(4) as f32 * 42.0, A::Shelf => 74.0 + self.isle.shelf.len().min(4) as f32 * 28.0, A::Plug(_) => 84.0, A::Privacy => 84.0, A::Tools => 128.0 }
+        dots + match a { A::Music(_) => 158.0, A::Timer | A::Watch => 112.0, A::Job(_) => 34.0 + self.isle.jobs.len().min(4) as f32 * 42.0, A::Shelf => 74.0 + self.isle.shelf.len().min(4) as f32 * 28.0, A::Plug(_) => 84.0, A::Privacy => 84.0, A::Tools => {
+            let part = |n: usize, max: usize| 30.0 + if n == 0 { 20.0 } else { n.min(max) as f32 * 26.0 };
+            104.0 + if self.feat("hist") { part(self.isle.clips.len(), 4) } else { 0.0 } + part(self.isle.shelf.len(), 3)
+        } }
     }
 
     /// 按启用的插件创建 / 销毁
@@ -202,7 +207,8 @@ impl App {
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 复制链接时提示：只在打开时监听剪贴板
         thread_local! { static CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-        let clip = want && self.feat("clip");
+        let clip = want && (self.feat("clip") || self.feat("hist"));
+        if !self.feat("hist") { self.isle.clips.clear(); }
         if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); }
         self.isle_progress();
@@ -287,6 +293,14 @@ impl App {
     pub fn isle_dnd(&mut self) { if self.feat("dnd") { let on = self.cfg.dnd; self.say(0xE7ED, 0xBF5AF2, if on { "勿扰已打开" } else { "勿扰已关闭" }, ""); } }
     /// 复制了网址：点一下打开
     pub fn isle_clip(&mut self) {
+        if self.feat("hist") {
+            if let Some(t) = tasks::clip_note() {
+                self.isle.clips.retain(|c| *c != t);
+                self.isle.clips.insert(0, t);
+                self.isle.clips.truncate(20);
+                if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
+            }
+        }
         if !self.feat("clip") { return; }
         let t = tasks::clip_text();
         if !(t.starts_with("https://") || t.starts_with("http://")) || t.contains(char::is_whitespace) || t.len() > 2000 { return; }
@@ -340,6 +354,8 @@ impl App {
             Do::File(i) => { if let Some(f) = s.shelf.get(i) { tasks::launch(f, ""); } return; }
             Do::CopyFiles => { tasks::copy_files(&s.shelf); let n = s.shelf.len(); return self.say(0xE8C8, GREEN, &format!("已复制 {n} 个文件"), ""); }
             Do::ClearFiles => s.shelf.clear(),
+            Do::Clip(i) => { if let Some(t) = s.clips.get(i) { tasks::copy_text(t); return self.say(0xE8C8, GREEN, "已复制", ""); } return; }
+            Do::ClearClips => s.clips.clear(),
             Do::Go => {
                 let a = self.island.as_mut().and_then(|i| i.flash.take()).and_then(|f| match f.0 { Flash::Msg(_, _, _, _, a) => a, _ => None });
                 self.island_update();
@@ -409,6 +425,7 @@ impl App {
                 else { g.glyph(p.bar.icon, q, q.w * 0.64, c.unwrap_or(white)); }
             }
         };
+        let hist = plugins.iter().any(|p| p.on && p.place == Place::Island && p.feats.iter().any(|f| f == "hist"));
         let flash = i.flash.as_ref().map(|f| &f.0);
         let big = i.open && flash.is_none() && i.cur.1 > hh + 26.0;
         i.surf.draw(g, |g| {
@@ -543,7 +560,39 @@ impl App {
                         g.text("倒计时", R::new(x, r.y + 46.0, 100.0, 18.0), 11.0, false, Al::L, dim);
                         for (k, m) in [1u32, 5, 10, 25].into_iter().enumerate() { btn(g, &mut hits, R::new(x + k as f32 * 67.0, r.y + 66.0, 61.0, 28.0), &format!("{m} 分"), or, Do::Timer(m * 60)); }
                         btn(g, &mut hits, R::new(x + 268.0, r.y + 66.0, 66.0, 28.0), "秒表", white, Do::Watch);
-                        g.text("把文件拖到这里可以暂存", R::new(x, r.y + 100.0, r.w - 36.0, 18.0), 11.0, false, Al::L, rgba(0xFFFFFF, 0.42));
+                        let mut y = r.y + 100.0;
+                        // 小标题、右侧的文字按钮、几行内容
+                        let blue = rgba(0x64D2FF, 1.0);
+                        let mut part = |g: &Gfx, t: &str, ic: u32, hint: &str, rows: Vec<(String, Do)>, acts: &[(&str, Do)]| {
+                            g.fill(R::new(x, y, r.w - 36.0, 0.8), 0.0, rgba(0xFFFFFF, 0.10));
+                            g.text(t, R::new(x, y + 6.0, 160.0, 20.0), 11.5, true, Al::L, dim);
+                            if !rows.is_empty() {
+                                for (k, (s, d)) in acts.iter().enumerate() {
+                                    let q = R::new(r.x + r.w - 18.0 - (k + 1) as f32 * 58.0, y + 5.0, 54.0, 21.0);
+                                    if mouse.is_some_and(|m| q.has(m.0, m.1)) { g.fill(q, 10.5, faint); }
+                                    g.text(s, q, 11.5, false, Al::C, blue);
+                                    hits.push((q, *d));
+                                }
+                            }
+                            y += 28.0;
+                            if rows.is_empty() { g.text(hint, R::new(x, y - 1.0, r.w - 36.0, 18.0), 11.5, false, Al::L, rgba(0xFFFFFF, 0.42)); y += 20.0; }
+                            for (s, d) in rows {
+                                let q = R::new(r.x + 10.0, y, r.w - 20.0, 25.0);
+                                if mouse.is_some_and(|m| q.has(m.0, m.1)) { g.fill(q, 8.0, rgba(0xFFFFFF, 0.12)); }
+                                g.glyph(ic, R::new(q.x + 6.0, q.y, 20.0, 25.0), 11.0, blue);
+                                g.text(&s, R::new(q.x + 30.0, q.y, q.w - 38.0, 25.0), 12.5, false, Al::L, white);
+                                hits.push((q, d));
+                                y += 26.0;
+                            }
+                            y += 2.0;
+                        };
+                        if hist {
+                            let v = st.clips.iter().take(4).enumerate().map(|(k, s)| (s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect(), Do::Clip(k))).collect();
+                            part(g, "剪贴板", 0xE8C8, "复制过的文字会出现在这里", v, &[("清空", Do::ClearClips)]);
+                        }
+                        let n = st.shelf.len();
+                        let v = st.shelf.iter().rev().take(3).enumerate().map(|(k, f)| (base(f), Do::File(n - 1 - k))).collect();
+                        part(g, &if n > 3 { format!("文件暂存（共 {n} 个）") } else { "文件暂存".into() }, 0xE8A5, "把文件拖到这里，需要时再全部复制", v, &[("清空", Do::ClearFiles), ("全部复制", Do::CopyFiles)]);
                     }
                 }
                 // 页码

@@ -236,6 +236,32 @@ fn on_ac() -> bool { power().ACLineStatus == 1 }
 /// 系统是否处于省电模式
 pub fn saver() -> bool { power().SystemStatusFlag == 1 }
 /// (百分比, 接通电源)；台式机返回 None
+pub struct Battery { pub pct: u8, pub ac: bool, pub charging: bool, /** 充满或用完还要多少秒 */ pub left: Option<u64>, pub watt: f32 }
+impl Battery {
+    pub fn note(&self) -> String {
+        let t = self.left.map(crate::monitor::span);
+        match (self.ac, self.charging, t) {
+            (true, true, Some(t)) => format!("正在充电，约 {t}后充满"),
+            (true, true, None) => "正在充电".into(),
+            (true, false, _) => if self.pct >= 95 { "已充满，正在使用电源".into() } else { "已接通电源，未在充电".into() },
+            (false, _, Some(t)) => format!("预计还可使用 {t}"),
+            _ => "正在使用电池".into(),
+        }
+    }
+}
+/// 电池详情；没有电池返回 None
+pub fn battery_info() -> Option<Battery> {
+    use windows::Win32::System::Power::*;
+    let (pct, ac) = battery()?;
+    let mut s = SYSTEM_BATTERY_STATE::default();
+    let ok = unsafe { CallNtPowerInformation(SystemBatteryState, None, 0, Some(&mut s as *mut _ as _), size_of::<SYSTEM_BATTERY_STATE>() as u32) }.is_ok();
+    if !ok { return Some(Battery { pct, ac, charging: false, left: None, watt: 0.0 }); }
+    // 单位毫瓦 / 毫瓦时；放电时为负。刚插拔电源时读不到，为 0x80000000
+    let rate = if s.Rate == 0x8000_0000 { 0 } else { s.Rate as i32 };
+    let charging = s.Charging && rate > 0;
+    let left = if charging { Some((s.MaxCapacity.saturating_sub(s.RemainingCapacity)) as u64 * 3600 / rate as u64) } else { Some(s.EstimatedTime as u64).filter(|t| *t > 0 && *t < 86400 * 4) };
+    Some(Battery { pct, ac, charging, left: left.filter(|t| *t > 0), watt: rate.unsigned_abs() as f32 / 1000.0 })
+}
 pub fn battery() -> Option<(u8, bool)> {
     let s = power();
     (s.BatteryFlag & 128 == 0 && s.BatteryLifePercent <= 100).then_some((s.BatteryLifePercent, s.ACLineStatus == 1))

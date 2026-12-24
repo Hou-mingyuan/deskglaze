@@ -125,6 +125,134 @@ pub fn run() {
                 with(|a| if let Some(w) = &a.sub { if let Some(r) = w.find(&|a| matches!(a, popup::Act::AppsView(4))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
                 if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); } else { say("没有子菜单".into()); }
             }
+            // 像真实鼠标一样悬停在灵动岛上
+            "islehover" => {
+                let mut p = None;
+                with(|a| if let Some(i) = &a.island { p = Some((i.surf.hwnd.0 as isize, i.surf.w / 2, i.surf.h / 2, i.surf.shown.get())); });
+                let Some((h, x, y, on)) = p else { say("没有岛".into()); continue };
+                for d in 0..4 { emit(Ev::Move(h, x + d, y)); pump(30); }
+                pump(400);
+                let mut o = false;
+                with(|a| o = a.island.as_ref().is_some_and(|i| i.open));
+                pump(500);
+                with(|a| say(format!("岛 可见={on} 悬停后展开={o} 稍后仍展开={}", a.island.as_ref().is_some_and(|i| i.open))));
+            }
+            // 取屏幕一行的颜色：只输出数字
+            "row" => with(|a| say(format!("取色 {:?}", [2, 40, 200, 700].map(|y| wall::row(a.screen.left, y, a.screen.right - a.screen.left).map(|c| format!("{c:06X}")))))),
+            // 真实的按下、松开，点两次应用按钮
+            "appstwice" => {
+                let mut s = String::new();
+                for _ in 0..4 {
+                    let mut p = None;
+                    with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::Apps) { p = Some((a.dock.surf.hwnd.0 as isize, (a.dock.center(i) * a.scale) as i32, a.dock.surf.h - (30.0 * a.scale) as i32)); });
+                    let Some((h, x, y)) = p else { break };
+                    emit(Ev::Move(h, x, y)); pump(300);
+                    emit(Ev::Down(h, 0, x, y)); pump(60); emit(Ev::Up(h, 0, x, y)); pump(200);
+                    with(|a| s += &format!("{:?} ", a.pop.as_ref().map(|p| p.kind.id())));
+                }
+                say(format!("连点应用按钮: {s}"));
+            }
+            // 把任务栏上第一个按钮拖到第三个的位置：drag:t 图标 drag:w 窗口
+            "drag" => {
+                let list = || { let mut l = vec![]; with(|a| l = a.bar.hits.iter().filter(|h| match &h.1 { bar::Hit::Task(_) => v != "w", bar::Hit::Win(_) => v == "w", _ => false }).cloned().collect::<Vec<_>>()); l };
+                let l = list();
+                if l.len() < 3 { say(format!("按钮不够: {}", l.len())); continue }
+                let (mut h, mut k) = (0, 1.0); with(|a| { h = a.bar.surf.hwnd.0 as isize; k = a.scale; });
+                let at = |r: &gfx::R| (((r.x + r.w / 2.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32);
+                let (a, b) = (at(&l[0].0), at(&l[2].0));
+                emit(Ev::Move(h, a.0, a.1)); emit(Ev::Down(h, 0, a.0, a.1));
+                for i in 1..=12 { emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 12, a.1)); pump(15); }
+                emit(Ev::Up(h, 0, b.0, b.1)); pump(150);
+                let n = list();
+                with(|x| say(format!("拖动: 原第1个 → 第 {:?} 个；原第2个 → 第 {:?} 个；面板={}；固定项={:?}", n.iter().position(|z| z.1 == l[0].1).map(|p| p + 1), n.iter().position(|z| z.1 == l[1].1).map(|p| p + 1), x.pop.is_some(), x.cfg.pins.iter().take(4).map(|p| p.name.clone()).collect::<Vec<_>>())));
+            }
+            // 岛与顶栏的上下关系
+            "ztop" => with(|a| if let Some(i) = &a.island {
+                let mut h = i.surf.hwnd;
+                let mut above = false;
+                while let Ok(n) = unsafe { GetWindow(h, GW_HWNDNEXT) } { if n.0.is_null() { break; } if n == a.bar.surf.hwnd { above = true; break; } h = n; }
+                say(format!("岛在顶栏上面: {above}"));
+            }),
+            "fit" => with(|a| say(format!("Dock 区域 {:?} 被挡={} 隐藏时机={}", a.dock_area(), a.dock.blocked, a.cfg.hide_when))),
+            // 托盘：应用收到的消息必须跟着真实的按下、松开走；随后出现的菜单窗口不做动画
+            "trayseq" => unsafe {
+                let h = CreateWindowExW(Default::default(), w!("Static"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+                let id = h.0 as isize;
+                const CB: u32 = WM_APP + 77;
+                let got = || { let mut v = vec![]; let mut m = MSG::default(); while PeekMessageW(&mut m, Some(h), CB, CB, PM_REMOVE).as_bool() { v.push(format!("{:#x}", m.lParam.0)); } v.join(",") };
+                *tray::ICONS.lock().unwrap() = vec![tray::Icon { hwnd: id, uid: 5, guid: None, cbmsg: CB, version: 0, tip: "测试".into(), hidden: false, promoted: true, px: Some((1, vec![255; 4])), rev: 990001, exe: "c:\\t.exe".into(), rect: RECT::default() }];
+                with(|a| a.draw_bar());
+                let mut p = None;
+                with(|a| { let r = a.bar.rect(&bar::Hit::Tray(id, 5)); p = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, (r.h / 2.0 * a.scale) as i32, r.w)); });
+                let (b, x, y, w) = p.unwrap();
+                emit(Ev::Down(b, 1, x, y)); let d = got();
+                emit(Ev::Up(b, 1, x, y)); let u = got();
+                emit(Ev::Down(b, 0, x, y)); emit(Ev::Up(b, 0, x, y)); let l = got();
+                emit(Ev::Dbl(b, x, y)); let dd = got(); emit(Ev::Up(b, 0, x, y)); let du = got();
+                emit(Ev::Down(b, 1, x, y)); let _ = got(); emit(Ev::Up(b, 1, x - 900, y)); let away = got();
+                say(format!("图标宽 {w}；右键按下 [{d}] 松开 [{u}]；左键 [{l}]；双击 [{dd}] [{du}]；移开松手 [{away}]"));
+                emit(Ev::Down(b, 1, x, y)); emit(Ev::Up(b, 1, x, y));
+                emit(Ev::Shell(1, id));
+                let mut on = false; with(|a| on = a.no_fx.contains(&id));
+                with(|a| a.tray_at = None);
+                emit(Ev::Shell(1, id));
+                let mut off = true; with(|a| off = a.no_fx.contains(&id));
+                say(format!("托盘菜单跳过动画={on}；之后的普通窗口跳过={off}；测试窗口像菜单={}", fx::menuish(h)));
+                let _ = DestroyWindow(h);
+            },
+            // 完全透明、不接收鼠标的窗口放到不同位置，检查 Dock 是否判定被挡
+            "cover" => unsafe {
+                let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let mut s = String::new();
+                with(|a| {
+                    a.cfg.autohide = true;
+                    let (q, d) = (a.screen, a.dock_area());
+                    a.wins = vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), exe: String::new(), aumid: String::new(), title: "t".into() }];
+                    for (n, r) in [("全屏", (q.left, q.top, q.right, q.bottom)), ("压住一角", (d.left - 200, d.top - 200, d.left + 60, d.top + 40)), ("在上方", (d.left, d.top - 300, d.right, d.top - 5))] {
+                        let _ = SetWindowPos(h, None, r.0, r.1, r.2 - r.0, r.3 - r.1, SWP_NOACTIVATE | SWP_NOZORDER);
+                        for m in 1..=2 { a.cfg.hide_when = m; a.fit(); s += &format!("{n}/{} {}；", if m == 1 { "最大化时" } else { "挡住时" }, a.dock.blocked); }
+                    }
+                });
+                say(format!("自动隐藏: {s}"));
+                let _ = DestroyWindow(h);
+            },
+            // 剪贴板：换到隔离的窗口站，不碰主人的剪贴板
+            "clipbox" => unsafe {
+                #[link(name = "user32")]
+                unsafe extern "system" { fn CreateWindowStationW(n: *const u16, f: u32, a: u32, s: *const u8) -> isize; fn SetProcessWindowStation(h: isize) -> i32; fn GetProcessWindowStation() -> isize; }
+                use windows::Win32::System::DataExchange::*;
+                let old = GetProcessWindowStation();
+                let st = CreateWindowStationW(std::ptr::null(), 0, 0x37F, std::ptr::null());
+                if st == 0 || SetProcessWindowStation(st) == 0 { say("建不了隔离的窗口站，跳过".into()); continue }
+                tasks::copy_text("第一行\r\n第二行 ✓");
+                let a = tasks::clip_note();
+                tasks::copy_files(&["C:\\a b.txt".into(), "D:\\中文.png".into()]);
+                let b = tasks::clip_note();
+                let mut v = vec![];
+                let _ = OpenClipboard(None);
+                if let Ok(h) = GetClipboardData(15) { let d = HDROP(h.0); for i in 0..DragQueryFileW(d, u32::MAX, None) { let mut b = [0u16; 260]; let k = DragQueryFileW(d, i, Some(&mut b)); v.push(String::from_utf16_lossy(&b[..k as usize])); } }
+                let _ = CloseClipboard();
+                SetProcessWindowStation(old);
+                say(format!("文字往返 {a:?}；放文件后文字 {b:?}；文件往返 {v:?}"));
+            },
+            "clips" => { with(|a| { a.isle.clips = vec!["https://example.com/a/very/long/path?query=1".into(), "第一行\n    第二行，带缩进".into(), "短".into(), "四".into(), "五".into()]; if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
+            "mon" => {
+                let s = monitor::SNAP.lock().unwrap().clone().unwrap_or_default();
+                say(format!("监视: cpu {:?} 核心 {} 内存 {:.0}% 显卡 {:?} 显存 {} 网 {:?} 读写 {:.0}/{:.0} 磁盘 {} 进程 {}/{} 电池 {:?}", s.cpu.back(), s.cores.len(), s.mem.back().unwrap_or(&0.0), s.gpu.back(), monitor::size(s.vram), s.down.back(), s.read, s.write, s.disks.iter().map(|d| d.0).collect::<String>(), s.count, s.procs.len(), sys::battery_info().map(|b| (b.pct, b.note(), b.watt))));
+                with(|a| if let Some(p) = &a.pop { say(format!("面板 {:?} 高 {:.0}", p.kind.id(), p.surf.h as f32 / a.scale)); });
+            }
+            "pinfake" => { with(|a| { a.cfg.pins = ["notepad", "calc", "mspaint", "cmd"].map(|n| config::Pin { name: n.into(), target: format!("C:\\Windows\\System32\\{n}.exe"), ..Default::default() }).to_vec(); a.sync_dock(); a.draw_bar(); }); pump(200); }
+            "slots" => with(|a| {
+                a.setting(popup::Act::Slot(1, true));
+                let i = a.cfg.icon;
+                a.cfg.icon = 70.0;
+                a.setting(popup::Act::Slot(1, false));
+                let u = a.undo.as_ref().map(|u| u.icon);
+                say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
+            }),
             "close" => with(|a| a.close_pop()),
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }

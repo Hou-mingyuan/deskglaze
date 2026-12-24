@@ -46,6 +46,8 @@ pub struct Dock {
     pub armed: bool,
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     wheel: Instant,
+    /// 有窗口挡在 Dock 的位置上
+    pub blocked: bool,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -63,7 +65,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), pos: 0,
+            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -78,14 +80,14 @@ impl Dock {
         self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty()
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.mouse.is_none() && self.drag.is_none() { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.drag.is_none() { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let go = |v: f32, to: f32, t: f32| { let n = v + (to - v) * (1.0 - (-dt / t).exp()); if (n - to).abs() < 0.004 { to } else { n } };
-        self.amp = go(self.amp, self.amp_to(c), 0.05);
-        self.hide = go(self.hide, self.hide_to(c), 0.07);
+        self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
+        self.hide = go(self.hide, self.hide_to(c), 0.07 / c.speed);
         self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
         self.dirty = true;
     }
@@ -112,6 +114,9 @@ impl Dock {
     /// 内部坐标的矩形 → 窗口内的逻辑坐标
     fn out(pos: u8, h: f32, r: R) -> R { match pos { 0 => r, 1 => R::new(h - r.y - r.h, r.x, r.h, r.w), _ => R::new(r.y, r.x, r.h, r.w) } }
 }
+
+/// 窗口是否真的压到区域上：窗口四周有几像素看不见的边框，擦边不算
+pub fn meets(w: RECT, d: RECT) -> bool { w.left + 10 < d.right && w.right - 10 > d.left && w.top + 2 < d.bottom && w.bottom - 10 > d.top }
 
 /// 鼠标附近按余弦放大；返回每项宽度倍率。纯函数，便于测试
 pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
@@ -171,7 +176,8 @@ impl App {
         // 新出现的应用排在后面，已有的保持顺序
         running.sort_by_key(|r| old.iter().position(|o| o.key == r.key).unwrap_or(usize::MAX));
         for r in v.iter().chain(running.iter()) { if !r.wins.is_empty() && old.iter().any(|o| o.key == r.key && o.wins.is_empty()) { self.dock.bounce.remove(&r.key); } }
-        if !self.cfg.show_running { self.dock.others = std::mem::take(&mut running); }
+        // 任务栏按窗口列出时，每个窗口都要有归属
+        if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
@@ -232,6 +238,16 @@ impl App {
         self.dock.dirty = true;
     }
 
+    /// Dock 完全露出时占的屏幕区域（物理像素）
+    pub fn dock_area(&self) -> RECT {
+        let (s, q, d) = (self.scale, self.screen, &self.dock);
+        let t = (d.reserve(&self.cfg) * s) as i32;
+        let (a, n) = ((d.plate.x * s) as i32, (d.plate.w * s) as i32);
+        match self.cfg.dock_pos {
+            0 => { let b = q.bottom - (self.cfg.bar_bot() * s) as i32; RECT { left: d.surf.x + a, right: d.surf.x + a + n, top: b - t, bottom: b } }
+            p => { let (l, r) = if p == 1 { (q.left, q.left + t) } else { (q.right - t, q.right) }; RECT { left: l, right: r, top: d.surf.y + a, bottom: d.surf.y + a + n } }
+        }
+    }
     /// Dock 所在边的可用范围：(起点, 长度)
     fn dock_span(&self) -> (f32, f32) {
         let (w, h) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -344,7 +360,7 @@ impl App {
                 if !it.wins.is_empty() || it.k == K::Prefs {
                     let on = it.wins.contains(&fg_win);
                     let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
-                    g.circle(q.x, q.y, if on { 2.2 } else { 1.9 }, if on { g.fg() } else { g.fg2() });
+                    crate::bar::mark(g, &c, if c.dot_style == 0 { 1 } else { c.dot_style }, (q.x, q.y), c.icon * 0.72, on, pos != 0, false);
                 }
                 // 进度条
                 let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
@@ -416,7 +432,7 @@ impl App {
     pub fn hover_preview(&mut self) {
         if !self.cfg.previews { return; }
         let i = match &self.bar.hover {
-            Some(Hit::Task(k)) => self.dock.items.iter().position(|i| i.key == *k),
+            Some(h @ (Hit::Task(_) | Hit::Win(_))) => self.bar_item(h),
             _ => self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)),
         };
         if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
@@ -432,10 +448,10 @@ impl App {
     pub fn above(&self, i: usize) -> At {
         let s = self.scale;
         // 从任务栏上打开，或者没有 Dock
-        let on_bar = matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Start));
+        let on_bar = matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Win(_) | Hit::Start));
         if on_bar || !self.cfg.dock {
             if self.dock.items[i].k == K::Apps { return self.start_at(); }
-            let r = self.bar.rect(&Hit::Task(self.dock.items[i].key.clone()));
+            let r = self.task_rect(i);
             return At::Mid(if r.w > 0.0 { r.x + r.w / 2.0 } else { (self.screen.right - self.screen.left) as f32 / s / 2.0 });
         }
         self.along(self.dock.center(i), 6.0 + self.dock.icon * if self.cfg.magnify { self.cfg.mag_scale } else { 1.0 } + PAD + FOOT + self.cfg.dock_h / 2.0 + self.cfg.margin)
@@ -452,21 +468,24 @@ impl App {
         if self.dock.items[from].k != K::App || d.pos.1 < self.dock.top() - 30.0 { return; }
         // 只在同一区段内交换；未固定的应用拖进固定区即固定
         let to = self.dock.rects.iter().position(|r| d.pos.0 >= r.x && d.pos.0 < r.x + r.w);
-        if let Some(to) = to {
-            if to != from && self.dock.items[to].k == K::App {
-                let pin = self.dock.items[to].pinned;
-                // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
-                if self.dock.items[from].pinned && !pin { return; }
-                let mut it = self.dock.items.remove(from);
-                it.pinned = pin;
-                self.dock.items.insert(to, it);
-            }
-        }
+        if let Some(to) = to { self.shift_item(from, to); }
+    }
+    /// 把一项挪到另一项的位置
+    pub fn shift_item(&mut self, from: usize, to: usize) {
+        if to == from || self.dock.items[to].k != K::App || self.dock.items[from].k != K::App { return; }
+        let pin = self.dock.items[to].pinned;
+        // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
+        if self.dock.items[from].pinned && !pin { return; }
+        let mut it = self.dock.items.remove(from);
+        it.pinned = pin;
+        self.dock.items.insert(to, it);
     }
 
     pub fn dock_down(&mut self, b: u8, x: i32, y: i32) {
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
+        // 按下时面板就会收起；记住它属于谁，松开时不要又打开
+        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor, .. }) => self.pop_from.clone(), _ => String::new() };
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
@@ -558,11 +577,13 @@ impl App {
     pub fn dock_click(&mut self, i: usize) {
         let it = self.dock.items[i].clone();
         match it.k {
+            K::Apps | K::Plug if self.pressed == it.key => {}
             K::Apps => { let at = self.above(i); self.toggle(Kind::Apps, at); }
             K::Bin => { self.close_pop(); tasks::launch("shell:RecycleBinFolder", ""); }
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
-            K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
+            K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
             K::App => {
                 self.close_pop();
                 if it.wins.is_empty() || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { return self.start_app(&it); }
@@ -587,7 +608,7 @@ impl App {
         if !self.cfg.dock {
             // 只有任务栏：收进任务图标；没放任务图标时收到栏的中间
             let b = &self.bar.surf;
-            let r = i.map(|i| self.bar.rect(&Hit::Task(self.dock.items[i].key.clone()))).unwrap_or_default();
+            let r = Some(self.bar.rect(&Hit::Win(h))).filter(|r| r.w > 0.0).or(i.map(|i| self.task_rect(i))).unwrap_or_default();
             let x = if r.w > 0.0 { b.x as f32 + (r.x + r.w / 2.0) * s } else { b.x as f32 + b.w as f32 / 2.0 };
             let y = if self.cfg.low() { b.y as f32 + b.h as f32 / 2.0 } else { self.screen.bottom as f32 };
             return crate::fx::Spot { x, y, w: 30.0 * s };
@@ -695,6 +716,14 @@ pub fn apps_icon(g: &Gfx, r: R) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlap() {
+        let r = |a, b, c, d| RECT { left: a, top: b, right: c, bottom: d };
+        let d = r(900, 1500, 1500, 1600);
+        assert!(meets(r(-8, -8, 2568, 1608), d) && meets(r(1000, 800, 1400, 1530), d));
+        // 并排在旁边、在上方、只有隐形边框擦到的都不算
+        assert!(!meets(r(0, 800, 908, 1600), d) && !meets(r(1000, 100, 1400, 1501), d));
+    }
     #[test]
     fn magnify_keeps_point_under_mouse() {
         let s = [54.0; 8];

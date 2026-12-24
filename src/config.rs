@@ -22,15 +22,16 @@ pub const MODS: [(&str, &str); 12] = [
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
-pub const CTLS: [(&str, &str, u32, u8); 28] = [
+pub const CTLS: [(&str, &str, u32, u8); 30] = [
     ("wifi", "无线局域网", 0xE701, 0), ("bt", "蓝牙", 0xE702, 0), ("dark", "深色模式", 0xE708, 0), ("net", "网络列表", 0xE968, 0),
     ("dnd", "勿扰", 0xE7ED, 0), ("hide", "自动隐藏 Dock", 0xE90E, 0), ("genie", "窗口动画", 0xE81E, 0), ("lens", "真·液态玻璃", 0xEB42, 0),
     ("media", "正在播放", 0xE8D6, 1), ("bright", "显示器亮度", 0xE706, 1), ("sound", "声音与输出设备", 0xE767, 1), ("stats", "处理器与内存", 0xE9D9, 1),
     ("shot", "截屏", 0xE7C5, 2), ("cast", "投屏", 0xEBC6, 2), ("night", "夜览", 0xF08C, 2), ("power", "电源", 0xE945, 2), ("sys", "系统设置", 0xE713, 2),
     ("lock", "锁屏", 0xE72E, 2), ("sleep", "睡眠", 0xE708, 2), ("record", "录屏", 0xE714, 2), ("clip", "剪贴板", 0xE77F, 2), ("calc", "计算器", 0xE8EF, 2),
     ("task", "任务管理", 0xE9F5, 2), ("desk", "显示桌面", 0xE7F4, 2), ("term", "终端", 0xE756, 2), ("files", "文件", 0xE8B7, 2), ("emoji", "表情", 0xE76E, 2), ("shut", "关机", 0xE7E8, 2),
+    ("battery", "电池", 0xE83F, 1), ("monitor", "资源监视", 0xE9D9, 2),
 ];
-const CONTROL: &str = "wifi,bt,dark,net,media,bright,sound,shot,cast,night,power,sys";
+const CONTROL: &str = "wifi,bt,dark,net,battery,media,bright,sound,stats,shot,cast,night,power,sys";
 fn ctls(v: &str) -> Vec<u8> {
     let mut o: Vec<u8> = vec![];
     for s in v.split(',') { if let Some(i) = CTLS.iter().position(|m| m.0 == s.trim()) { if !o.contains(&(i as u8)) { o.push(i as u8); } } }
@@ -70,7 +71,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -80,11 +81,13 @@ opts! {
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
+        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_tab = 1, 4;
-        bar_pos = 0, 2; dock_pos = 0, 3;
+        bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
+        hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
     }
 }
 
@@ -106,6 +109,10 @@ impl Opts {
     pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || self.panel_style == LIQUID + 1 || self.apps_style == LIQUID + 1 }
     /// 顶栏占用的总高度
     pub fn bar_total(&self) -> f32 { if self.bar { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
+    /// 自动隐藏只在被窗口挡住时发生
+    pub fn dodge(&self) -> bool { self.dock && self.autohide && self.hide_when > 0 }
+    /// 任务栏按窗口显示带标题的按钮
+    pub fn listing(&self) -> bool { self.task_names }
     /// 顶栏放在屏幕底边（任务栏样式）
     pub fn low(&self) -> bool { self.bar && self.bar_pos == 1 }
     /// 屏幕顶边 / 底边被顶栏占用的高度
@@ -212,7 +219,16 @@ impl Config {
                 }
                 "hide" => c.hidden.push(v.into()),
                 "mute" => c.mutes.push(v.into()),
-                "control" => c.control = ctls(v),
+                // 旧版本保存的清单里没有电池和资源占用，补上；之后按新键原样读
+                "control" => {
+                    c.control = ctls(v);
+                    let row = |i: &u8| CTLS[*i as usize].3 == 1;
+                    let id = |n: &str| ctls(n)[0];
+                    let a = c.control.iter().position(row).unwrap_or(c.control.len());
+                    c.control.insert(a, id("battery"));
+                    if !c.control.contains(&id("stats")) { let b = c.control.iter().rposition(row).unwrap_or(a) + 1; c.control.insert(b, id("stats")); }
+                }
+                "control2" => c.control = ctls(v),
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
@@ -243,7 +259,7 @@ impl Config {
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
-        s += &format!("control={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
+        s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
@@ -296,6 +312,7 @@ impl Config {
         let at = self.control.iter().rposition(|x| kind(*x) == kind(i)).map(|p| p + 1).unwrap_or(self.control.len());
         self.control.insert(at, i);
     } }
+    pub fn ctl_on(&self, id: &str) -> bool { self.control.iter().any(|i| CTLS[*i as usize].0 == id) }
     pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); }
     pub fn secs(&self) -> bool { self.clock.contains("ss") }
     pub fn set_secs(&mut self, on: bool) {
@@ -360,6 +377,16 @@ mod tests {
         assert!(c.secs());
         c.set_secs(false);
         assert_eq!(c.clock, CLOCK);
+    }
+    #[test]
+    fn control_upgrade() {
+        let ids = |c: &Config| c.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(",");
+        let c = Config::parse("control=wifi,sound,shot");
+        assert_eq!(ids(&c), "wifi,battery,sound,stats,shot");
+        // 升级后主人去掉电池，再次读取不会又加回来
+        let mut c = c;
+        c.ctl_flip(c.control[1]);
+        assert_eq!(ids(&Config::parse(&c.text())), "wifi,sound,stats,shot");
     }
     #[test]
     fn time() {

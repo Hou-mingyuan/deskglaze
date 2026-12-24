@@ -209,11 +209,18 @@ pub fn on_buttons(h: HWND) -> bool {
         x <= f.r && x >= f.r - 150.0 * s && y >= f.t && y <= f.t + 48.0 * s
     }
 }
+/// 动画速度（百分比）
+pub static SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// 自绘的菜单、提示一类：置顶、工具窗口、不能激活，或者没有最小化按钮
+pub fn menuish(h: HWND) -> bool {
+    let (ex, st) = (style(h) as u32, unsafe { GetWindowLongW(h, GWL_STYLE) } as u32);
+    ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 || st & WS_MINIMIZEBOX.0 == 0
+}
 /// 普通的应用主窗口才做打开动画：有标题栏、可调大小、没有所有者
 pub fn main_window(h: HWND) -> bool {
     unsafe {
         let st = GetWindowLongW(h, GWL_STYLE) as u32;
-        st & WS_CAPTION.0 == WS_CAPTION.0 && st & WS_THICKFRAME.0 != 0 && !layered(h) && there(h) && tasks::cloaked(h) == 0 && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
+        st & WS_CAPTION.0 == WS_CAPTION.0 && st & WS_THICKFRAME.0 != 0 && !menuish(h) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !layered(h) && there(h) && tasks::cloaked(h) == 0 && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
     }
 }
 
@@ -551,7 +558,7 @@ impl Fx {
     /// 沿神奇曲线走一遍；有新命令时立即跳到终点
     fn genie(&mut self, cap: &mut Cap, h: HWND, mut b: Box4, s: Spot, rad: f32, back: bool) -> Result<()> {
         let t0 = Instant::now();
-        let ms = if back { 400.0 } else { 430.0 };
+        let ms = if back { 400.0 } else { 430.0 } * 100.0 / SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32;
         loop {
             pump();
             let k = (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);

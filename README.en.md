@@ -34,21 +34,23 @@
 | | |
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
-| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 6 built-in styles and 12 layouts |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 9 built-in styles and 12 layouts |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`. 10 are included |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
 
 ## ✨ Features
 
-- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin, auto-hide
-- 🎨 **Styles**: 4 materials and 6 presets; light, dark, follow system or automatic at night; accent color, opacity and blur strength
+- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
+- 🎨 **Styles**: 4 materials and 9 presets; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
 - 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
 - 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with pinyin initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); lists apps only, without uninstallers, documents or URLs
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
-- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops
-- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls and more: 28 modules, with your choice of which to show and in what order
-- 🏝️ **Dynamic island**: provided by a plugin; shows several activities at once: music and lyrics, timers, stopwatch, download progress, a file shelf, microphone and camera use; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
+- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; drag task icons and window buttons to reorder them; modules can be grouped into pills
+- 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
+- 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
+- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order
+- 🏝️ **Dynamic island**: provided by a plugin; shows several activities at once: music and lyrics, timers, stopwatch, download progress, microphone and camera use; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app). Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
 
@@ -90,7 +92,7 @@ Click the leftmost top bar icon and open Settings (设置), or right-click an em
 - **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, number of tray icons
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
-- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`
+- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`
 
 Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 

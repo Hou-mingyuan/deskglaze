@@ -326,23 +326,52 @@ fn appsfolder_exe(t: &str) -> Option<String> {
 
 /// 把文件放进剪贴板，可在资源管理器里粘贴
 pub fn copy_files(v: &[String]) {
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
     let mut w: Vec<u16> = v.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     w.push(0);
-    let head = size_of::<DROPFILES>();
+    let d = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
+    // 15 = CF_HDROP
+    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
+}
+pub fn copy_text(s: &str) {
+    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)); }
+}
+unsafe fn put_clip(kind: u32, data: &[u8]) {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return };
+    let p = GlobalLock(m) as *mut u8;
+    if p.is_null() { return; }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    let _ = GlobalUnlock(m);
+    if OpenClipboard(None).is_err() { return; }
+    let _ = EmptyClipboard();
+    // 成功后内存归系统
+    let _ = SetClipboardData(kind, Some(HANDLE(m.0)));
+    let _ = CloseClipboard();
+}
+/// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
+pub fn clip_note() -> Option<String> {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
-        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, head + w.len() * 2) else { return };
-        let p = GlobalLock(m) as *mut u8;
-        if p.is_null() { return; }
-        std::ptr::write_unaligned(p as *mut DROPFILES, DROPFILES { pFiles: head as u32, fWide: true.into(), ..Default::default() });
-        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(head), w.len() * 2);
-        let _ = GlobalUnlock(m);
-        if OpenClipboard(None).is_err() { return; }
-        let _ = EmptyClipboard();
-        // 15 = CF_HDROP；成功后内存归系统
-        let _ = SetClipboardData(15, Some(HANDLE(m.0)));
+        // 复制的程序可能还占着剪贴板
+        let mut n = 0;
+        while OpenClipboard(None).is_err() { n += 1; if n > 5 { return None; } std::thread::sleep(std::time::Duration::from_millis(8)); }
+        let id = |s: PCWSTR| RegisterClipboardFormatW(s);
+        let barred = [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")].into_iter().any(|s| IsClipboardFormatAvailable(id(s)).is_ok())
+            || GetClipboardData(id(w!("CanIncludeInClipboardHistory"))).ok().is_some_and(|h| { let g = HGLOBAL(h.0); let p = GlobalLock(g) as *const u32; let no = !p.is_null() && GlobalSize(g) >= 4 && *p == 0; let _ = GlobalUnlock(g); no });
+        let t = if barred { None } else { GetClipboardData(13).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() { return None; }
+            // 太长的不留，免得占内存
+            let v = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
+            let n = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+            let s = (n <= 65536).then(|| String::from_utf16_lossy(&v[..n]));
+            let _ = GlobalUnlock(g);
+            s
+        }) };
         let _ = CloseClipboard();
+        t.filter(|s| !s.trim().is_empty())
     }
 }
 

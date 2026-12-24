@@ -22,19 +22,23 @@ const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm"
 const APP_KEYS: [(&str, &str); 4] = [("关闭", ""), ("Alt+空格", "alt+space"), ("Ctrl+`", "ctrl+`"), ("Ctrl+Alt+空格", "ctrl+alt+space")];
 
 /// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
-struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool }
-const PRESETS: [Preset; 6] = [
-    Preset { name: "液态玻璃", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true },
-    Preset { name: "清透玻璃", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true },
-    Preset { name: "毛玻璃", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true },
-    Preset { name: "经典", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false },
-    Preset { name: "透明", note: "只留图标", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true },
-    Preset { name: "纯色", note: "最省资源", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true },
+struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8 }
+const PRESETS: [Preset; 9] = [
+    Preset { name: "液态玻璃", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0 },
+    Preset { name: "清透玻璃", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0 },
+    Preset { name: "毛玻璃", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true, look: 0, pill: 0 },
+    Preset { name: "经典", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false, look: 0, pill: 0 },
+    Preset { name: "透明", note: "只留图标", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true, look: 0, pill: 0 },
+    Preset { name: "纯色", note: "最省资源", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0 },
+    Preset { name: "胶囊", note: "Hyprland、GNOME 扩展", style: FROST, alpha: 0.50, blur: 1.0, radius: 0.50, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1 },
+    Preset { name: "染色", note: "图标跟随强调色", style: LIQUID, alpha: 0.14, blur: 1.0, radius: 0.40, margin: 7.0, bar: (3, 0.0), tile: true, look: 2, pill: 0 },
+    Preset { name: "黑白", note: "专注，不抢眼", style: FROST, alpha: 0.70, blur: 1.0, radius: 0.24, margin: 6.0, bar: (1, 0.70), tile: true, look: 1, pill: 0 },
 ];
 impl Preset {
     /// 顶栏始终贴边、满宽，与 macOS 一致
     fn put(&self, o: &mut Opts) {
         (o.style, o.alpha, o.blur, o.radius, o.margin, o.tile) = (self.style, self.alpha, self.blur, self.radius, self.margin, self.tile);
+        (o.icon_look, o.bar_pill) = (self.look, self.pill);
         ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
     }
     fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
@@ -133,6 +137,24 @@ impl Rows<'_> {
         let c = self.o.pick(k).map(|p| *p.0 as usize);
         self.seg(t, Self::L, opts, c, |i| Act::Pick(k, i as u8));
     }
+    /// 选项很多时用左右箭头切换
+    fn cycle(&mut self, t: &str, k: &'static str, opts: &[&str]) {
+        let Some(v) = self.o.pick(k).map(|p| *p.0 as usize) else { return };
+        self.row();
+        let (g, n) = (self.g, opts.len());
+        self.label(t);
+        let b = R::new(Self::R - 170.0, self.y + 6.0, 170.0, 26.0);
+        g.fill(b, 13.0, g.track());
+        g.text(opts[v.min(n - 1)], R::new(b.x + 28.0, b.y, b.w - 56.0, b.h), 12.0, v != 0, Al::C, g.fg());
+        self.hit(b, Act::Pick(k, ((v + 1) % n) as u8));
+        for (x, c, to) in [(b.x + 2.0, 0xE76B, (v + n - 1) % n), (b.x + b.w - 28.0, 0xE76C, (v + 1) % n)] {
+            let q = R::new(x, b.y, 26.0, 26.0);
+            if self.over(q) { g.fill(q.inset(2.0), 11.0, g.hover()); }
+            g.glyph(c, q, 9.0, g.fg2());
+            self.hit(q, Act::Pick(k, to as u8));
+        }
+        self.y += 38.0;
+    }
     /// 颜色圆点；None 是「自动」
     fn dots(&mut self, t: &str, cs: &[Option<u32>], cur: Option<u32>, a: impl Fn(Option<u32>) -> Act) {
         self.row();
@@ -192,6 +214,8 @@ impl Rows<'_> {
     }
 }
 
+/// 方案文件，就是一份完整的配置
+fn slot(i: u8) -> std::path::PathBuf { dir().join(format!("slot{i}.ini")) }
 fn px(v: f32) -> String { format!("{v:.0}") }
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 
@@ -285,11 +309,22 @@ impl App {
             if on || r.over(q) { g.stroke(b.inset(-2.5), 14.0, if on { g.accent } else { g.track() }, 2.4); }
             r.hit(q, Act::Preset(i));
         }
-        r.y += 288.0;
+        r.y += 4.0 + PRESETS.len().div_ceil(3) as f32 * 142.0;
         r.head("外观");
         r.pick("模式", "theme", &["跟随系统", "浅色", "深色", "夜间自动"]);
-        r.dots("强调色", &ACCENTS.map(Some), Some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(0)));
+        let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
+        r.dots("强调色", &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
+        r.note("第一个「A」是自动：从桌面壁纸里取色，换壁纸时跟着变");
+        r.pick("界面字体", "font", &["系统", "雅黑", "等线", "宋体", "楷体"]);
+        r.head("图标");
         r.flip("统一图标形状（圆角方块）", "tile");
+        r.pick("图标配色", "icon_look", &["原色", "黑白", "染成强调色", "淡雅"]);
+        r.pick("运行指示", "dot_style", &["默认", "圆点", "短线", "长条", "方块", "无"]);
+        r.flip("运行指示使用强调色", "dot_accent");
+        r.head("边缘");
+        r.slide("边框明显程度", "edge", pc);
+        r.slide("阴影深浅", "shadow", pc);
+        r.pick("顶栏分组胶囊", "bar_pill", &["不用", "每个区域一块", "每个模块一块"]);
         r.head("Dock 材质");
         r.pick("材质", "style", &["毛玻璃", "液态玻璃", "透明", "纯色"]);
         r.slide("底色浓度", "alpha", pc);
@@ -298,6 +333,19 @@ impl App {
         else if self.cfg.lens && !crate::lens::on() { r.note("当前没有生效：显卡不支持，或系统关闭了「透明效果」"); }
         if self.cfg.needs_glass() { r.slide("模糊强度", "blur", pc); }
         if !sys::transparency() { r.note("系统已关闭「透明效果」，毛玻璃与液态玻璃会显示为接近不透明"); }
+        r.head("我的方案");
+        for i in 1..=3u8 {
+            let have = slot(i).metadata().and_then(|m| m.modified()).ok().map(|t| t.elapsed().map(|d| d.as_secs()).unwrap_or(0));
+            r.row();
+            g.text(&format!("方案 {i}"), R::new(Rows::X, r.y, 70.0, 38.0), 13.0, false, Al::L, g.fg());
+            g.text(&match have { None => "还没有保存".into(), Some(s) if s < 60 => "刚刚保存".into(), Some(s) => format!("{}前保存", crate::monitor::span(s)) }, R::new(Rows::X + 74.0, r.y, 200.0, 38.0), 11.5, false, Al::L, g.fg2());
+            let fg = g.fg();
+            r.btn(R::new(Rows::R - 64.0, r.y + 6.0, 64.0, 26.0), if have.is_some() { "覆盖" } else { "保存" }, fg, Act::Slot(i, true));
+            if have.is_some() { let c = g.accent; r.btn(R::new(Rows::R - 134.0, r.y + 6.0, 64.0, 26.0), "套用", c, Act::Slot(i, false)); }
+            r.y += 38.0;
+        }
+        if self.undo.is_some() { r.btns(vec![("恢复到套用之前", g.accent, Act::Layout(usize::MAX))]); }
+        r.note("把现在的全部设置（风格、布局、固定的应用、插件）存成方案，随时切换");
     }
 
     fn tab_layout(&self, r: &mut Rows) {
@@ -376,7 +424,7 @@ impl App {
             }
         }
         r.btns(vec![("恢复默认", g.fg(), Act::CtlReset)]);
-        r.note("「正在播放」「显示器亮度」只在有内容或显示器支持时出现");
+        r.note("「电池」「正在播放」「显示器亮度」只在有电池、有内容或显示器支持时出现");
     }
 
     /// 风格小样：一小块带顶栏和 Dock 的桌面
@@ -397,6 +445,7 @@ impl App {
             g.fill(b, 12.0, base(if p.bar.0 == 4 { 1.0 } else { p.bar.1 + 0.15 }));
             g.clip(None);
         }
+        if p.pill > 0 { for (x, w) in [(5.0, 52.0), (b.w - 45.0, 40.0)] { g.fill(R::new(b.x + x, b.y + 2.0, w, 8.0), 4.0, rgba(0x1E1E20, 0.55)); } }
         let ink = if p.bar.0 == 3 || g.dark { rgba(0xFFFFFF, 0.95) } else { rgba(0, 0.75) };
         for (x, w) in [(9.0, 4.0), (17.0, 12.0), (33.0, 8.0), (45.0, 8.0), (b.w - 41.0, 5.0), (b.w - 32.0, 5.0), (b.w - 23.0, 14.0)] { g.fill(R::new(b.x + x, b.y + 4.2, w, 3.0), 1.5, ink); }
         // Dock
@@ -406,6 +455,7 @@ impl App {
         match p.style { LIQUID => g.liquid(d, rad), FROST => g.stroke(d.inset(0.4), rad, rgba(0xFFFFFF, if g.dark { 0.2 } else { 0.5 }), 0.7), _ => {} }
         for (k, c) in [0x0A84FF, 0x30D158, 0xFF9F0A, 0xBF5AF2, 0xFF453A].into_iter().enumerate() {
             let q = R::new(d.x + d.w / 2.0 - 47.0 + k as f32 * 19.5, d.y + 4.5, 16.0, 16.0);
+            let c = match p.look { 1 => [0x5A5A5C, 0x8E8E90, 0xB4B4B6, 0x6E6E70, 0x9A9A9C][k], 2 => [0x0A84FF, 0x4AA5FF, 0x0866C6, 0x7CBEFF, 0x0A74E0][k], _ => c };
             if p.tile || k % 2 == 0 { g.fill(q, 4.6, rgba(c, 1.0)); } else { g.circle(q.x + 8.0, q.y + 8.0, 8.0, rgba(c, 1.0)); }
         }
         g.clip(None);
@@ -428,6 +478,10 @@ impl App {
         r.flip("鼠标经过时放大图标", "magnify");
         if self.cfg.magnify { r.slide("放大倍率", "mag_scale", |v| format!("{v:.2}x")); }
         r.flip("自动隐藏 Dock", "autohide");
+        if self.cfg.autohide {
+            r.pick("何时隐藏", "hide_when", &["总是", "窗口最大化或全屏时", "被窗口挡住时"]);
+            r.note("隐藏后把鼠标移到屏幕边缘即可唤出");
+        }
         r.flip("悬停显示窗口预览", "previews");
         r.flip("悬停显示名称", "labels");
         r.flip("启动时弹跳", "bounce");
@@ -446,7 +500,7 @@ impl App {
         r.flip("显示顶栏", "bar");
         if !self.cfg.bar { return; }
         r.pick("屏幕位置", "bar_pos", &["顶部", "底部（任务栏）"]);
-        if self.cfg.has("tasks") { r.flip("任务图标旁显示窗口标题", "task_names"); }
+        if self.cfg.has("tasks") { r.flip("每个窗口一个带标题的按钮", "task_names"); r.note("任务图标和窗口按钮都可以按住左右拖动，调整先后"); }
         r.head("背景与颜色");
         r.pick("材质", "bar_style", &["跟随 Dock", "毛玻璃", "液态", "透明", "纯色"]);
         if self.cfg.bar_style != 0 { r.slide("底色浓度", "bar_alpha", pc); }
@@ -487,6 +541,7 @@ impl App {
         }
         r.y += 78.0;
         r.switch("显示秒", "每秒重绘一次顶栏，关闭更省电", self.cfg.secs(), Act::Toggle("secs"));
+        r.note("想把顶栏分成几块胶囊，见「风格 → 边缘」");
         r.note("想要别的格式：在配置文件里改 clock=，例如 yyyy/MM/dd ddd HH:mm");
         r.head("图标");
         r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星", "九点", "圆圈"]);
@@ -560,6 +615,10 @@ impl App {
         r.head("窗口动画");
         r.switch("神奇效果", "打开、关闭、最小化、还原窗口时，从 Dock 图标展开或收进去", self.cfg.genie, Act::Toggle("genie"));
         r.switch("拖动窗口时晃动", "窗口像果冻一样跟着鼠标摆动", self.cfg.wobble, Act::Toggle("wobble"));
+        r.slide("动画快慢", "speed", |v| format!("{v:.1}x"));
+        r.head("触发角");
+        for (t, k) in [("左上角", "hot_a"), ("右上角", "hot_b"), ("左下角", "hot_c"), ("右下角", "hot_d")] { r.cycle(t, k, &crate::app::CORNERS); }
+        r.note("鼠标停在主屏幕角落约 0.2 秒后触发；全屏或按着鼠标时不触发");
         r.head("快捷键");
         let key = self.cfg.apps_key();
         r.seg("打开应用列表", CX + 140.0, &APP_KEYS.map(|k| k.0), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
@@ -775,7 +834,14 @@ impl App {
             Act::Layout(i) => { if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
-            Act::Accent(c) => self.cfg.accent = c,
+            Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
+            Act::Accent(c) => (self.cfg.accent, self.cfg.accent_auto) = (c, false),
+            Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); return self.draw_pop(); }
+            Act::Slot(i, false) => {
+                let Ok(s) = std::fs::read_to_string(slot(i)) else { return };
+                if self.undo.is_none() { self.undo = Some(old.clone()); }
+                self.cfg = Config::parse(&s);
+            }
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }
             Act::AppsKey(k) => {

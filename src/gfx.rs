@@ -51,6 +51,10 @@ pub struct Gfx {
     queue: Option<DispatcherQueueController>,
     pub dark: bool,
     pub accent: C,
+    /// 边框、阴影强弱（1 为默认），字体序号
+    pub edge: f32,
+    pub shadow: f32,
+    font: u8,
     /// 当前材质：风格、底色不透明度、模糊强度
     pub style: u8,
     pub alpha: f32,
@@ -82,7 +86,7 @@ impl Gfx {
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
-            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, accent: rgba(0x0A84FF, 1.0), style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -200,11 +204,12 @@ impl Gfx {
         unsafe { match r { Some(r) => self.rt.PushAxisAlignedClip(&r.d2(), D2D1_ANTIALIAS_MODE_ALIASED), None => self.rt.PopAxisAlignedClip() } }
     }
 
+    pub fn set_font(&mut self, f: u8) { if self.font != f { self.font = f; self.fmts.borrow_mut().clear(); } }
     fn fmt(&self, size: f32, weight: u32, icon: bool, al: Al) -> Option<IDWriteTextFormat> {
         let k = ((size * 4.0) as u32, weight, icon, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
         unsafe {
-            let fam = if icon { w!("Segoe Fluent Icons") } else { w!("Segoe UI Variable Text") };
+            let fam = if icon { w!("Segoe Fluent Icons") } else { [w!("Segoe UI Variable Text"), w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
             let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
             let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -272,11 +277,11 @@ impl Gfx {
             body.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
             body.SetOpacity(k);
             self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
-            for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k), 1.2); }
+            for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k * self.edge), 1.2); }
             let q = r.inset(0.5);
             rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
             rim.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            rim.SetOpacity(if self.dark { 0.75 } else { 1.0 });
+            rim.SetOpacity((if self.dark { 0.75 } else { 1.0 } * self.edge).min(1.0));
             self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.5).max(0.0), radiusY: (rad - 0.5).max(0.0) }, rim, 1.0, None);
         }
         self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
@@ -337,12 +342,12 @@ impl Gfx {
         for i in 0..8 {
             let d = i as f32 * 1.35 + 0.6;
             let k = 1.0 - i as f32 / 8.0;
-            self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k), 1.5);
+            self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5);
         }
         self.fill(r, rad, self.tint(style, alpha));
         if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
-        self.stroke(r.inset(0.5), rad - 0.5, if self.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0xFFFFFF, 0.65) }, 1.0);
-        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.45 } else { 0.14 }), 0.8);
+        self.stroke(r.inset(0.5), rad - 0.5, rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
+        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.45 } else { 0.14 } * self.edge).min(1.0)), 0.8);
     }
 }
 
@@ -683,11 +688,12 @@ impl Drop for Surface {
 
 // ---------- 图标 → 预乘 BGRA 像素 ----------
 
-pub unsafe fn dib_bits(hb: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
+pub unsafe fn dib_bits(hb: HBITMAP) -> Option<(i32, i32, Vec<u8>)> { dib_any(hb, 1024) }
+pub unsafe fn dib_any(hb: HBITMAP, max: i32) -> Option<(i32, i32, Vec<u8>)> {
     let mut bm = BITMAP::default();
     if GetObjectW(hb.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 { return None; }
     let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
-    if w <= 0 || h <= 0 || w > 1024 || h > 1024 { return None; }
+    if w <= 0 || h <= 0 || w > max || h > max { return None; }
     let mut bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
         ..Default::default()

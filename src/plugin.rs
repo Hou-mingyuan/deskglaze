@@ -128,6 +128,8 @@ pub struct Plugin {
     pub cover: bool,
     online: bool,
     pub run: String,
+    /// 点击时打开的内置面板，目前只有 monitor
+    pub panel: String,
     every: u32,
     timeout: u32,
     memory: u32,
@@ -144,7 +146,7 @@ pub struct Plugin {
 
 impl Plugin {
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, feats: vec!["volume".into(), "power".into()], dir, ..Default::default() };
+        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, feats: vec!["volume".into(), "power".into(), "hist".into()], dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 20 { p.fields.extend(field(v)); } }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
@@ -171,6 +173,7 @@ impl Plugin {
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 "run" => p.run = v.into(),
+                "panel" => p.panel = v.into(),
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
                 "timeout" => p.timeout = n.clamp(1, 60),
                 "memory" => p.memory = n.clamp(16, 512),
