@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::*;
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -53,7 +53,41 @@ static DIRECT: AtomicUsize = AtomicUsize::new(0);
 /// 剩余的快速复位次数：Explorer 切换状态后会短暂抢回第一位
 static BOOST: AtomicUsize = AtomicUsize::new(0);
 const WM_BOOST: u32 = WM_APP + 9;
+const WM_RESYNC: u32 = WM_APP + 10;
 static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 图标列表的副本，绘制时用；known 为真的图标不带像素
+pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
+    ICONS.lock().unwrap().iter().map(|i| Icon {
+        hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect,
+    }).collect()
+}
+/// 写回绘制后的位置
+pub fn set_rects(v: &[Icon]) {
+    for i in ICONS.lock().unwrap().iter_mut() {
+        if let Some(n) = v.iter().find(|n| (n.hwnd, n.uid, n.guid) == (i.hwnd, i.uid, i.guid)) { i.rect = n.rect; }
+    }
+}
+
+/// Explorer 没有回应时暂停转发。所有应用的托盘调用都排队经过这里，逐条等它超时会让整个桌面卡住
+struct Gate { until: Option<Instant>, missed: bool }
+static GATE: Mutex<Gate> = Mutex::new(Gate { until: None, missed: false });
+const WAIT: u32 = 500;
+const PAUSE: Duration = Duration::from_secs(5);
+impl Gate {
+    fn open(&mut self, now: Instant) -> bool {
+        let ok = self.until.is_none_or(|t| now >= t);
+        self.missed |= !ok;
+        ok
+    }
+    /// 返回 true 表示刚恢复且漏发过消息，需要请应用重新登记图标
+    fn done(&mut self, ok: bool, now: Instant) -> bool {
+        if !ok { (self.until, self.missed) = (Some(now + PAUSE), true); return false; }
+        self.until = None;
+        std::mem::take(&mut self.missed)
+    }
+}
 
 fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
 fn created() -> u32 { unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } }
@@ -235,8 +269,13 @@ unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let _ = PostMessageW(Some(to), m, w, l);
         return LRESULT(0);
     }
+    if !GATE.lock().unwrap().open(Instant::now()) { return LRESULT(0); }
     let mut r = 0usize;
-    SendMessageTimeoutW(to, m, w, l, SMTO_ABORTIFHUNG, 2000, Some(&mut r));
+    // 等待期间会重入本窗口过程，不能占着 GATE
+    let ok = SendMessageTimeoutW(to, m, w, l, SMTO_ABORTIFHUNG, WAIT, Some(&mut r)).0 != 0;
+    // 目标窗口已不存在（Explorer 重启）不算没回应
+    let ok = ok || !IsWindow(Some(to)).as_bool();
+    if GATE.lock().unwrap().done(ok, Instant::now()) { let _ = PostMessageW(Some(own()), WM_RESYNC, WPARAM(0), LPARAM(0)); }
     LRESULT(r as isize)
 }
 
@@ -244,11 +283,12 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     match m {
         WM_COPYDATA if l.0 != 0 => {
             let c = &*(l.0 as *const COPYDATASTRUCT);
+            let mut noted = false;
             if c.dwData == 1 && c.cbData >= 32 && !c.lpData.is_null() {
                 let mut d: TrayData = std::mem::zeroed();
                 let n = (c.cbData as usize).min(size_of::<TrayData>());
                 std::ptr::copy_nonoverlapping(c.lpData as *const u8, &mut d as *mut _ as *mut u8, n);
-                if d.sig == 0x3475_3423 { record(&d); tell_ui(crate::NOTE_TRAY); }
+                if d.sig == 0x3475_3423 { record(&d); tell_ui(crate::NOTE_TRAY); noted = true; }
             } else if c.dwData == 3 && c.cbData >= 40 && !c.lpData.is_null() {
                 // Shell_NotifyIconGetRect：回答我们画的位置，应用的弹窗才会出现在顶栏旁
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
@@ -260,7 +300,14 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     return LRESULT(((x & 0xFFFF) | (y << 16)) as isize);
                 }
             }
-            forward(crate::taskbar::explorer_tray(), m, w, l)
+            let r = forward(crate::taskbar::explorer_tray(), m, w, l);
+            // Explorer 没回应时我们已经收下图标，报告成功，免得应用反复重试
+            if noted && r.0 == 0 && GATE.lock().unwrap().until.is_some() { LRESULT(1) } else { r }
+        }
+        WM_RESYNC => {
+            let due = SELF_CAST.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 30);
+            if due { broadcast(); }
+            LRESULT(0)
         }
         WM_BOOST => {
             BOOST.store(50, Ordering::Relaxed);
@@ -346,6 +393,18 @@ pub fn click(i: &Icon, btn: u8, x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gate() {
+        let (t, s) = (Instant::now(), Duration::from_secs(1));
+        let mut g = Gate { until: None, missed: false };
+        assert!(g.open(t) && !g.done(true, t));
+        assert!(!g.done(false, t));
+        // 暂停期内直接放弃，不再逐条等待
+        assert!(!g.open(t + s) && !g.open(t + PAUSE - s));
+        // 到期后放行一条试探，成功则要求重新登记，且只要求一次
+        assert!(g.open(t + PAUSE) && g.done(true, t + PAUSE));
+        assert!(g.open(t + PAUSE) && !g.done(true, t + PAUSE));
+    }
     #[test]
     fn overflow() {
         assert_eq!(pick(&[false; 8], 8), ((0..8).collect(), false));

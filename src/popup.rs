@@ -463,7 +463,7 @@ impl App {
             Kind::Apps => self.apps(g, p, hits),
             Kind::Settings => self.settings(g, p, hits),
             Kind::Tray => {
-                let ic = tray::ICONS.lock().unwrap();
+                let ic = tray::snap(|_| true);
                 let v: Vec<_> = ic.iter().filter(|i| shown(i)).collect();
                 let n = v.len().max(1);
                 let cols = n.min(6);

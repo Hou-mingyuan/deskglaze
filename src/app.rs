@@ -31,6 +31,7 @@ pub const T_ICONS: usize = 11;
 pub const T_ISLE: usize = 12;
 pub const T_FLASH: usize = 13;
 pub const T_ANIM: usize = 14;
+pub const T_STATUS: usize = 15;
 
 /// 图标加载线程的产出：(缓存键, 像素)
 static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
@@ -158,7 +159,7 @@ pub struct App {
     hot: usize,
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
-    icons_due: bool,
+    icons_due: bool, status_due: bool,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
     /// 设置页各分组卡片的高度
@@ -228,7 +229,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, pending: false, look: (0, 0, String::new()), closed_at: None,
-            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, prefs: None, tall: Default::default(), island: None, eq: None, level: 0.0, born: Instant::now(),
+            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, eq: None, level: 0.0, born: Instant::now(),
             g, cfg, ctl, scale, screen,
         };
         a.wall();
@@ -237,6 +238,7 @@ impl App {
             if taskbar::spawn_watchdog() { taskbar::hide(); } else { log("守护进程启动失败，保留系统任务栏"); }
         }
         if a.cfg.tray_host { tray::start(ctl); }
+        if a.cfg.admin { admin::start(ctl); }
         a.arrange();
         a.fg = unsafe { GetForegroundWindow().0 as isize };
         a.refresh();
@@ -341,6 +343,7 @@ impl App {
         look(&mut self.g, &self.cfg);
         let n = self.cfg.clone();
         if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
+        if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
         if n.hide_taskbar != old.hide_taskbar {
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
         }
@@ -573,6 +576,14 @@ impl App {
                 self.untimer(T_TRIM);
                 unsafe { let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess()); }
             }
+            Ev::Timer(T_STATUS) => {
+                self.untimer(T_STATUS);
+                self.status_due = false;
+                sys::net_async(self.ctl);
+                self.bar.battery = sys::battery();
+                self.bar.desks = sys::desktops();
+                self.draw_bar();
+            }
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
@@ -680,7 +691,12 @@ impl App {
                 self.bot.release();
                 self.arrange();
             }
-            NOTE_STATUS => { self.bar_status(); self.draw_bar(); }
+            // 断网、唤醒时会连着来很多次，合并处理
+            NOTE_STATUS => if !self.status_due { self.status_due = true; self.timer(T_STATUS, 80); },
+            NOTE_NET => {
+                let n = *sys::NET.lock().unwrap();
+                if n != self.bar.net { self.bar.net = n; self.draw_bar(); }
+            }
             NOTE_VOLUME => {
                 let old = std::mem::replace(&mut self.bar.vol, self.audio.as_ref().and_then(|a| a.get()));
                 self.draw_bar();
@@ -713,6 +729,8 @@ impl App {
                     self.draw_prefs();
                 }
             }
+            // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
+            NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v { self.set_icon(&k, f); }

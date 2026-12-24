@@ -52,7 +52,7 @@ opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
         apps_button = true, show_bin = true, show_running = true, labels = true, bounce = true, click_min = true, wheel = false,
-        bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false,
+        bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;

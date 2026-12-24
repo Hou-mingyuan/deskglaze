@@ -1,0 +1,272 @@
+//! 管理员助手：普通权限的程序无权控制以管理员身份运行的窗口（UIPI），由一个很小的提权进程代劳。
+//! 首次启用时经 UAC 确认一次，把自身复制到 Program Files 并登记计划任务，之后由任务直接启动。
+//!
+//! 安全约束，修改时务必保持：
+//! - 任务只能指向 Program Files 里的副本。指向用户可写的目录，等于让任何程序都能替换它来提权
+//! - 任何程序都能给助手发消息，所以只接受下面几个固定的窗口操作，不转发 WM_COMMAND 等任意消息
+//! - 提权进程不写日志、不读配置、不信环境变量：这些都受普通权限的程序控制
+use crate::config::log;
+use crate::tasks::hw;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// 消息约定变了就改这个类名，避免和已安装的旧助手混用
+const CLASS: PCWSTR = w!("DeskGlazeAdmin1");
+const WM_DO: u32 = WM_APP + 1;
+const EXE: &str = "deskglaze-admin.exe";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op { Quit = 0, Min = 1, Max = 2, Restore = 3, Close = 4 }
+impl Op {
+    fn from(n: usize) -> Option<Op> { [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close].into_iter().find(|o| *o as usize == n) }
+}
+
+static ON: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+fn find() -> Option<HWND> { unsafe { FindWindowW(CLASS, None).ok().filter(|h| !h.0.is_null()) } }
+
+// ---------- 普通权限的主程序一侧 ----------
+
+/// 请助手操作窗口；未启用或助手不在时什么也不做
+pub fn send(op: Op, h: isize) {
+    if !ON.load(SeqCst) { return; }
+    let Some(a) = find() else { return };
+    unsafe {
+        let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(a));
+        let _ = PostMessageW(Some(a), WM_DO, WPARAM(op as usize), LPARAM(h));
+    }
+}
+
+/// 只有「管理员账户 + 未提权」才需要助手：已提权时用不上，标准账户提权后是另一个用户
+fn useful() -> bool {
+    unsafe {
+        let mut t = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).is_err() { return false; }
+        let (mut k, mut n) = (TOKEN_ELEVATION_TYPE::default(), 0);
+        let r = GetTokenInformation(t, TokenElevationType, Some(&mut k as *mut _ as _), size_of_val(&k) as u32, &mut n);
+        let _ = CloseHandle(t);
+        r.is_ok() && k == TokenElevationTypeLimited
+    }
+}
+
+/// 启动助手，没装过就先请求安装。安装被拒绝或失败时通知界面关掉开关，不会每次启动都弹 UAC
+pub fn start(ui: HWND) {
+    if cfg!(feature = "shot") || !useful() { return; }
+    ON.store(true, SeqCst);
+    if BUSY.swap(true, SeqCst) { return; }
+    let ui = ui.0 as isize;
+    let r = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+        let ok = run_task() || (elevate("--admin-install") && run_task());
+        BUSY.store(false, SeqCst);
+        if !ok {
+            log("管理员助手未启用：安装被取消或失败");
+            unsafe { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_ADMIN), LPARAM(0)); }
+        } else if !ON.load(SeqCst) { quit(); }
+    });
+    if r.is_err() { BUSY.store(false, SeqCst); }
+}
+pub fn stop() {
+    ON.store(false, SeqCst);
+    quit();
+}
+fn quit() { if let Some(a) = find() { unsafe { let _ = PostMessageW(Some(a), WM_DO, WPARAM(Op::Quit as usize), LPARAM(0)); } } }
+
+pub fn installed() -> bool { folder().is_some_and(|d| d.join(EXE).exists()) }
+
+fn run_task() -> bool { installed() && task_name().is_some_and(|n| schtasks(&["/run", "/tn", &n])) }
+
+/// 经 UAC 以管理员身份运行自己并等待结果
+fn elevate(arg: &str) -> bool {
+    let Ok(e) = std::env::current_exe() else { return false };
+    let (e, a) = (HSTRING::from(e.as_os_str()), HSTRING::from(arg));
+    unsafe {
+        let mut i = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"), lpFile: PCWSTR(e.as_ptr()), lpParameters: PCWSTR(a.as_ptr()), nShow: SW_HIDE.0, ..Default::default()
+        };
+        if ShellExecuteExW(&mut i).is_err() || i.hProcess.is_invalid() { return false; }
+        WaitForSingleObject(i.hProcess, INFINITE);
+        let mut c = 1;
+        let r = GetExitCodeProcess(i.hProcess, &mut c);
+        let _ = CloseHandle(i.hProcess);
+        r.is_ok() && c == 0
+    }
+}
+pub fn remove() { elevate("--admin-uninstall"); }
+
+// ---------- 路径与计划任务 ----------
+
+/// 路径一律问系统要，不用环境变量
+fn folder() -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(|s| PathBuf::from(s).join("DeskGlaze"))
+    }
+}
+
+fn schtasks(args: &[&str]) -> bool {
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() { return false; }
+    let exe = PathBuf::from(String::from_utf16_lossy(&b[..n])).join("schtasks.exe");
+    std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW.0).output().is_ok_and(|o| o.status.success())
+}
+
+fn user_sid() -> Option<String> {
+    unsafe {
+        let mut t = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        // TOKEN_USER 需要按指针对齐
+        let (mut b, mut n) = ([0usize; 32], 0);
+        let r = GetTokenInformation(t, TokenUser, Some(b.as_mut_ptr() as _), size_of_val(&b) as u32, &mut n);
+        let _ = CloseHandle(t);
+        r.ok()?;
+        let mut s = PWSTR::null();
+        ConvertSidToStringSidW((*(b.as_ptr() as *const TOKEN_USER)).User.Sid, &mut s).ok()?;
+        let v = s.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(s.0 as _)));
+        v
+    }
+}
+/// 每个用户一个任务
+fn task_name() -> Option<String> { user_sid().map(|s| format!("DeskGlaze Admin Helper {s}")) }
+
+fn task_xml(sid: &str, exe: &str) -> String {
+    let exe = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    // 默认设置会在用电池时不启动、三天后强制结束，都要改掉
+    format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>DeskGlaze: control windows that run as administrator</Description></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command><Arguments>--admin-helper</Arguments></Exec></Actions>
+</Task>
+"#)
+}
+
+// ---------- 提权进程一侧 ----------
+
+/// 处理提权进程的参数；不是则返回 None。必须在接触配置目录和日志之前调用
+pub fn entry(arg: &str) -> Option<i32> {
+    match arg {
+        "--admin-install" => Some(install().is_none() as i32),
+        "--admin-uninstall" => Some(uninstall().is_none() as i32),
+        "--admin-helper" => { let _ = unsafe { serve() }; Some(0) }
+        _ => None,
+    }
+}
+
+/// 助手运行时文件被占用，先请它退出再重试
+fn retry(mut f: impl FnMut() -> std::io::Result<()>) -> Option<()> {
+    quit();
+    for _ in 0..30 {
+        if f().is_ok() { return Some(()); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn install() -> Option<()> {
+    let (dir, me) = (folder()?, std::env::current_exe().ok()?);
+    std::fs::create_dir_all(&dir).ok()?;
+    let exe = dir.join(EXE);
+    retry(|| std::fs::copy(&me, &exe).map(|_| ()))?;
+    let xml = dir.join("task.xml");
+    let b: Vec<u8> = task_xml(&user_sid()?, &exe.to_string_lossy()).encode_utf16().fold(vec![0xFF, 0xFE], |mut v, c| { v.extend(c.to_le_bytes()); v });
+    std::fs::write(&xml, b).ok()?;
+    let ok = schtasks(&["/create", "/f", "/tn", &task_name()?, "/xml", &xml.to_string_lossy()]);
+    let _ = std::fs::remove_file(xml);
+    ok.then_some(())
+}
+
+fn uninstall() -> Option<()> {
+    let dir = folder()?;
+    schtasks(&["/delete", "/f", "/tn", &task_name()?]);
+    let exe = dir.join(EXE);
+    if exe.exists() { retry(|| std::fs::remove_file(&exe))?; }
+    // 只删空目录
+    let _ = std::fs::remove_dir(dir);
+    Some(())
+}
+
+unsafe fn act(op: Op, h: HWND) {
+    // 只操作可见的顶层窗口
+    if !IsWindowVisible(h).as_bool() || GetAncestor(h, GA_ROOT) != h { return; }
+    let c = match op {
+        Op::Quit => return,
+        Op::Min => SC_MINIMIZE,
+        Op::Max => SC_MAXIMIZE,
+        Op::Restore => SC_RESTORE,
+        Op::Close => SC_CLOSE,
+    };
+    let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+    if op == Op::Restore { let _ = SetForegroundWindow(h); }
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match (m, Op::from(wp.0)) {
+        (WM_DO, Some(Op::Quit)) => PostQuitMessage(0),
+        (WM_DO, Some(op)) => act(op, hw(lp.0)),
+        (WM_DO, None) => {}
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}
+
+/// 主程序退出时跟着退出
+unsafe fn serve() -> windows::core::Result<()> {
+    let Some(main) = crate::find_ctl() else { return Ok(()) };
+    let p = OpenProcess(PROCESS_SYNCHRONIZE, false, crate::taskbar::pid_of(main))?.0 as isize;
+    std::thread::spawn(move || {
+        WaitForSingleObject(HANDLE(p as _), INFINITE);
+        std::process::exit(0);
+    });
+    let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: CLASS, ..Default::default() });
+    let h = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+    ChangeWindowMessageFilterEx(h, WM_DO, MSGFLT_ALLOW, None)?;
+    let mut m = MSG::default();
+    while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ops() {
+        for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close] { assert_eq!(Op::from(o as usize), Some(o)); }
+        assert_eq!(Op::from(5), None);
+        assert_eq!(Op::from(usize::MAX), None);
+    }
+    #[test]
+    fn task() {
+        assert!(user_sid().unwrap().starts_with("S-1-"));
+        assert!(folder().unwrap().is_absolute());
+        let x = task_xml("S-1-5-21-1", r"C:\A & B\x.exe");
+        assert!(x.contains(r#"<Command>"C:\A &amp; B\x.exe"</Command>"#) && x.contains("<UserId>S-1-5-21-1</UserId>"));
+        // 供手动校验：DESKGLAZE_TASK_XML=路径
+        if let Some(p) = std::env::var_os("DESKGLAZE_TASK_XML") { std::fs::write(p, task_xml(&user_sid().unwrap(), &folder().unwrap().join(EXE).to_string_lossy())).unwrap(); }
+    }
+}

@@ -1,4 +1,5 @@
 //! 窗口枚举、应用识别、图标获取、激活与启动。
+use crate::admin::{self, Op};
 use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -158,24 +159,22 @@ impl Tasks {
 pub fn hw(h: isize) -> HWND { HWND(h as _) }
 
 pub fn activate(h: isize) {
-    let h = hw(h);
+    let w = hw(h);
     unsafe {
-        if IsIconic(h).as_bool() { let _ = ShowWindowAsync(h, SW_RESTORE); }
-        if !SetForegroundWindow(h).as_bool() { SwitchToThisWindow(h, true); }
+        // 管理员窗口不接受普通权限的还原请求，交给助手
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
+        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
     }
 }
-pub fn minimize(h: isize) {
-    // 用 WM_SYSCOMMAND 让应用自己处理，管理员窗口则由系统拒绝
-    unsafe { let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)); }
+/// 用 WM_SYSCOMMAND 让应用自己处理；管理员窗口会被系统拒绝，转交助手
+fn command(h: isize, c: u32, op: Op) {
+    let r = unsafe { PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0)) };
+    if r.is_err_and(|e| e.code() == E_ACCESSDENIED) { admin::send(op, h); }
 }
-pub fn close(h: isize) {
-    unsafe { let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); }
-}
+pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
+pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }
 pub fn zoom(h: isize) {
-    unsafe {
-        let c = if IsZoomed(hw(h)).as_bool() { SC_RESTORE } else { SC_MAXIMIZE };
-        let _ = PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
-    }
+    if unsafe { IsZoomed(hw(h)) }.as_bool() { command(h, SC_RESTORE, Op::Restore) } else { command(h, SC_MAXIMIZE, Op::Max) }
 }
 
 // ---------- 图标与名称 ----------

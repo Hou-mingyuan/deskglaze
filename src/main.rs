@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! DeskGlaze：Windows 11 桌面外壳，用 Dock + 顶栏替代系统任务栏。
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
+mod admin;
 mod app;
 mod bar;
 mod config;
@@ -54,9 +55,11 @@ pub const NOTE_PLUGIN: usize = 10;
 pub const NOTE_PICKED: usize = 11;
 pub const NOTE_MEDIA: usize = 12;
 pub const NOTE_WALL: usize = 13;
+pub const NOTE_ADMIN: usize = 14;
+pub const NOTE_NET: usize = 15;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
-const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
+pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
 
 #[derive(Debug)]
 pub enum Ev {
@@ -198,10 +201,12 @@ fn find_ctl() -> Option<HWND> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(c) = args.first().and_then(|a| admin::entry(a)) { std::process::exit(c); }
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON); return; }
+        Some("--admin-remove") => { admin::remove(); return; }
         Some("--pick") => { helper::pick_file(); return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }

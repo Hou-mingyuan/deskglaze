@@ -410,6 +410,11 @@ impl App {
         r.head("系统");
         r.flip("隐藏系统任务栏", "hide_taskbar");
         r.flip("接管托盘图标", "tray_host");
+        r.switch("允许控制管理员窗口", "最小化、关闭以管理员身份运行的窗口，首次开启需确认一次", self.cfg.admin, Act::Toggle("admin"));
+        if !self.cfg.admin && crate::admin::installed() {
+            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+            r.btns(vec![("移除管理员助手", fg, Act::Launch(me, "--admin-remove".into()))]);
+        }
         r.switch("登录时自动启动", "", sys::autostart(), Act::Toggle("autostart"));
         r.head("快捷键");
         let key = self.cfg.apps_key();

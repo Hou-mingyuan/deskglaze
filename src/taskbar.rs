@@ -33,7 +33,9 @@ fn find(class: PCWSTR) -> Vec<HWND> {
     let sp = shell_pid();
     let mut v = vec![];
     let mut after: Option<HWND> = None;
-    while let Ok(h) = unsafe { FindWindowExW(None, after, class, None) } {
+    // 枚举途中窗口层级可能变化，限制次数以免兜圈
+    for _ in 0..64 {
+        let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { break };
         if h.0.is_null() { break; }
         if sp != 0 && pid_of(h) == sp { v.push(h); }
         after = Some(h);
@@ -115,11 +117,36 @@ fn watch(main: HWND) {
     }
 }
 
+/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
+fn alive(pid: u32, class: PCWSTR) -> bool {
+    let mut after: Option<HWND> = None;
+    for _ in 0..64 {
+        let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { return true };
+        if h.0.is_null() { return true; }
+        if pid_of(h) == pid { return unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0; }
+        after = Some(h);
+    }
+    true
+}
+
 /// 守护进程：等主进程结束（无论正常、崩溃还是被强杀），随后恢复任务栏。
+/// 托盘线程卡死会拖住所有应用，所以连续多次没有回应就结束主进程，把桌面还给系统。
 pub fn watchdog(pid: u32) {
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            WaitForSingleObject(h, INFINITE);
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+            let (mut tray, mut ui) = (0, 0);
+            // 按次数而不是时长判断，睡眠期间不会误计
+            while WaitForSingleObject(h, 10_000) == WAIT_TIMEOUT {
+                tray = if alive(pid, w!("Shell_TrayWnd")) { 0 } else { tray + 1 };
+                ui = if alive(pid, crate::CTL_CLASS) { 0 } else { ui + 1 };
+                if ui == 3 { crate::config::log("界面线程长时间没有回应"); }
+                if tray == 3 {
+                    crate::config::log("托盘线程卡死，结束主进程并恢复系统任务栏");
+                    let _ = TerminateProcess(h, 1);
+                    WaitForSingleObject(h, 5000);
+                    break;
+                }
+            }
             let _ = CloseHandle(h);
         }
     }

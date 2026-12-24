@@ -269,6 +269,23 @@ pub fn net() -> Net {
 unsafe extern "system" fn ip_changed(ctx: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
     let _ = PostMessageW(Some(HWND(ctx as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
 }
+/// 最近一次后台查询的结果
+pub static NET: std::sync::Mutex<Net> = std::sync::Mutex::new(Net::Off);
+/// 睡眠唤醒、断网时网卡查询可能要等驱动，不能放在界面线程。查询期间又有请求则结束后再查一次
+pub fn net_async(ui: HWND) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static WANT: AtomicUsize = AtomicUsize::new(0);
+    if WANT.fetch_add(1, SeqCst) > 0 { return; }
+    let ui = ui.0 as isize;
+    let r = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || loop {
+        let n = WANT.load(SeqCst);
+        let v = net();
+        *NET.lock().unwrap() = v;
+        unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NET), LPARAM(0)); }
+        if WANT.compare_exchange(n, 0, SeqCst, SeqCst).is_ok() { return; }
+    });
+    if r.is_err() { WANT.store(0, SeqCst); }
+}
 pub fn watch_net(ui: HWND) {
     let mut h = HANDLE::default();
     unsafe { let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_changed), Some(ui.0 as _), false, &mut h); }

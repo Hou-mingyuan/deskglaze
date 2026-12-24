@@ -56,6 +56,7 @@
 | ▶️ Start | Double-click `deskglaze.exe` (the system taskbar is hidden) |
 | ⏹️ Quit and restore the taskbar | Leftmost top bar icon → 退出并恢复系统任务栏 (Quit and restore the system taskbar) |
 | 🛟 **Emergency restore** | Double-click `恢复系统任务栏.cmd` (keep it next to the exe), or run `deskglaze.exe --restore` |
+| 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → 系统 (System) |
 | 🔁 Start at login | Turn on 登录时自动启动 in Settings (off by default) |
 
 There is no packaged release yet, so please [build it yourself](#-building) for now.
@@ -119,7 +120,7 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 - With multiple monitors, it only appears on the primary one
 - Notification banners do not support buttons or quick replies; use the system notification center for those
 - Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
-- Windows running as administrator may not be controllable
+- Minimizing, maximizing, restoring and closing windows that run as administrator requires 允许控制管理员窗口 (Allow controlling administrator windows). Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click 移除管理员助手 (Remove administrator helper). Standard (non-administrator) accounts are not supported
 - Explorer keeps running (the desktop and file management need it), so its memory use does not go away
 - The tray, progress bars, jump lists and notification detection rely on undocumented system behavior and may need updates after major Windows releases
 

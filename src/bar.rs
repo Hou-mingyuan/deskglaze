@@ -176,7 +176,8 @@ impl App {
         };
         self.bar.surf.glass((look.0 < crate::config::CLEAR && solid.is_none()).then_some(plate), rad, c.blur);
 
-        let mut tray = tray::ICONS.lock().unwrap();
+        // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
+        let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
         {
             // 图标位图按版本号缓存，旧的丢弃
             let mut m = self.bar.tray.borrow_mut();
@@ -196,7 +197,7 @@ impl App {
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pad = 8.0 + rad * 0.3;
         let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad);
-        for i in tray.iter_mut() { i.rect = RECT::default(); }
+        for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
         let (b, g, plugins) = (&self.bar, &self.g, &self.plugins.list);
@@ -272,7 +273,7 @@ impl App {
             }
         });
         g.ink.set(0);
-        drop(tray);
+        tray::set_rects(&tray);
         self.bar.hits = hits;
         // 动画层跟着内容移动；出现或消失时才需要重新安排
         if self.bar.eq != eq { self.bar.eq = eq; self.anim(); }
