@@ -125,17 +125,6 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 
 </details>
 
-## 🔄 Upgrading from Perfree Dock
-
-<details>
-<summary>DeskGlaze was formerly Perfree Dock and migrates automatically at startup</summary>
-
-- Asks a running old version to exit normally
-- On first launch, copies settings, plugins and lyrics from `%APPDATA%\PerfreeDock\` to the new folder. The old folder is kept; delete it once everything looks right
-- If the old version started at login, the new one takes over
-
-</details>
-
 ## 💖 Acknowledgements
 
 The design draws on publicly shared ideas from MacDock, glassbar, WiMac, AetherShell, ManagedShell and RetroBar. No code was copied from them.

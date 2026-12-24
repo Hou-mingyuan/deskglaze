@@ -122,17 +122,6 @@ cargo build --release
 
 </details>
 
-## 🔄 从 Perfree Dock 升级
-
-<details>
-<summary>DeskGlaze 原名 Perfree Dock，启动时会自动迁移</summary>
-
-- 让正在运行的旧版正常退出
-- 首次启动时，把 `%APPDATA%\PerfreeDock\` 里的配置、插件和歌词复制到新目录；旧目录保留，确认无误后可自行删除
-- 如果旧版开启了开机自启，改为启动新版
-
-</details>
-
 ## 💖 致谢
 
 设计时参考了 MacDock、glassbar、WiMac、AetherShell、ManagedShell、RetroBar 的公开思路，未复制其代码。
