@@ -243,7 +243,8 @@ impl app::App {
         if matches!(self.pop, Some(Popup { kind: Kind::Monitor, .. })) { start(self.ctl, true); }
     }
     /// 采样到了：面板还开着就重绘，否则停止采样
-    pub fn mon_tick(&mut self) {
+    pub fn mon_tick(&mut self) { self.on_pop(|a| a.mon_draw()) }
+    fn mon_draw(&mut self) {
         match self.pop.as_ref().map(|p| p.kind.id()) { Some(10) => self.draw_pop(), Some(2) if self.cfg.ctl_on("stats") => self.draw_pop(), _ => stop() }
     }
 

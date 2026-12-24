@@ -16,6 +16,30 @@ pub enum Cmd { Sync, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+/// 不走系统通知的应用（微信、飞书等自己画弹窗）闪烁图标时，我们代记的一条；aumid 里放程序路径
+static LOCAL: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+const OURS: u32 = 0xF000_0000;
+/// 每个程序只留最新一条
+pub fn local(app: &str, exe: &str) {
+    static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
+    let f = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    let time = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
+    let mut l = LOCAL.lock().unwrap();
+    l.retain(|n| n.aumid != exe);
+    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: "有新消息".into(), body: "点击打开查看".into(), time });
+    drop(l);
+    send(Cmd::Sync);
+}
+/// 有没有替这个程序记着新消息：Dock 图标上亮红点
+pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|n| n.aumid.eq_ignore_ascii_case(exe)) }
+/// 主人已经切到这个程序：代记的那条不用留了
+pub fn seen(exe: &str) {
+    let mut l = LOCAL.lock().unwrap();
+    let k = l.len();
+    l.retain(|n| !n.aumid.eq_ignore_ascii_case(exe));
+    if l.len() != k { drop(l); send(Cmd::Sync); }
+}
+
 static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
 
@@ -60,6 +84,9 @@ fn read(n: &UserNotification) -> Option<Note> {
     Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
 }
 
+/// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
+pub fn target(aumid: &str) -> String { if aumid.contains(":\\") { aumid.into() } else { format!("shell:AppsFolder\\{aumid}") } }
+
 pub fn start(ui: HWND) {
     let (tx, rx) = channel();
     if TX.set(Mutex::new(tx)).is_err() { return; }
@@ -86,11 +113,12 @@ pub fn start(ui: HWND) {
                         _ => LIST.lock().unwrap().iter().map(|n| n.id).collect(),
                     };
                     gone.extend(&ids);
+                    LOCAL.lock().unwrap().retain(|n| !gone.contains(&n.id));
                     // 界面先更新，不等系统
                     LIST.lock().unwrap().retain(|n| !gone.contains(&n.id));
                     tell();
                     // 逐条移除：ClearNotifications 对非商店程序不可靠
-                    let bad: Vec<_> = ids.iter().filter_map(|id| l.RemoveNotification(*id).err()).collect();
+                    let bad: Vec<_> = ids.iter().filter(|id| **id < OURS).filter_map(|id| l.RemoveNotification(*id).err()).collect();
                     if let Some(e) = bad.first() { crate::config::log(&format!("{} 条通知未能从系统中移除: {e}", bad.len())); }
                 }
                 _ => {}
@@ -100,6 +128,7 @@ pub fn start(ui: HWND) {
             if ok {
                 if let Ok(v) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                     let mut all: Vec<Note> = v.into_iter().filter_map(|n| read(&n)).collect();
+                    all.extend(LOCAL.lock().unwrap().iter().cloned());
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
@@ -112,7 +141,7 @@ pub fn start(ui: HWND) {
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
-                LIST.lock().unwrap().clear();
+                *LIST.lock().unwrap() = LOCAL.lock().unwrap().clone();
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }

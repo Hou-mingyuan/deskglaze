@@ -30,7 +30,9 @@ mod sys;
 mod taskbar;
 mod tile;
 mod store;
+mod update;
 mod user;
+mod view;
 mod wall;
 mod weather;
 mod tasks;
@@ -75,6 +77,7 @@ pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
+pub const NOTE_UPDATE: usize = 40;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -258,6 +261,7 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
+        Some("--after-update") => { update::finish(&args[1..]); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--pick") => { helper::pick_file(); return; }
         #[cfg(feature = "shot")]
@@ -288,6 +292,11 @@ fn main() {
     }
 }
 
+/// 从不显示的窗口：收系统消息，或者登记屏幕边缘占位
+pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
+    unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None) }
+}
+
 unsafe fn run() -> windows::core::Result<()> {
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
@@ -298,9 +307,8 @@ unsafe fn run() -> windows::core::Result<()> {
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
     unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
-    let mk = |name: PCWSTR| CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None);
-    let ctl = mk(w!("main"))?;
-    let (top, bot) = (mk(w!("top"))?, mk(w!("bottom"))?);
+    let ctl = ctl_window(w!("main"))?;
+    let (top, bot) = (ctl_window(w!("top"))?, ctl_window(w!("bottom"))?);
     MSGS.with(|m| *m.borrow_mut() = (RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));
 
     let _ = APP_CTL.set(ctl.0 as isize);

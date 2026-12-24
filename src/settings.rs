@@ -16,6 +16,7 @@ const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
 const TABS: [(&str, u32, u32); 10] = [("风格", 0xE790, 0xBF5AF2), ("布局", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("面板", 0xE71D, 0xFF9F0A), ("图标", 0xEB9F, 0xFF375F), ("控制中心", 0xE9E9, 0x64748B), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
+pub const SYS: usize = 8;
 pub const PLUG: usize = 9;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm", "yyyy-MM-dd HH:mm", "M/d ddd tth:mm"];
@@ -650,10 +651,32 @@ impl App {
         r.pick("位置", "toast_pos", &["右上", "中上", "左上", "右下"]);
         r.slide("停留时间", "toast_secs", |v| format!("{v:.0} 秒"));
         if !notify::allowed() { r.note("还需要在 Windows 隐私设置中授权，未授权时使用系统通知"); }
+        r.head("聊天软件");
+        r.switch("图标闪烁时提醒有新消息", "微信、飞书等不发系统通知的应用，会弹横幅并记入通知中心，但看不到内容", self.cfg.tray_notes, Act::Toggle("tray_notes"));
         r.note("点顶栏的铃铛打开通知中心；没看到铃铛时，在「顶栏 → 模块位置」中打开");
     }
 
+    /// 多显示器：每块屏各自开关顶栏、Dock
+    fn sec_screens(&self, r: &mut Rows) {
+        let all = crate::view::displays();
+        if all.len() < 2 { return; }
+        r.head("显示器");
+        let c = &self.cfg;
+        for (n, i) in all.iter().enumerate() {
+            let t = format!("显示器 {}（{}{}×{}）", n + 1, if i.primary { "主屏 " } else { "" }, i.rect.right - i.rect.left, i.rect.bottom - i.rect.top);
+            let (b, d) = c.on_screen(&i.id);
+            r.switch(&format!("{t}显示顶栏"), "", c.bar && b, Act::Screen(i.id.clone(), false));
+            r.switch(&format!("{t}显示 Dock"), "", c.dock && d, Act::Screen(i.id.clone(), true));
+        }
+        let names: Vec<String> = std::iter::once("跟随主屏".to_string()).chain((1..=all.len()).map(|n| format!("显示器 {n}"))).collect();
+        let cur = if c.home.is_empty() { Some(0) } else { all.iter().position(|i| i.id == c.home).map(|i| i + 1) };
+        r.seg("托盘、灵动岛和通知", Rows::L, &names.iter().map(String::as_str).collect::<Vec<_>>(), cur, |k| Act::Home(k.checked_sub(1).map(|k| all[k].id.clone()).unwrap_or_default()));
+        r.switch("只显示本屏的窗口", "关闭后，每块屏的 Dock 和任务图标都列出全部窗口", c.wins_here, Act::Toggle("wins_here"));
+        r.note("某块屏既没有 Dock 也没有任务图标时，那里的窗口会列在别的屏上");
+    }
+
     fn tab_sys(&self, r: &mut Rows) {
+        self.sec_update(r);
         r.head("系统");
         r.flip("隐藏系统任务栏", "hide_taskbar");
         r.flip("接管托盘图标", "tray_host");
@@ -667,9 +690,10 @@ impl App {
         r.switch("神奇效果", "打开、关闭、最小化、还原窗口时，从 Dock 图标展开或收进去", self.cfg.genie, Act::Toggle("genie"));
         r.switch("拖动窗口时晃动", "窗口像果冻一样跟着鼠标摆动", self.cfg.wobble, Act::Toggle("wobble"));
         r.slide("动画快慢", "speed", |v| format!("{v:.1}x"));
+        self.sec_screens(r);
         r.head("触发角");
         for (t, k) in [("左上角", "hot_a"), ("右上角", "hot_b"), ("左下角", "hot_c"), ("右下角", "hot_d")] { r.cycle(t, k, &crate::app::CORNERS); }
-        r.note("鼠标停在主屏幕角落约 0.2 秒后触发；全屏或按着鼠标时不触发");
+        r.note("鼠标停在屏幕角落约 0.2 秒后触发；全屏或按着鼠标时不触发");
         r.head("快捷键");
         let key = self.cfg.apps_key();
         r.seg("打开应用列表", CX + 140.0, &APP_KEYS.map(|k| k.0), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
@@ -681,6 +705,19 @@ impl App {
         r.btns(vec![("编辑配置文件", fg, Act::Launch("notepad.exe".into(), format!("\"{ini}\""))), ("重新载入", fg, Act::Reload)]);
         r.btns(vec![("退出并恢复系统任务栏", red, Act::Quit)]);
         r.note(&format!("当前占用私有内存 {} MB", crate::plugin::private_bytes() >> 20));
+    }
+
+    /// 在线更新，见 update.rs
+    fn sec_update(&self, r: &mut Rows) {
+        let u = crate::update::UP.lock().unwrap();
+        let (state, btns, news) = u.view();
+        let (fg, hot) = (r.g.fg(), r.g.accent);
+        r.head("更新");
+        r.switch("自动检查更新", "每天查一次 GitHub 上的新版本，点了才会下载和安装", self.cfg.update, Act::Toggle("update"));
+        r.end();
+        for t in &state { r.note(t); }
+        r.btns(btns.iter().map(|b| (b.0.as_str(), if b.1 { hot } else { fg }, b.2.clone())).collect());
+        for t in news { r.note(&format!("· {t}")); }
     }
 
     fn tab_plug(&self, r: &mut Rows) {
@@ -856,14 +893,14 @@ impl App {
         r.note("标着「会运行脚本」的插件拥有和你一样的权限，请先确认信任作者");
     }
     fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force); }
-    fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
+    pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
     /// 插件文件有增减：重新扫描并刷新各处
     pub fn plug_reload(&mut self, force: bool) {
         let c = self.cfg.clone();
         self.plugins.load(&c, force);
         self.sync_dock();
         self.plug_sync();
-        self.draw_bar();
+        self.draw_bars();
     }
 
     // ---------- 窗口 ----------
@@ -879,6 +916,8 @@ impl App {
 
     /// 打开、还原或切到前台
     pub fn open_prefs(&mut self) {
+        // 设置窗口只在主位的屏上
+        if self.away() { return self.home(|a| a.open_prefs()); }
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
@@ -906,6 +945,7 @@ impl App {
     }
     /// Dock 上的设置图标：前台时最小化，否则打开
     pub fn prefs_click(&mut self) {
+        if self.away() { return self.home(|a| a.prefs_click()); }
         let front = unsafe { GetForegroundWindow() };
         match &mut self.prefs {
             Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => { p.min = true; p.surf.show(false); self.dock.dirty = true; }
@@ -1040,6 +1080,8 @@ impl App {
                 let at = |c: &Config, x: u8| c.control.iter().position(|y| *y == x);
                 if let (Some(a), Some(b)) = (at(&self.cfg, i), to.and_then(|t| at(&self.cfg, t))) { self.cfg.control.swap(a, b); }
             }
+            Act::Screen(id, dock) => { let all: Vec<String> = crate::view::displays().into_iter().map(|i| i.id).collect(); self.cfg.flip_screen(&id, dock, &all); }
+            Act::Home(id) => self.cfg.home = id,
             Act::CtlReset => self.cfg.ctl_reset(),
             Act::Layout(usize::MAX) => if let Some(u) = self.undo.take() { self.cfg = u; },
             Act::Layout(i) => { if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
@@ -1052,6 +1094,8 @@ impl App {
                 let Ok(s) = std::fs::read_to_string(slot(i)) else { return };
                 if self.undo.is_none() { self.undo = Some(old.clone()); }
                 self.cfg = Config::parse(&s);
+                // 显示器的安排跟着电脑走，不跟方案走
+                (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
             }
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }

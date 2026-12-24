@@ -35,6 +35,7 @@
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
 | 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
+| 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
 
@@ -48,10 +49,12 @@
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
 - 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; each tray icon can stay visible or go into the overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills
 - 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
+- ⬇️ **Online updates**: asks GitHub for a new version once a day and tells you; nothing is downloaded or installed until you click. Falls back to mirrors when GitHub is unreachable, checks the SHA-256, and restores the old version if the new one does not start. Turn it off in Settings → 系统 (System) → 更新 (Updates)
+- 🖥️ **Multiple monitors**: every screen gets its own top bar and Dock, each with its own switch; a Dock lists only the windows on its screen by default; scaling, wallpaper and full screen are handled per screen. See Settings → 系统 (System) → 显示器 (Displays)
 - 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
 - 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order
 - 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → 插件 → 在线安装); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
-- 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app). Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
+- 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app); apps that send no system notifications, such as WeChat and Feishu, still get a "new message" alert when their icon blinks. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
 
 ## 🚀 Usage
@@ -64,7 +67,7 @@
 | 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → 系统 (System) |
 | 🔁 Start at login | Turn on 登录时自动启动 in Settings (off by default) |
 
-Download `DeskGlaze-…-x64.zip` from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
+Download `DeskGlaze-…-x64.zip` (`arm64` for PCs with an ARM processor) from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
 
 ## 🧩 Plugins
 
@@ -103,6 +106,9 @@ Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 - [x] Bottom Dock + top bar
 - [x] Plugin system
 - [x] Layout presets: classic taskbar, side Dock and more
+- [x] Multiple monitors
+- [x] Online updates
+- [x] ARM64 builds
 - [ ] **More modules**: Windows terminal, title bars, close buttons and more, as separate optional modules
 
 ## 🔨 Building
@@ -127,7 +133,8 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 - Real liquid glass uses noticeably more memory (in one comparison, about 90 MB → 135–151 MB)
 - Whether the island's progress bar can be dragged depends on the player: QQ Music does not let the system seek, so there it is display only
 - The island's weather goes online only after you enter a city; the city name and its coordinates are sent to Open-Meteo
-- With multiple monitors, it only appears on the primary one
+- With multiple monitors, tray icons, the dynamic island, notification banners and the settings window appear on one screen only (you choose which): apps can look up just one position for a tray icon
+- Desktop WeChat, Feishu and similar apps draw their own popups instead of sending system notifications: when their icon blinks, the notification center can only record "new message" without the content, and their own popups still appear
 - Notification banners do not support buttons or quick replies; use the system notification center for those
 - The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation
 - Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus

@@ -86,7 +86,7 @@ fn parse(s: &str) -> Option<Index> {
     (plain(&tag) && v.iter().all(ok)).then_some(Index { tag, time, list: v })
 }
 
-fn sha(b: &[u8]) -> String {
+pub fn sha(b: &[u8]) -> String {
     use windows::Win32::Security::Cryptography::*;
     let mut o = [0u8; 32];
     if unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut o) }.is_err() { return String::new(); }
@@ -121,8 +121,19 @@ fn urls(src: usize, own: &str, tag: &str, p: &str) -> Vec<String> {
         _ => vec![j, g.clone(), format!("{}{g}", FAST[0]), format!("{}{g}", FAST[1])],
     }
 }
+/// 可以拼在 GitHub 文件地址前面的加速站，选中的在最前；选了 GitHub 就不用。给主程序的更新用
+pub fn mirrors(src: usize, own: &str) -> Vec<String> {
+    match src {
+        1 => vec![],
+        3 | 4 => vec![FAST[src - 3].into(), FAST[4 - src].into()],
+        5 => custom(own).into_iter().collect(),
+        _ => FAST.map(String::from).to_vec(),
+    }
+}
 /// 返回内容和它来自第几个地址
-fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
+fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7, "application/vnd.github.raw", good) }
+/// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
+pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
     let mut bad = false;
     for (i, u) in v.iter().enumerate() {
         // 自检：模拟连不上某些地址
@@ -130,7 +141,7 @@ fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<
         if std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
         let _ = std::fs::remove_file(dir.join("download"));
         // 只允许 https，跳转后也一样
-        let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time 7 --max-filesize {BIG} -H \"Accept: application/vnd.github.raw\" -o download \"{u}\""), dir, 20, 64);
+        let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
         if r.is_err() { continue; }
         match std::fs::read(dir.join("download")) { Ok(b) if good(&b) => { let _ = std::fs::remove_file(dir.join("download")); return Ok((b, i)); } _ => bad = true }
     }

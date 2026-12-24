@@ -254,7 +254,7 @@ impl App {
             }
             4 => (k, format!("CPU {}%", load.0), load.0 as f32),
             5 => (k, format!("内存 {}%", load.1), load.1 as f32),
-            6 => { let (p, ac) = self.bar.battery?; (k, format!("{p}%"), p as f32 + if ac { 1000.0 } else { 0.0 }) }
+            6 => { let (p, ac) = self.st.battery?; (k, format!("{p}%"), p as f32 + if ac { 1000.0 } else { 0.0 }) }
             _ => return None,
         })).collect()
     }
@@ -273,7 +273,7 @@ impl App {
         let k = want.filter(|a| v.contains(a)).unwrap_or(v[0]);
         (k, all.into_iter().filter(|a| *a != k && *a != A::Tools).take(2).collect())
     }
-    fn isle_h(&self) -> f32 { if self.cfg.bar && !self.cfg.low() { if self.notch() { self.cfg.bar_gap + self.cfg.bar_h } else { (self.cfg.bar_h - 2.0).max(26.0) } } else { 32.0 } }
+    fn isle_h(&self) -> f32 { if self.cfg.bar_on() && !self.cfg.low() { if self.notch() { self.cfg.bar_gap + self.cfg.bar_h } else { (self.cfg.bar_h - 2.0).max(26.0) } } else { 32.0 } }
     /// 贴住屏幕上沿的刘海；否则是悬浮的胶囊
     fn notch(&self) -> bool { self.isle_opt("shape") == 0 }
     /// 收起时的 (宽, 高)；没有内容返回 None
@@ -306,7 +306,7 @@ impl App {
     }
     /// 顶栏要让出的宽度
     pub fn island_gap(&self) -> f32 {
-        if self.cfg.low() || self.isle_quiet() || !self.island.as_ref().is_some_and(|i| i.visible()) { return 0.0; }
+        if self.away() || self.cfg.low() || self.isle_quiet() || !self.island.as_ref().is_some_and(|i| i.visible()) { return 0.0; }
         let n = if self.island.as_ref().is_some_and(|i| i.flash.is_some()) { 0 } else { self.stage().1.len() };
         self.island_compact().map(|c| c.0 + if self.notch() { 28.0 } else { 16.0 } + n as f32 * 2.0 * (self.isle_h() + 6.0)).unwrap_or(0.0)
     }
@@ -329,6 +329,7 @@ impl App {
 
     /// 按启用的插件创建 / 销毁
     pub fn island_sync(&mut self) {
+        if self.away() { return self.home(|a| a.island_sync()); }
         let want = self.plugins.at(Place::Island).next().is_some();
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 复制链接时提示：只在打开时监听剪贴板
@@ -344,6 +345,7 @@ impl App {
 
     /// 内容变化后重新计算目标尺寸并重绘
     pub fn island_update(&mut self) {
+        if self.away() { return self.home(|a| a.island_update()); }
         let c = self.island_compact();
         let was = self.island_gap();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(self.stage().0), self.feat("bounce"));
@@ -362,6 +364,7 @@ impl App {
         if self.island_gap() != was { self.draw_bar(); }
     }
     pub fn island_flash(&mut self, f: Flash) {
+        if self.away() { return self.home(|a| a.island_flash(f)); }
         let on = match &f { Flash::Volume(..) => self.feat("volume"), Flash::Power(..) => self.feat("power"), _ => true };
         let secs = match &f { Flash::Msg(_, _, _, s, go) => if go.is_some() || !s.is_empty() { self.cfg.toast_secs } else { 2.6 }, _ => 1.6 };
         let Some(i) = &mut self.island else { return };
@@ -417,7 +420,7 @@ impl App {
         }
     }
     pub fn isle_battery(&mut self) {
-        let Some((p, ac)) = self.bar.battery else { return };
+        let Some((p, ac)) = self.st.battery else { return };
         if ac || p > 25 { self.isle.low = false; }
         else if p <= 20 && !self.isle.low && self.feat("low") { self.isle.low = true; self.say(0xE850, RED, "电量不足", &format!("还剩 {p}%，请连接电源")); }
     }
@@ -545,6 +548,7 @@ impl App {
     // ---------- 绘制 ----------
 
     pub fn island_draw(&mut self) {
+        if self.away() { return self.home(|a| a.island_draw()); }
         let full = self.full;
         let level = self.level;
         let t = self.born.elapsed().as_secs_f32();
@@ -554,7 +558,7 @@ impl App {
         let (act, rest) = self.stage();
         let rest = if line { vec![] } else { rest };
         let (pages, hh, style, rows) = (self.pages(), self.isle_h(), self.isle_opt("look"), self.isle_opt("lines") as usize);
-        let (dnd, muted, dark, bat) = (self.cfg.dnd, self.bar.vol.is_some_and(|v| v.1), self.g.dark, self.bar.battery);
+        let (dnd, muted, dark, bat) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery);
         // 文件图标：读好之前先画通用图标
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("file:{f}"), f, 0, 64)).collect() } else { vec![] };
         let (g, s, st, plugins) = (&self.g, self.scale, &self.isle, &self.plugins.list);
@@ -567,7 +571,7 @@ impl App {
         // 动画途中画布大小固定，避免每帧重建位图；稳定后缩到刚好
         let bub = if i.flash.is_none() && !i.open { rest.len() as f32 * (hh + 6.0) } else { 0.0 };
         let (cw, ch) = if i.moving() { i.canvas } else { i.cur };
-        let top_bar = self.cfg.bar && !self.cfg.low();
+        let top_bar = self.cfg.bar_on() && !self.cfg.low();
         if line && !i.moving() {
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
             let (zw, zh) = (cw * 2.0, if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 });
@@ -596,7 +600,7 @@ impl App {
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
         let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0);
-        let top = self.cfg.bar && !self.cfg.low();
+        let top = self.cfg.bar_on() && !self.cfg.low();
         let y = if notch { 0.0 } else if top { self.cfg.bar_gap + (self.cfg.bar_h - compact.map(|_| hh).unwrap_or(28.0)) / 2.0 } else { 6.0 };
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
         i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + if notch { 0 } else { (y * s).round() as i32 - (2.0 * s) as i32 }, pw, ph);

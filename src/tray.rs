@@ -39,6 +39,10 @@ pub struct Icon {
     pub rev: u64,
     pub exe: String,
     pub rect: RECT,
+    /// 图像被应用清空了（闪烁时的「灭」）
+    pub blank: bool,
+    /// 最近一次「灭」的时间和连续次数
+    pub blink: Option<(Instant, u32)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -61,7 +65,7 @@ static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect, blank: i.blank, blink: i.blink,
     }).collect()
 }
 /// 写回绘制后的位置
@@ -242,6 +246,15 @@ pub fn pick(promoted: &[bool], max: usize) -> (Vec<usize>, bool) {
 /// 顶栏在屏幕上的位置和贴着的边，应用问「任务栏在哪」时用它回答；没有顶栏时为空
 pub static BAR: Mutex<Option<(RECT, u32)>> = Mutex::new(None);
 
+/// 图标开始闪烁的程序，由界面线程取走
+pub static ALERT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 又「灭」了一次。短时间内连着两次才算闪烁，一轮闪烁只报一次
+fn blink(b: &mut Option<(Instant, u32)>, now: Instant) -> bool {
+    let n = match *b { Some((t, n)) if now.duration_since(t) < Duration::from_secs(3) => n + 1, _ => 1 };
+    *b = Some((now, n));
+    n == 2
+}
+
 /// 收下图标消息；返回我们这里是否办成了
 fn record(d: &TrayData) -> bool {
     let n = &d.nid;
@@ -260,15 +273,19 @@ fn record(d: &TrayData) -> bool {
     match d.msg {
         0 | 1 => {
             let k = l.iter().position(same).unwrap_or_else(|| {
-                l.push(Icon { hwnd, uid, guid, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: top, px: None, rev: 0, exe, rect: RECT::default() });
+                l.push(Icon { hwnd, uid, guid, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: top, px: None, rev: 0, exe, rect: RECT::default(), blank: false, blink: None });
                 l.len() - 1
             });
             let i = &mut l[k];
             i.hwnd = hwnd;
+            let lit = !i.hidden && !i.blank;
             if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
             if n.flags & 2 != 0 {
                 // 必须立即拷贝像素，应用返回后可能销毁句柄
-                if let Some(p) = crate::gfx::hicon_pixels(HICON(n.hicon as i32 as isize as _)) {
+                // 图标句柄为空是要求清空：微信这类应用靠「有图、没图」来回切换来闪烁
+                let px = if n.hicon == 0 { (i.rev != 0).then(|| (16, vec![0; 16 * 16 * 4])) } else { crate::gfx::hicon_pixels(HICON(n.hicon as i32 as isize as _)) };
+                if let Some(p) = px {
+                    i.blank = p.1.iter().all(|b| *b == 0);
                     if i.px.as_ref() != Some(&p) {
                         i.px = Some(p);
                         i.rev = REV.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +294,7 @@ fn record(d: &TrayData) -> bool {
             }
             if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
             if n.flags & 8 != 0 && n.state_mask & 1 != 0 { i.hidden = n.state & 1 != 0; }
+            if lit && i.rev != 0 && (i.hidden || i.blank) && blink(&mut i.blink, Instant::now()) { ALERT.lock().unwrap().push(i.exe.clone()); }
         }
         2 => l.retain(|i| !same(i)),
         4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
@@ -461,6 +479,8 @@ fn tell(i: &Icon, v: &[u32], x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 用到全局图标表的测试不能同时跑
+    static ONE: Mutex<()> = Mutex::new(());
     #[test]
     fn gate() {
         let (t, s) = (Instant::now(), Duration::from_secs(1));
@@ -472,6 +492,34 @@ mod tests {
         // 到期后放行一条试探，成功则要求重新登记，且只要求一次
         assert!(g.open(t + PAUSE) && g.done(true, t + PAUSE));
         assert!(g.open(t + PAUSE) && !g.done(true, t + PAUSE));
+    }
+    #[test]
+    fn blinking() {
+        let _one = ONE.lock().unwrap();
+        // 像微信那样在「有图」和「空」之间来回换
+        let hw = unsafe { GetDesktopWindow() }.0 as isize;
+        let on = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize as u32;
+        let send = |hicon: u32| {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.msg, d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.hicon) = (1, hw as u32, 77, 2, hicon);
+            record(&d);
+            ICONS.lock().unwrap().iter().find(|i| i.uid == 77).map(|i| (i.blank, i.rev)).unwrap()
+        };
+        // 还没给过图像就发空的，不算
+        assert_eq!(send(0), (false, 0));
+        let a = send(on);
+        assert!(!a.0 && a.1 > 0);
+        let b = send(0);
+        assert!(b.0 && b.1 > a.1 && ALERT.lock().unwrap().is_empty());
+        assert!(!send(on).0 && send(0).0);
+        assert_eq!(ALERT.lock().unwrap().len(), 1);
+        // 继续闪不重复报
+        send(on); send(0);
+        assert_eq!(ALERT.lock().unwrap().len(), 1);
+        // 隔很久才变一次的不是闪烁
+        let (t, mut s) = (Instant::now(), None);
+        assert!(!blink(&mut s, t) && !blink(&mut s, t + Duration::from_secs(9)) && blink(&mut s, t + Duration::from_secs(10)));
+        ICONS.lock().unwrap().retain(|i| i.uid != 77);
     }
     #[test]
     fn clicks() {
@@ -504,8 +552,9 @@ mod tests {
     }
     #[test]
     fn cached_icon_stays_shown() {
+        let _one = ONE.lock().unwrap();
         let icon = |uid, rev, px| Icon { hwnd: 1, uid, guid: None, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: false,
-            px, rev, exe: "c:\\a.exe".into(), rect: RECT::default() };
+            px, rev, exe: "c:\\a.exe".into(), rect: RECT::default(), blank: false, blink: None };
         *ICONS.lock().unwrap() = vec![icon(1, 7, Some((1, vec![0; 4]))), icon(2, 0, None)];
         // 位图已缓存时快照不带像素，图标仍要显示；从没收到过图像的不显示
         let v = snap(|_| true);

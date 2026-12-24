@@ -159,13 +159,15 @@ pub fn watchdog(pid: u32) {
     }
 }
 
+/// 守护进程的编号，更新后重启时要等它退出
+pub static GUARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub fn spawn_watchdog() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.load(std::sync::atomic::Ordering::Relaxed) { return true; }
     use std::os::windows::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return false };
     let mk = |flags: u32| {
-        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).creation_flags(flags).spawn().is_ok()
+        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).creation_flags(flags).spawn().map(|c| GUARD.store(c.id(), std::sync::atomic::Ordering::Relaxed)).is_ok()
     };
     // 尽量脱离所在作业，避免与主进程一起被结束；不允许时退回普通启动
     let ok = mk(0x0100_0008) || mk(0x0000_0008);

@@ -46,9 +46,9 @@ pub const SOLID: u8 = 3;
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32 }
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -68,10 +68,10 @@ macro_rules! opts {
 
 opts! {
     flag {
-        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
+        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -132,14 +132,17 @@ impl Opts {
     pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR || [self.panel_style, self.apps_style].iter().any(|s| (1..=2).contains(s)) }
     /// 有没有任何地方用液态玻璃
     pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || self.panel_style == LIQUID + 1 || self.apps_style == LIQUID + 1 }
+    /// 正在处理的这块屏上有没有顶栏 / Dock
+    pub fn bar_on(&self) -> bool { self.bar && !self.no_bar }
+    pub fn dock_on(&self) -> bool { self.dock && !self.no_dock }
     /// 顶栏占用的总高度
-    pub fn bar_total(&self) -> f32 { if self.bar { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
+    pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
-    pub fn dodge(&self) -> bool { self.dock && self.autohide && self.hide_when > 0 }
+    pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
     /// 任务栏按窗口显示带标题的按钮
     pub fn listing(&self) -> bool { self.task_names }
     /// 顶栏放在屏幕底边（任务栏样式）
-    pub fn low(&self) -> bool { self.bar && self.bar_pos == 1 }
+    pub fn low(&self) -> bool { self.bar_on() && self.bar_pos == 1 }
     /// 屏幕顶边 / 底边被顶栏占用的高度
     pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
     pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
@@ -169,6 +172,9 @@ pub struct Config {
     pub control: Vec<u8>,
     /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
     pub icons: Vec<(String, String)>,
+    /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
+    pub screens: Vec<(String, bool, bool)>,
+    pub home: String,
     pub first_run: bool,
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
@@ -200,7 +206,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
         }
     }
 }
@@ -258,6 +264,8 @@ impl Config {
                 }
                 "control2" => c.control = ctls(v),
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
+                "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
+                "home" => c.home = v.into(),
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
                     let mut p = v.splitn(4, '|').map(|s| s.to_string());
@@ -290,6 +298,8 @@ impl Config {
         for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
         s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
+        for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
+        if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
@@ -311,7 +321,8 @@ impl Config {
     pub fn put(&mut self, id: &str, k: &str, v: String) {
         match self.sets.iter_mut().find(|s| s.0 == id && s.1 == k) { Some(s) => s.2 = v, None => self.sets.push((id.into(), k.into(), v)) }
     }
-    pub fn has(&self, m: &str) -> bool { self.bar && self.zones.iter().flatten().any(|i| MODS[*i as usize].0 == m) }
+    pub fn has(&self, m: &str) -> bool { self.bar_on() && self.in_zones(m) }
+    pub fn in_zones(&self, m: &str) -> bool { self.zones.iter().flatten().any(|i| MODS[*i as usize].0 == m) }
     /// 模块所在区域：0 左 1 中 2 右 3 隐藏
     pub fn zone_of(&self, m: u8) -> usize { self.zones.iter().position(|z| z.contains(&m)).unwrap_or(3) }
     pub fn place(&mut self, m: u8, to: usize) {

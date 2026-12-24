@@ -25,6 +25,8 @@ pub struct Win {
     pub exe: String,
     pub aumid: String,
     pub title: String,
+    /// 所在的显示器
+    pub mon: isize,
 }
 
 pub fn exe_of(pid: u32) -> Option<String> {
@@ -147,7 +149,7 @@ impl Tasks {
             let (_, exe, aumid) = self.cache[&id].clone();
             let title = title_of(h);
             if title.is_empty() && exe.is_empty() { continue; }
-            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title });
+            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title, mon: crate::view::mon_of(id) });
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
         // Z 序会变，按句柄排序保证稳定

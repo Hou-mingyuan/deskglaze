@@ -15,15 +15,14 @@ pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), M
 /// 正按着的任务按钮或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
 
+/// 系统状态，所有屏的顶栏共用
+pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String }
+impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new() } } }
+
 pub struct Bar {
     pub surf: Surface,
     pub hits: Vec<(R, Hit)>,
     pub hover: Option<Hit>,
-    pub net: sys::Net,
-    pub battery: Option<(u8, bool)>,
-    pub desks: (usize, usize),
-    pub vol: Option<(f32, bool)>,
-    pub ime: String,
     /// 音乐动画的位置
     pub eq: Option<R>,
     /// 前台窗口最大化时的变色方式与颜色
@@ -42,8 +41,7 @@ pub struct Bar {
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, net: sys::Net::Off, battery: None, desks: (1, 0),
-            vol: None, ime: String::new(), eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -113,7 +111,7 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32) -> [(f32, usize, usize); 3] {
 
 impl App {
     fn pieces(&self, m: &str, tray: &[tray::Icon]) -> Vec<Piece> {
-        let (g, b, c) = (&self.g, &self.bar, &self.cfg);
+        let (g, st, c) = (&self.g, &self.st, &self.cfg);
         let f = c.bar_font;
         let text = |s: String, bold: bool, max: f32, hit: Hit| { let bold = bold || c.bar_bold; Piece { w: g.width(&s, f, bold).min(max) + 21.0, hit, d: D::Text(s, bold, Al::L) } };
         match m {
@@ -134,19 +132,21 @@ impl App {
                 let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
                 let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
-                Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
+                Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
             }).collect(),
+            // 应用只能查到一个图标位置，托盘只放在主位
+            "tray" if self.away() => vec![],
             "tray" => {
                 let (show, rest) = c.tray_split(tray);
                 let mut v: Vec<Piece> = show.iter().rev().map(|&k| { let i = &tray[k]; Piece { w: c.bar_icon + 12.0, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
                 if !rest.is_empty() { v.insert(0, Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) }); }
                 v
             }
-            "desks" if b.desks.0 > 1 => vec![Piece { w: b.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
-            "ime" if !b.ime.is_empty() => vec![Piece { w: g.width(&b.ime, f - 1.0, true).max(12.0) + 16.0, hit: Hit::Ime, d: D::Text(b.ime.clone(), true, Al::C) }],
+            "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
+            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f - 1.0, true).max(12.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
-                let bat = b.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
+                let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
                 if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
             }
             "notif" => vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Bell, d: D::Bell(notify::LIST.lock().unwrap().len()) }],
@@ -185,9 +185,9 @@ impl App {
 
     pub fn draw_bar(&mut self) {
         if self.full { return; }
-        if !self.cfg.bar {
+        if !self.cfg.bar_on() {
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
-            *tray::BAR.lock().unwrap() = None;
+            if !self.away() { *tray::BAR.lock().unwrap() = None; }
             self.bar.hits.clear();
             self.bar.eq = None;
             return;
@@ -239,13 +239,14 @@ impl App {
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
+        let away = self.away();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pad = 8.0 + rad * 0.3;
         let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad);
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
-        let (b, g, plugins) = (&self.bar, &self.g, &self.plugins.list);
+        let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
@@ -341,8 +342,8 @@ impl App {
                         D::Text(s, bold, Al::C) => g.text(s, r, f - 1.0, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
                         D::Glyph(k) => g.glyph(*k, r, 10.0, fg),
-                        D::Desks => for i in 0..b.desks.0.min(9) {
-                            let on = i == b.desks.1;
+                        D::Desks => for i in 0..st.desks.0.min(9) {
+                            let on = i == st.desks.1;
                             g.circle(x + 11.5 + i as f32 * 11.0, mid, if on { 3.6 } else { 2.6 }, if on { fg } else { g.fg2() });
                         },
                         D::Tray(i) => {
@@ -357,8 +358,8 @@ impl App {
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
                             let mut x = x + 7.0;
                             if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
-                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
-                            if plugins[*i].anim && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
+                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
+                            if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
                         }
                         D::Bell(n) => {
                             match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
@@ -366,7 +367,7 @@ impl App {
                         }
                         D::Status => {
                             let mut k = x + 3.0;
-                            if let Some((p, ac)) = b.battery.filter(|_| c.st_battery) {
+                            if let Some((p, ac)) = st.battery.filter(|_| c.st_battery) {
                                 if c.st_percent {
                                     let t = format!("{p}%");
                                     let w = g.width(&t, f - 1.0, false);
@@ -376,7 +377,7 @@ impl App {
                                 battery(g, k + 6.0, mid, p, ac);
                                 k += 40.0;
                             }
-                            for (on, gl) in [(c.st_net, wifi_glyph(b.net)), (c.st_volume, vol_glyph(b.vol)), (c.st_control, 0xE9E9)] {
+                            for (on, gl) in [(c.st_net, wifi_glyph(st.net)), (c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
                                 if !on { continue; }
                                 if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
                                 k += c.bar_icon + 11.0;
@@ -390,12 +391,14 @@ impl App {
             }
         });
         g.ink.set(0);
-        tray::set_rects(&tray);
-        *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
+        if !away {
+            tray::set_rects(&tray);
+            *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
+        }
         self.bar.hits = hits;
-        if was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
+        if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
         // 动画层跟着内容移动；出现或消失时才需要重新安排
-        if self.bar.eq != eq { self.bar.eq = eq; self.anim(); }
+        if !away && self.bar.eq != eq { self.bar.eq = eq; self.anim(); }
     }
 
     pub fn bar_hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -455,7 +458,7 @@ impl App {
             (Some(a @ Hit::Task(_)), Some(b @ Hit::Task(_))) if a != b => if let (Some(i), Some(j)) = (self.bar_item(&a), self.bar_item(&b)) { self.shift_item(i, j); self.dock.dirty = true; self.draw_bar(); },
             (Some(Hit::Win(a)), Some(Hit::Win(b))) if a != b => {
                 let at = |h| self.win_order.iter().position(|x| *x == h);
-                if let (Some(i), Some(j)) = (at(a), at(b)) { let h = self.win_order.remove(i); self.win_order.insert(j, h); self.draw_bar(); }
+                if let (Some(i), Some(j)) = (at(a), at(b)) { let h = self.win_order.remove(i); self.win_order.insert(j, h); self.draw_bars(); }
             }
             _ => {}
         }
@@ -468,7 +471,7 @@ impl App {
             self.close_pop();
             if btn == 3 {
                 match self.cfg.bar_dbl {
-                    1 => if self.fg != 0 { tasks::zoom(self.fg); },
+                    1 => { let f = self.front(); if f != 0 { tasks::zoom(f); } }
                     2 => { let w = (self.screen.right - self.screen.left) as f32 / self.scale; self.open(Kind::Apps, At::Mid(w / 2.0)); }
                     3 => tasks::keys(&[VK_LWIN, VK_D]),
                     _ => {}

@@ -168,6 +168,14 @@ pub fn unread(t: &str) -> Option<String> {
 impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
+        self.home(|a| a.listers = a.find_listers());
+        self.each(|a| a.sync_one());
+        // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
+        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
+        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE)));
+        self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
+    }
+    fn sync_one(&mut self) {
         let mut old = std::mem::take(&mut self.dock.items);
         old.append(&mut self.dock.others);
         let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new() };
@@ -178,7 +186,7 @@ impl App {
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
         }
         let mut running = vec![];
-        for w in &self.wins {
+        for w in self.wins.iter().filter(|w| self.lists(w)) {
             let hit = v.iter_mut().chain(running.iter_mut()).find(|i: &&mut Item| i.k == K::App && i.key == w.key);
             match hit {
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
@@ -198,7 +206,7 @@ impl App {
         if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
-        if self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
+        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
         let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
@@ -213,11 +221,7 @@ impl App {
             if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
-        let live: Vec<String> = v.iter().map(|i| i.icon_key().into_owned()).collect();
         self.dock.items = v;
-        // 释放已关闭应用的图标
-        let store = self.panel_id().is_some() || self.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE));
-        self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
         self.layout_dock();
     }
 
@@ -225,7 +229,7 @@ impl App {
         if self.cfg.has("tasks") { self.draw_bar(); }
         let mut c = self.cfg.o;
         self.dock.pos = c.dock_pos;
-        if !c.dock { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
+        if !c.dock_on() { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
         // 沿着哪条边、从哪里开始、有多长
         let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
@@ -277,7 +281,7 @@ impl App {
     pub fn draw_dock(&mut self) {
         self.dock.dirty = false;
         if self.full { return; }
-        if !self.cfg.dock {
+        if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
             return;
         }
@@ -325,7 +329,7 @@ impl App {
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
-        let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * s).ceil().max(64.0) as i32;
+        let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
             K::Bin => self.builtin(if self.dock.bin_full { "#bin1" } else { "#bin" }).or_else(|| { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }),
@@ -394,7 +398,7 @@ impl App {
                 }
                 // 角标：标题未读数 > 应用设置的叠加图标 / 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
-                let dot = it.wins.iter().any(|h| flash.contains(h) || tk.get(h).is_some_and(|t| t.overlay));
+                let dot = it.wins.iter().any(|h| flash.contains(h) || tk.get(h).is_some_and(|t| t.overlay)) || crate::notify::waiting(&it.exe);
                 if n.is_some() || dot {
                     let bh = (r.h * 0.34).clamp(13.0, 22.0);
                     let t = n.unwrap_or_default();
@@ -470,7 +474,7 @@ impl App {
         let s = self.scale;
         // 从任务栏上打开，或者没有 Dock
         let on_bar = matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Win(_) | Hit::Start));
-        if on_bar || !self.cfg.dock {
+        if on_bar || !self.cfg.dock_on() {
             if self.dock.items[i].k == K::Apps { return self.start_at(); }
             let r = self.task_rect(i);
             return At::Mid(if r.w > 0.0 { r.x + r.w / 2.0 } else { (self.screen.right - self.screen.left) as f32 / s / 2.0 });
@@ -629,11 +633,25 @@ impl App {
         }
     }
 
+    /// 从别处（标题栏按钮等）操作的窗口：用它所在屏上的图标，那里没有就找别的屏
+    pub fn spot_out(&mut self, h: isize) -> crate::fx::Spot {
+        let has = |d: &Dock| d.items.iter().any(|i| i.wins.contains(&h));
+        let m = crate::view::mon_of(h);
+        let i = self.home(|a| match a.rest.iter().position(|v| v.mon == m) {
+            Some(i) if has(&a.rest[i].dock) => Some(i),
+            _ if has(&a.dock) => None,
+            _ => a.rest.iter().position(|v| has(&v.dock)),
+        });
+        self.at_view(i, |a| a.spot(h))
+    }
+    /// 从这块屏的 Dock、顶栏上操作的窗口
+    pub fn spot_here(&mut self, h: isize) -> crate::fx::Spot { if self.dock.items.iter().any(|i| i.wins.contains(&h)) { self.spot(h) } else { self.spot_out(h) } }
     /// 窗口对应的 Dock 图标中心（屏幕物理像素）；没有图标时用 Dock 中间，Dock 隐藏时用屏幕底边
-    pub fn spot(&self, h: isize) -> crate::fx::Spot {
+    fn spot(&self, h: isize) -> crate::fx::Spot {
         let s = self.scale;
         let i = self.dock.items.iter().position(|i| i.wins.contains(&h));
-        if !self.cfg.dock {
+        if !self.cfg.dock_on() && !self.cfg.bar_on() { return crate::fx::Spot { x: (self.screen.left + self.screen.right) as f32 / 2.0, y: self.screen.bottom as f32, w: 30.0 * s }; }
+        if !self.cfg.dock_on() {
             // 只有任务栏：收进任务图标；没放任务图标时收到栏的中间
             let b = &self.bar.surf;
             let r = Some(self.bar.rect(&Hit::Win(h))).filter(|r| r.w > 0.0).or(i.map(|i| self.task_rect(i))).unwrap_or_default();

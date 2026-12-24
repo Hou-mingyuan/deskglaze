@@ -1,5 +1,7 @@
 //! 桌面壁纸采样：顶栏按壁纸明暗选择黑 / 白文字，Dock 的玻璃边缘折射壁纸。
 //! 只在启动和更换壁纸时解码一次，之后只留底部一条半分辨率像素（约 1 MB）。
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
@@ -9,6 +11,8 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Wall {
+    /// 所在屏的左上角
+    org: (i32, i32),
     /// 半分辨率像素（BGRX），只有屏幕底部 h 行
     w: i32,
     h: i32,
@@ -44,14 +48,19 @@ pub fn tone(px: &[u8]) -> u32 {
     let q = |v: f32| ((((v - lo) / (hi - lo).max(0.001) * 0.72 + 0.28) * 0.92) * 255.0) as u32;
     q(c[0]) << 16 | q(c[1]) << 8 | q(c[2])
 }
-static WALL: Mutex<Option<Arc<Wall>>> = Mutex::new(None);
-pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().clone() }
+/// 每块屏一份，按显示器句柄存
+static WALL: Mutex<Option<HashMap<isize, Arc<Wall>>>> = Mutex::new(None);
+/// 界面线程正在画哪块屏
+static CUR: AtomicIsize = AtomicIsize::new(0);
+pub fn pick(mon: isize) { CUR.store(mon, Relaxed); }
+pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().as_ref()?.get(&CUR.load(Relaxed)).cloned() }
 
 pub fn lum(b: f32, g: f32, r: f32) -> f32 { b * 0.0722 + g * 0.7152 + r * 0.2126 }
 
 impl Wall {
-    /// 屏幕物理坐标（相对主屏左上角）处的颜色，双线性
+    /// 屏幕物理坐标（全桌面）处的颜色，双线性
     pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        let (x, y) = (x - self.org.0 as f32, y - self.org.1 as f32);
         let (x, y) = ((x / 2.0).clamp(0.0, self.w as f32 - 1.01), (y / 2.0 - self.y0 as f32).clamp(0.0, self.h as f32 - 1.01));
         let (i, j) = (x as i32, y as i32);
         let (u, v) = (x - i as f32, y - j as f32);
@@ -61,15 +70,33 @@ impl Wall {
 }
 
 /// 后台载入，完成后通知界面
-pub fn load(ui: HWND, sw: i32, sh: i32, bar: i32) {
+pub fn load(ui: HWND, all: Vec<(isize, RECT, i32)>) {
     let ui = ui.0 as isize;
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let w = read(sw, sh, bar).map(Arc::new);
-        *WALL.lock().unwrap() = w;
+        let own = if all.len() > 1 { each_path().unwrap_or_default() } else { vec![] };
+        let m = all.into_iter().filter_map(|(mon, r, bar)| {
+            let p = own.iter().find(|p| p.0 == r).map(|p| p.1.clone()).unwrap_or_else(path);
+            read(&p, r.right - r.left, r.bottom - r.top, bar).map(|w| (mon, Arc::new(Wall { org: (r.left, r.top), ..w })))
+        }).collect();
+        *WALL.lock().unwrap() = Some(m);
         let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_WALL), LPARAM(0));
         CoUninitialize();
     });
+}
+
+/// 每块屏各自的壁纸：(位置, 文件)
+unsafe fn each_path() -> windows::core::Result<Vec<(RECT, String)>> {
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let d: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+    let take = |p: windows::core::PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
+    let mut v = vec![];
+    for i in 0..d.GetMonitorDevicePathCount()? {
+        let id = HSTRING::from(take(d.GetMonitorDevicePathAt(i)?));
+        // 记着但没接上的显示器取不到位置
+        if let (Ok(r), Ok(p)) = (d.GetMonitorRECT(&id), d.GetWallpaper(&id)) { v.push((r, take(p))); }
+    }
+    Ok(v)
 }
 
 fn path() -> String {
@@ -80,10 +107,10 @@ fn path() -> String {
     String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)])
 }
 
-fn read(sw: i32, sh: i32, bar: i32) -> Option<Wall> {
+fn read(path: &str, sw: i32, sh: i32, bar: i32) -> Option<Wall> {
     let (w, h) = (sw / 2, sh / 2);
     if w < 16 || h < 16 { return None; }
-    let px = decode(&path(), w, h).unwrap_or_else(|| {
+    let px = decode(path, w, h).unwrap_or_else(|| {
         // 纯色桌面
         let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
         [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize)
@@ -91,7 +118,7 @@ fn read(sw: i32, sh: i32, bar: i32) -> Option<Wall> {
     let rows = ((bar / 2).clamp(4, h) * w * 4) as usize;
     let avg = |b: &[u8]| (b.chunks_exact(4).map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32) as f64).sum::<f64>() / (rows / 4) as f64 / 255.0) as f32;
     let y0 = h - h / 4;
-    Some(Wall { w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
+    Some(Wall { org: (0, 0), w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
 }
 
 /// 自检：整张图片，尺寸同屏幕

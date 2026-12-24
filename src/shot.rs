@@ -103,9 +103,16 @@ pub fn run() {
                 f.sort_by(f32::total_cmp);
                 if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
             }
+            // 图标闪烁记入通知中心：alert:程序路径
+            "alert" => {
+                with(|a| { a.fg = 0; a.alert(v); });
+                pump(600);
+                say(format!("代记 {:?} 红点={}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).map(|n| (n.app.clone(), n.title.clone())).collect::<Vec<_>>(), notify::waiting(v)));
+            }
+            "seen" => { notify::seen(v); pump(600); say(format!("看过之后还剩 {}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).count())); }
             // 托盘：三个图标，逐个指定常驻 / 收起
             "trayset" => {
-                let mk = |k: u32| tray::Icon { hwnd: 1000 + k as isize, uid: k, guid: None, cbmsg: 0, version: 0, tip: format!("图标 {k}"), hidden: false, promoted: k == 1, px: Some((16, (0..256).flat_map(|_| [(k * 70) as u8, 160, 250 - (k * 60) as u8, 255]).collect())), rev: 880000 + k as u64, exe: format!("C:\\x\\t{k}.exe"), rect: RECT::default() };
+                let mk = |k: u32| tray::Icon { hwnd: 1000 + k as isize, uid: k, guid: None, cbmsg: 0, version: 0, tip: format!("图标 {k}"), hidden: false, promoted: k == 1, px: Some((16, (0..256).flat_map(|_| [(k * 70) as u8, 160, 250 - (k * 60) as u8, 255]).collect())), rev: 880000 + k as u64, exe: format!("C:\\x\\t{k}.exe"), rect: RECT::default(), blank: false, blink: None };
                 *tray::ICONS.lock().unwrap() = (1..=v.parse().unwrap_or(3)).map(mk).collect();
                 with(|a| { a.draw_bar(); say(format!("托盘 直接显示/收起 {:?}", a.cfg.tray_split(&tray::snap(|_| true)))); });
             }
@@ -145,6 +152,10 @@ pub fn run() {
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
             // 音乐条停在好看的高度
             "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
+            // 在线更新：0 检查 1 下载，等到结束；假的新版本（1 有校验值）和它的横幅；点横幅
+            "upd" => { with(|a| a.update_do(v.parse().unwrap_or(0), true)); let t = Instant::now(); let mut s = (true, String::new()); while s.0 && t.elapsed() < Duration::from_secs(200) { pump(100); with(|a| s = a.update_state(None)); } say(format!("{} 用时 {} ms", s.1, t.elapsed().as_millis())); }
+            "updfake" => { with(|a| { a.update_state(Some(v == "1")); a.update_note(); }); pump(300); with(|a| { if let Some(p) = &a.toast { p.surf.save(&out.join("upd-toast.bmp")); } let s = a.update_state(None).1; say(s); }); }
+            "updopen" => { with(|a| a.update_open(update::NOTE_SEE)); pump(300); }
             // 在线安装：等清单或下载结束，最多 v 秒
             "store" => {
                 with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
@@ -183,6 +194,37 @@ pub fn run() {
             "wall" => {
                 let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
                 if let Some(px) = wall::picture(w, h) { let _ = std::fs::write(out.join("wall.raw"), [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat()); }
+            }
+            // 多显示器（先设 DESKGLAZE_SCREENS=1）：各屏的位置和内容、面板开在哪、开关、换主位
+            "screens" => {
+                let inside = |s: RECT, f: &gfx::Surface| f.x >= s.left - 40 && f.y >= s.top - 40 && f.x + f.w <= s.right + 40 && f.y + f.h <= s.bottom + 40;
+                let list = |t: &str| with(|a| a.each(|a| say(format!("{t} 屏={:?} 主位={} {:?} x{} 顶栏={} {:?} Dock={} {:?} 项={} 窗口={} 图标缺={} 壁纸={}", a.at, !a.away(), a.screen, a.scale, a.bar.surf.shown.get(), (a.bar.surf.x, a.bar.surf.y, a.bar.surf.w, a.bar.surf.h), a.dock.surf.shown.get(), (a.dock.surf.x, a.dock.surf.y, a.dock.surf.w, a.dock.surf.h), a.dock.items.len(), a.dock.items.iter().map(|i| i.wins.len()).sum::<usize>(), a.dock.items.iter().filter(|i| i.k == dock::K::App && a.icons.get(&i.icon_key(), &i.target, 0, 64).is_none()).count(), wall::get().is_some()))));
+                pump(1500);
+                list("初始");
+                with(|a| { let mut n = 0; a.each(|a| { a.draw_bar(); a.bar.surf.save(&out.join(format!("s{n}-bar.bmp"))); a.dock.surf.save(&out.join(format!("s{n}-dock.bmp"))); n += 1; }); });
+                with(|a| for i in std::iter::once(None).chain((0..a.rest.len()).map(Some)).collect::<Vec<_>>() {
+                    for k in [1, 2, 3, 6, 9, 10] {
+                        a.at_view(i, |a| a.open_by_code(k));
+                        let open = |a: &app::App| a.pop.is_some() as usize + a.rest.iter().filter(|v| v.pop.is_some()).count();
+                        let n = open(a);
+                        a.at_view(i, |a| { let p = a.pop.as_ref(); say(format!("面板 {k} 屏={i:?} 在屏内={:?} 同时开着={n}", p.map(|p| inside(a.screen, &p.surf)))); if let (Some(p), 1) = (p, k) { p.surf.save(&out.join(format!("s{}-pop.bmp", i.map(|i| i + 1).unwrap_or(0)))); } });
+                    }
+                    // 从别的屏收起
+                    a.close_others();
+                    a.on_pop(|a| a.close_pop());
+                });
+                with(|a| { let id = a.rest.first().map(|v| v.id.clone()); if let Some(id) = id { a.setting(popup::Act::Screen(id.clone(), true)); a.setting(popup::Act::Screen(id, false)); } });
+                pump(200);
+                list("副屏全关");
+                with(|a| { let id = a.rest.first().map(|v| v.id.clone()); if let Some(id) = id { a.setting(popup::Act::Screen(id.clone(), true)); a.setting(popup::Act::Screen(id.clone(), false)); a.setting(popup::Act::Home(id)); } });
+                pump(1500);
+                list("换主位");
+                with(|a| a.setting(popup::Act::Home(String::new())));
+                pump(1500);
+                list("换回");
+                with(|a| { a.flip("wins_here"); });
+                pump(200);
+                list("列出全部窗口");
             }
             // 上次 cut 以来被裁掉的文字
             "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
@@ -272,7 +314,7 @@ pub fn run() {
                 let id = h.0 as isize;
                 const CB: u32 = WM_APP + 77;
                 let got = || { let mut v = vec![]; let mut m = MSG::default(); while PeekMessageW(&mut m, Some(h), CB, CB, PM_REMOVE).as_bool() { v.push(format!("{:#x}", m.lParam.0)); } v.join(",") };
-                *tray::ICONS.lock().unwrap() = vec![tray::Icon { hwnd: id, uid: 5, guid: None, cbmsg: CB, version: 0, tip: "测试".into(), hidden: false, promoted: true, px: Some((1, vec![255; 4])), rev: 990001, exe: "c:\\t.exe".into(), rect: RECT::default() }];
+                *tray::ICONS.lock().unwrap() = vec![tray::Icon { hwnd: id, uid: 5, guid: None, cbmsg: CB, version: 0, tip: "测试".into(), hidden: false, promoted: true, px: Some((1, vec![255; 4])), rev: 990001, exe: "c:\\t.exe".into(), rect: RECT::default(), blank: false, blink: None }];
                 with(|a| a.draw_bar());
                 let mut p = None;
                 with(|a| { let r = a.bar.rect(&bar::Hit::Tray(id, 5)); p = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, (r.h / 2.0 * a.scale) as i32, r.w)); });
@@ -301,7 +343,7 @@ pub fn run() {
                 with(|a| {
                     a.cfg.autohide = true;
                     let (q, d) = (a.screen, a.dock_area());
-                    a.wins = vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), exe: String::new(), aumid: String::new(), title: "t".into() }];
+                    a.wins = vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), exe: String::new(), aumid: String::new(), title: "t".into(), mon: a.mon }];
                     for (n, r) in [("全屏", (q.left, q.top, q.right, q.bottom)), ("压住一角", (d.left - 200, d.top - 200, d.left + 60, d.top + 40)), ("在上方", (d.left, d.top - 300, d.right, d.top - 5))] {
                         let _ = SetWindowPos(h, None, r.0, r.1, r.2 - r.0, r.3 - r.1, SWP_NOACTIVATE | SWP_NOZORDER);
                         for m in 1..=2 { a.cfg.hide_when = m; a.fit(); s += &format!("{n}/{} {}；", if m == 1 { "最大化时" } else { "挡住时" }, a.dock.blocked); }
