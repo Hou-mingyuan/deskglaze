@@ -437,14 +437,23 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
 
 /// UTF-8 优先，否则按系统控制台代码页（中文系统为 GBK）
 fn decode(b: &[u8]) -> String {
-    use windows::Win32::Globalization::*;
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
+    from_cp(b, system_cp())
+}
+/// 系统控制台代码页，中文系统是 936
+fn system_cp() -> u32 {
+    use windows::Win32::Globalization::*;
     unsafe {
         // 本进程清单声明了 UTF-8，GetOEMCP 不代表系统的真实代码页
         let mut cp = [0u16; 8];
         let n = GetLocaleInfoEx(windows::core::w!("!x-sys-default-locale"), LOCALE_IDEFAULTCODEPAGE, Some(&mut cp));
-        let cp = String::from_utf16_lossy(&cp[..(n - 1).max(0) as usize]).parse().unwrap_or(936);
+        String::from_utf16_lossy(&cp[..(n - 1).max(0) as usize]).parse().unwrap_or(936)
+    }
+}
+fn from_cp(b: &[u8], cp: u32) -> String {
+    use windows::Win32::Globalization::*;
+    unsafe {
         let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
         let mut w = vec![0u16; n.max(0) as usize];
         MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut w));
@@ -671,7 +680,9 @@ mod tests {
     #[test]
     fn exec_ok() {
         let d = std::env::temp_dir();
-        assert_eq!(exec("cmd /c echo 你好& cd", &d, 10, 64).unwrap().lines().next(), Some("你好"));
+        // 英文系统的控制台显示不了中文
+        let t = if system_cp() == 936 { "你好" } else { "hello" };
+        assert_eq!(exec(&format!("cmd /c echo {t}& cd"), &d, 10, 64).unwrap().lines().next(), Some(t));
         assert!(exec("cmd /c echo oops& exit 3", &d, 10, 64).unwrap_err().contains("退出码 3：oops"));
         assert!(exec("no-such-program-x", &d, 10, 64).unwrap_err().contains("无法启动"));
     }
@@ -690,5 +701,5 @@ mod tests {
         assert!(exec(c, &std::env::temp_dir(), 30, 512).unwrap().contains("got it"));
     }
     #[test]
-    fn gbk() { assert_eq!(decode(&[0xC4, 0xE3, 0xBA, 0xC3]), "你好"); }
+    fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
 }

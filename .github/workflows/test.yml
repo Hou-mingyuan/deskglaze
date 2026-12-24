@@ -1,0 +1,17 @@
+# 推送到 main 或提交 PR 时运行测试
+name: test
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: .github/test.ps1
+        shell: pwsh

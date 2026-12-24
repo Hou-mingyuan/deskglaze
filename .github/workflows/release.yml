@@ -18,7 +18,7 @@ jobs:
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "标签 $env:GITHUB_REF_NAME 与 Cargo.toml 的 $v 不一致" }
-      - run: cargo test --locked
+      - run: .github/test.ps1
       - run: cargo build --release --locked
       - name: 打包
         run: |
