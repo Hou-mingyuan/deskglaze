@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::{DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -177,8 +177,60 @@ pub fn activate(h: isize) {
     let w = hw(h);
     unsafe {
         // 管理员窗口不接受普通权限的还原请求，交给助手
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
+        if IsIconic(w).as_bool() && !ShowWindow(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
+        // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口
+        bring_back(w);
         if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+    }
+}
+
+/// 窗口用来判断所在位置的矩形：最小化时用还原后的普通位置
+fn place_of(h: HWND) -> Option<RECT> {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(h, &mut p).ok()?;
+            Some(p.rcNormalPosition)
+        } else {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).ok()?;
+            Some(r)
+        }
+    }
+}
+fn hits(r: RECT, s: RECT) -> bool { r.right > s.left && r.left < s.right && r.bottom > s.top && r.top < s.bottom }
+/// 矩形是否完全离开这些屏幕
+fn lost_on(r: RECT, screens: &[RECT]) -> bool { r.right > r.left && r.bottom > r.top && !screens.iter().any(|s| hits(r, *s)) }
+fn lost(h: HWND) -> bool {
+    let Some(r) = place_of(h) else { return false };
+    unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+/// 把窗口放回工作区：尺寸还能用就保持原大小并居中，过小或超出屏幕时改成大约 1100×760
+fn fit_back(normal: RECT, work: RECT) -> RECT {
+    let ww = (work.right - work.left).max(1);
+    let wh = (work.bottom - work.top).max(1);
+    let (mut w, mut h) = (normal.right - normal.left, normal.bottom - normal.top);
+    if w < 48 || h < 48 || w > ww || h > wh {
+        w = ww.min(1100).max(320.min(ww));
+        h = wh.min(760).max(240.min(wh));
+    }
+    w = w.clamp(1, ww);
+    h = h.clamp(1, wh);
+    let left = work.left + (ww - w) / 2;
+    let top = work.top + (wh - h) / 2;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+fn bring_back(h: HWND) {
+    if !lost(h) { return; }
+    unsafe {
+        let Some(normal) = place_of(h) else { return };
+        let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return; }
+        if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+        let d = fit_back(normal, info.rcWork);
+        let _ = SetWindowPos(h, None, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 /// 用 WM_SYSCOMMAND 让应用自己处理；管理员窗口会被系统拒绝，转交助手
@@ -627,5 +679,51 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = bin_full();
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "bin_full took {:?}", t.elapsed());
+    }
+
+    fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+
+    #[test]
+    fn finds_windows_parked_off_every_screen() {
+        let screens = [r(0, 0, 1920, 1080), r(-1920, 0, 0, 1080)];
+        assert!(!lost_on(r(100, 100, 900, 700), &screens));
+        assert!(!lost_on(r(-1800, 40, -200, 800), &screens));
+        // 只露出一条边仍算在屏上
+        assert!(!lost_on(r(1900, 100, 2500, 700), &screens));
+        assert!(lost_on(r(-21333, -21333, -20333, -20733), &screens));
+        assert!(lost_on(r(4000, 4000, 5100, 4760), &screens));
+    }
+
+    #[test]
+    fn puts_lost_windows_back_inside_the_work_area() {
+        let work = r(0, 40, 1920, 1040);
+        let kept = fit_back(r(-21333, -21333, -20333, -20733), work);
+        assert_eq!((kept.right - kept.left, kept.bottom - kept.top), (1000, 600));
+        assert!(kept.left >= work.left && kept.top >= work.top && kept.right <= work.right && kept.bottom <= work.bottom);
+        // 过小或比屏幕还大：改成舒适尺寸
+        let tiny = fit_back(r(-100, -100, -80, -80), work);
+        assert_eq!((tiny.right - tiny.left, tiny.bottom - tiny.top), (1100, 760));
+        let huge = fit_back(r(-8000, -8000, 8000, 8000), work);
+        assert_eq!((huge.right - huge.left, huge.bottom - huge.top), (1100, 760));
+        assert!(tiny.left >= work.left && huge.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn activate_moves_an_offscreen_window_back() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeOffscreenFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze offscreen fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(lost(hwnd));
+            activate(hwnd.0 as isize);
+            assert!(!lost(hwnd));
+            let mut got = RECT::default();
+            GetWindowRect(hwnd, &mut got).unwrap();
+            assert!(got.right - got.left >= 48 && got.bottom - got.top >= 48);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
