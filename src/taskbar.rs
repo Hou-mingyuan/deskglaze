@@ -127,7 +127,12 @@ pub fn restore(force: bool) {
     let Some(main) = explorer_tray() else { return };
     if let Some(st) = saved { abm(ABM_SETSTATE, main, st); }
     for b in bars() {
-        unsafe { let _ = ShowWindow(b, SW_SHOWNA); }
+        unsafe {
+            let _ = ShowWindow(b, SW_SHOWNA);
+            // 「藏起来」是排队交给 Explorer 的（hide、on_show），上面这句却是插队立刻生效：
+            // 刚藏完就退出时，还排着的「藏」会落在它后面，任务栏最后还是藏着。再排一个「显示」跟在所有「藏」的后面
+            let _ = ShowWindowAsync(b, SW_SHOWNA);
+        }
     }
     let _ = std::fs::remove_file(state_file());
 }

@@ -326,6 +326,8 @@ impl App {
         self.tray_menu = None;
         self.untimer(T_TRAY_MENU);
         let Some(p) = self.pop.take() else { return };
+        // 面板用过的内存过几秒还给系统（见 T_TRIM）
+        self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
         if matches!(p.kind, Kind::Panel(_)) { self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }

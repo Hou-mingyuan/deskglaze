@@ -355,6 +355,25 @@ impl Drop for App {
     }
 }
 
+/// 把用不着的内存还给系统。打开一次应用面板要解开两百来个图标，关掉后这些内存已经释放，
+/// 但堆不会主动退给系统，进程就一直「占着」几十 MB：让各个堆把空闲的整块退掉，再把暂时不用的页面交出去
+fn trim() {
+    use windows::Win32::System::Memory::{GetProcessHeaps, HeapCompact, HEAP_FLAGS};
+    unsafe {
+        let mut v = [HANDLE::default(); 64];
+        let n = GetProcessHeaps(&mut v) as usize;
+        for h in v.iter().take(n.min(v.len())) { let _ = HeapCompact(*h, HEAP_FLAGS(0)); }
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+}
+
+/// 占着的物理内存是不是又涨上去了（窗口动画、灵动岛、通知横幅用过之后也会留下一截）
+fn heavy() -> bool {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut m = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, m.cb).is_ok() && m.WorkingSetSize > 64 << 20 }
+}
+
 /// 光标在哪个角：1 左上 2 右上 3 左下 4 右下，0 都不是
 fn corner_of(s: RECT, x: i32, y: i32) -> u8 {
     let (l, r, t, b) = ((s.left..s.left + 3).contains(&x), (s.right - 3..s.right).contains(&x), (s.top..s.top + 3).contains(&y), (s.bottom - 3..s.bottom).contains(&y));
@@ -1002,6 +1021,8 @@ impl App {
                     // 「夜间自动」按钟点切换
                     if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark { self.g.dark = self.cfg.dark(); self.redraw_all(); }
                     self.st.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); self.each(|a| a.check_reserve());
+                    // 每分钟看一眼：内存又涨上去了就还一次
+                    if heavy() { self.timer(T_TRIM, 3000); }
                     if self.cfg.show_bin { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
@@ -1038,9 +1059,11 @@ impl App {
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); self.each(|a| a.check_reserve()); }
             Ev::Timer(T_TRIM) => {
-                // 启动期加载的临时内存归还系统，仅此一次
+                // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
                 self.untimer(T_TRIM);
-                unsafe { let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess()); }
+                // 面板、设置窗口还开着就等它关了再说，否则刚还回去马上又要用
+                if self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()) { return self.timer(T_TRIM, 5000); }
+                trim();
             }
             Ev::Timer(T_STATUS) => {
                 self.untimer(T_STATUS);
