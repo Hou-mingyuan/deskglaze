@@ -11,6 +11,7 @@ description = "可自由定制、支持插件的 Windows 10 / 11 桌面外壳（
 shot = []
 
 [dependencies]
+rquickjs = "0.15"
 windows-core = "0.62"
 windows-numerics = "0.3"
 windows-future = "0.3"
