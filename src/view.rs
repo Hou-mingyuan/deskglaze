@@ -237,7 +237,9 @@ impl App {
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         let own = h != 0 && taskbar::pid_of(f) == std::process::id();
         let shell = h == 0 || matches!(tasks::class_of(f).as_str(), "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging");
-        if !own && !shell && covers(rect(h), self.screen, unsafe { IsZoomed(f) }.as_bool()) { return h; }
+        // 顶栏自动隐藏时不占地方，最大化的无边框窗口正好铺满整块屏，这不是全屏
+        let zoomed = unsafe { IsZoomed(f) }.as_bool();
+        if !own && !shell && !(zoomed && self.cfg.bar_on() && self.cfg.bar_autohide) && covers(rect(h), self.screen, zoomed) { return h; }
         // 焦点去了别的屏：这里的全屏窗口还在最上面就保持，免得点一下副屏顶栏就盖到视频上
         let k = self.full_win;
         if self.rest.is_empty() || k == 0 || !shell && mon_of(h) == self.mon { return 0; }

@@ -39,6 +39,8 @@ pub const T_CORNER: usize = 19;
 pub const T_TIP: usize = 20;
 pub const T_SHOP: usize = 21;
 pub const T_PANEL: usize = 22;
+pub const T_TUCK: usize = 23;
+pub const T_DESK: usize = 24;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["无", "应用面板", "控制中心", "通知中心", "任务视图", "显示桌面", "锁屏", "资源监视", "搜索"];
 
@@ -230,6 +232,8 @@ pub struct App {
     pub at: Option<usize>,
     /// 能列出窗口的屏
     pub listers: Vec<isize>,
+    /// 各屏各边上次占用的像素
+    room: Vec<[i32; 4]>,
     pub st: Status,
     pub icons: Icons,
     tasks: Tasks,
@@ -377,10 +381,11 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
-            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(),
+            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
         a.wall();
+        crate::desk::remember();
         // 守护进程先就位，才允许隐藏任务栏
         if a.cfg.hide_taskbar {
             if taskbar::spawn_watchdog() { taskbar::hide(); } else { log("守护进程启动失败，保留系统任务栏"); }
@@ -400,6 +405,7 @@ impl App {
         a.timer(T_TRIM, 8000);
         a.timer(T_RESERVE, 1200);
         a.timer(T_WARM, 5000);
+        a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         a.hotkeys();
@@ -490,7 +496,7 @@ impl App {
         self.beating = self.dance || self.level.iter().any(|v| *v > 0.02);
         if !self.beating { self.level = Default::default(); }
         let (s, level) = (self.scale, self.level);
-        if let Some(r) = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full) {
+        if let Some(r) = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full && !self.bar.tucked) {
             if self.eq.is_none() { self.eq = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
             if let Some(q) = &mut self.eq {
                 q.place(self.screen.left + (r.x * s) as i32, self.screen.top + (r.y * s) as i32 + self.bar.surf.y - self.screen.top, (r.w * s).round() as i32, (r.h * s).round() as i32);
@@ -541,6 +547,8 @@ impl App {
         if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
         if n.hide_taskbar != old.hide_taskbar {
+            crate::desk::before_change();
+            self.timer(T_DESK, 3000);
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
         }
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
@@ -579,23 +587,35 @@ impl App {
     /// 屏幕底边被占用的高度（顶栏在底部时也算）；hide 为真时自动隐藏的 Dock 不算
     pub fn floor(&self, hide: bool) -> f32 {
         let c = &self.cfg;
-        c.bar_bot() + if c.dock_on() && c.dock_pos == 0 && !(hide && c.autohide) { self.dock.reserve(c) } else { 0.0 }
+        let dock = c.dock_on() && c.dock_pos == 0 && !(hide && c.autohide);
+        // 自动隐藏的顶栏不占地方；上面还有一直显示的 Dock 时，Dock 的位置没变，仍要一起算
+        let bar = if hide && c.bar_autohide && !dock { 0.0 } else { c.bar_bot() };
+        bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
     /// 各边要占的物理像素：左 上 右 下
     fn edges(&self) -> [i32; 4] {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), px(c.bar_top()), side(2), px(self.floor(true))]
+        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.floor(true))]
     }
     /// 占位、定位、重绘全部
-    pub fn arrange(&mut self) { self.each(|a| a.arrange_one()); }
+    pub fn arrange(&mut self) {
+        let mut room = vec![];
+        self.each(|a| room.push(a.edges()));
+        // 可用区域要变了，Explorer 会跟着重排桌面图标
+        if room != self.room {
+            if !self.room.is_empty() { crate::desk::before_change(); self.timer(T_DESK, 3000); }
+            self.room = room;
+        }
+        self.each(|a| a.arrange_one());
+    }
     fn arrange_one(&mut self) {
         let [l, t, r, b] = self.edges();
         let dock = self.cfg.dock_on() && !self.cfg.autohide;
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
         let both = self.cfg.low() && dock && self.cfg.dock_pos == 0;
-        if self.cfg.bar_on() && !both { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
+        if self.cfg.bar_on() && !both && !self.cfg.bar_autohide { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
         if dock {
             let (e, n) = match self.cfg.dock_pos { 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
             self.bot.side(e);
@@ -695,6 +715,24 @@ impl App {
         let mut on = self.cfg.bar_max != 0;
         self.each(|a| if a.cfg.dodge() { on = true } else { a.dock.blocked = false });
         if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
+        if self.cfg.bar && self.cfg.bar_autohide { self.timer(T_TUCK, 100); } else {
+            self.untimer(T_TUCK);
+            self.each(|a| if std::mem::take(&mut a.bar.tucked) { a.draw_bar(); });
+        }
+    }
+    /// 自动隐藏顶栏：鼠标贴着屏幕边缘停一下就出来，离开后收起。不在边缘放感应窗口，免得挡住全屏应用的点击
+    fn tuck(&mut self) {
+        if self.full || !self.cfg.bar_on() { return; }
+        let (mut p, s) = (POINT::default(), self.screen);
+        unsafe { let _ = GetCursorPos(&mut p); }
+        let depth = if self.bar.tucked { 2 } else { (self.cfg.bar_total() * self.scale).round() as i32 + 4 };
+        let near = crate::bar::near(s, self.cfg.low(), depth, p);
+        // 按着鼠标拖东西经过时不唤出；菜单、面板还开着，或正按着图标时不收起
+        let near = if self.bar.tucked { near && !unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 } } else { near || self.pop.is_some() || self.bar.hold.is_some() };
+        if !crate::bar::tuck(&mut self.bar.tucked, &mut self.bar.still, near) { return; }
+        if self.bar.tucked { self.bar.hover = None; }
+        self.draw_bar();
+        if !self.away() { self.eq = None; self.isle_top(); }
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
     pub fn fit(&mut self) {
@@ -752,7 +790,7 @@ impl App {
             any = true;
             a.full = full;
             if full { a.close_pop(); }
-            a.bar.surf.show(!full && a.cfg.bar_on());
+            a.bar.surf.show(!full && a.cfg.bar_on() && !a.bar.tucked);
             a.dock.surf.show(!full && a.cfg.dock_on());
             if !full { a.draw_bar(); a.dock.dirty = true; }
         });
@@ -910,6 +948,8 @@ impl App {
                 }
             }
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
+            Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
+            Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
@@ -1016,6 +1056,7 @@ impl App {
     }
 
     fn relocate(&mut self) {
+        crate::desk::check();
         let all = view::displays();
         let i = all[view::pick_home(&all, &self.cfg.home)].clone();
         let (s, k) = (i.rect, i.scale);

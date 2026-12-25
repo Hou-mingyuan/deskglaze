@@ -7,6 +7,7 @@ mod bar;
 mod beat;
 mod center;
 mod config;
+mod desk;
 mod dock;
 mod fx;
 mod gfx;
@@ -199,7 +200,13 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         // 不阻止关机；先还原任务栏设置
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(); } }
-        WM_CLOSE => { shutdown_clean(); PostQuitMessage(0); }
+        WM_CLOSE => {
+            shutdown_clean();
+            // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
+            if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }
+            desk::restore();
+            PostQuitMessage(0);
+        }
         _ if m == hook && hook != 0 => emit(Ev::Shell(wp.0 as u32, lp.0)),
         _ if m == created && created != 0 => {}
         _ => return DefWindowProcW(h, m, wp, lp),
