@@ -630,7 +630,7 @@ impl App {
         if self.all_full() { return self.untimer(T_PLUG); }
         let bar = self.shows_plugs();
         self.plugins.theme(self.g.dark);
-        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
+        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar, self.cfg.tray_host);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
         // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
@@ -638,7 +638,7 @@ impl App {
         if i || c[2] || page.is_some() { self.island_update(); }
         if b || c[0] { self.draw_bars(); }
         if d || c[1] { self.dirty_docks(); }
-        match self.plugins.wait(bar, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+        match self.plugins.wait(bar, self.cfg.tray_host, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
     }
 
     /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
@@ -648,11 +648,15 @@ impl App {
         s
     }
 
-    /// 启用的插件变了：按需开关媒体监听、灵动岛
+    /// 启用的插件变了：按需开关媒体监听、托盘插槽、灵动岛
     pub fn plug_sync(&mut self) {
         if self.away() { return self.home(|a| a.plug_sync()); }
         let (on, lyrics, online) = self.plugins.media_needs();
         media::want(on, lyrics, online, self.ctl);
+        let slots = self.plugins.slots();
+        let has_slots = !slots.is_empty();
+        tray::set_slots(slots);
+        if has_slots { self.draw_bar(); }
         self.plug_tick();
         self.island_sync();
         self.anim();
@@ -1127,6 +1131,7 @@ impl App {
                 a.bar.hover = None;
                 a.bar.surf.show(false);
                 a.bar.sensor.show(false);
+                if !a.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
             }
             a.dock.surf.show(!full && a.cfg.dock_on());
             if !full { a.bar.dirty = true; a.draw_bar(); a.dock.dirty = true; }
@@ -1677,6 +1682,7 @@ impl App {
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
+            NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
             NOTE_PICS => self.draw_prefs(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件

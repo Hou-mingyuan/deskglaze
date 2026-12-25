@@ -114,6 +114,7 @@ pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
 /// 角标的动画换了一帧
 pub const NOTE_BADGE: usize = 27;
+pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
 /// 插件文件变了，见 hot.rs
 pub const NOTE_HOT: usize = 41;

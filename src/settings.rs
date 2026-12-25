@@ -1484,6 +1484,7 @@ impl App {
             r.head(t);
             let on = v.iter().filter(|p| p.on).count();
             g.text(&t!("set.plugins.count", on, v.len()), R::new(r.cx + r.w - 226.0, r.y - 26.0, 200.0, 20.0), 11.5, false, Al::R, g.fg2());
+            let slots = v.iter().any(|p| p.is_slot() && p.on).then(crate::tray::slot_snap);
             // 底板和分隔线先画好，内容再盖上去：换了先后各行滑到新位置，拿着的跟着鼠标、最后画，压在别的上面
             let (top, len, name) = (r.y, v.len(), r.gi);
             for n in 0..len { r.y = top + n as f32 * LINE; r.row(); }
@@ -1505,7 +1506,42 @@ impl App {
                 }
                 // 这一行的底板已经有了
                 r.last = r.y;
-                let sub = if !p.err.is_empty() { p.err.clone() } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() { t!("set.isle.need").into() } else { p.desc.clone() };
+                let slot_err = p.slot_err();
+                let sub = if !slot_err.is_empty() {
+                    slot_err
+                } else if p.is_slot() && p.on {
+                    let s = slots.as_ref().unwrap();
+                    let mut text = if !self.cfg.tray_host {
+                        "需要开启「系统 → 接管托盘图标」".into()
+                    } else if !self.cfg.bar_on() {
+                        "需要开启顶栏显示".into()
+                    } else if !self.cfg.in_zones("plugins") {
+                        "需要在「顶栏 → 模块位置」启用「插件」".into()
+                    } else if !s.host_on {
+                        "托盘宿主未就绪".into()
+                    } else if self.full || self.bar.hidden() {
+                        "顶栏已隐藏（随顶栏同步隐藏）".into()
+                    } else if let Some(it) = s.items.iter().find(|it| it.id == p.id && it.found) {
+                        if !s.shown {
+                            "顶栏空间不足，已暂隐".into()
+                        } else {
+                            let mut t = format!("已托管（{:.0}px）", it.w);
+                            if it.capped { t += " · 已限宽"; }
+                            if it.overlap { t += " · 检测到与其他插槽窗口重叠"; }
+                            t
+                        }
+                    } else {
+                        format!("等待窗口出现（{}）", p.slot_class)
+                    };
+                    if !p.err.is_empty() { text = format!("{text} · 启动脚本：{}", p.err); }
+                    text
+                } else if !p.err.is_empty() {
+                    p.err.clone()
+                } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() {
+                    t!("set.isle.need").into()
+                } else {
+                    p.desc.clone()
+                };
                 let q = R::new(r.e() - 80.0, r.y + 14.0, 28.0, 28.0);
                 // 岛上活动的先后在灵动岛自己的设置页里排
                 // 只看一类时看不到全部的先后，不能排
