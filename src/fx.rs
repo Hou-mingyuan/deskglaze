@@ -352,7 +352,8 @@ pub fn eye(ui: HWND) {
                 let idle = v.is_empty();
                 drop(v);
                 for h in old { fade(hw(h), false); quiet(hw(h), false); }
-                if !early() && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
+                let (waiting, slow) = (early(), patient());
+                if !waiting && !slow && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
             } else { DispatchMessageW(&m); }
         }
     });
@@ -394,9 +395,12 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     let id = h.0 as isize;
     if ev != EVENT_OBJECT_SHOW && ev != EVENT_OBJECT_UNCLOAKED {
-        if ev == EVENT_OBJECT_DESTROY { SHY.lock().unwrap().retain(|x| *x != id); PREP.lock().unwrap().retain(|x| x.0 != id); return; }
+        if ev == EVENT_OBJECT_DESTROY { SHY.lock().unwrap().retain(|x| *x != id); PREP.lock().unwrap().retain(|x| x.0 != id); FRESH.lock().unwrap().retain(|x| *x != id); return; }
+        // 藏起来过的不再算新窗口：再露面时画面是现成的
+        if ev == EVENT_OBJECT_HIDE { FRESH.lock().unwrap().retain(|x| *x != id); }
         // 刚创建或刚隐藏。已经在显示的来不及了
         if ARMED.load(Ordering::Relaxed) && !shown(h) && maybe_main(h) && !shy(h) && quiet(h, true) {
+            if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
             let mut v = PREP.lock().unwrap();
             v.retain(|x| x.0 != id);
             v.push((id, Instant::now(), false));
@@ -411,7 +415,8 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     let Some((since, done)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2) }) }) else { return };
     // 遮了很久才揭开：多半是从别的虚拟桌面切回来，不是刚打开
     if ev == EVENT_OBJECT_UNCLOAKED && since.elapsed() > WAIT { if done { fade(h, false); } quiet(h, false); return; }
-    if hold(h, at, done) { return; }
+    let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
+    if hold(h, at, done, fresh) { return; }
     if done { fade(h, false); }
     quiet(h, false);
 }
@@ -456,7 +461,7 @@ unsafe fn click(raw: HRAWINPUT) {
 }
 
 /// 藏住刚露面的窗口并通知界面；返回是否藏住了
-unsafe fn hold(h: HWND, at: u32, done: bool) -> bool {
+unsafe fn hold(h: HWND, at: u32, done: bool, fresh: bool) -> bool {
     if !ARMED.load(Ordering::Relaxed) { return false; }
     let late = || GetTickCount().wrapping_sub(at);
     // 托盘菜单、对话框、工具窗口一类本来就不做，不记日志
@@ -464,15 +469,49 @@ unsafe fn hold(h: HWND, at: u32, done: bool) -> bool {
     if frame(h).is_none() { miss("打开", h, "取不到窗口边框"); return false; }
     // 提前藏好的直接用；否则现在藏。改样式要等对方线程处理消息，它正忙时会拖很久，先试一下
     if !(done && layered(h)) {
-        let why = if late() > LATE { "轮到时窗口已经露面太久" } else if layered(h) { "窗口自带透明效果" } else if !awake(h, LATE.saturating_sub(late()).max(1)) { "应用正忙，来不及藏" } else if !fade(h, true) { "藏不住" } else { "" };
+        // 画面由显卡直接合成的新窗口（飞书等 Chromium 内核的应用）：画出第一帧之前屏幕上什么都没有，晚一点藏也看不出来
+        let blank = fresh && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
+        let why = if late() > LATE && !blank { "轮到时窗口已经露面太久" } else if layered(h) { "窗口自带透明效果" } else if !awake(h, LATE.saturating_sub(late()).max(1)) {
+            // 冷启动时应用常常从创建窗口一路忙到显示之后：放进慢队列接着等
+            if blank { SLOW.lock().unwrap().push((h.0 as isize, Instant::now())); tick(); return true; }
+            "应用正忙，来不及藏"
+        } else if !fade(h, true) { "藏不住" } else { "" };
         if !why.is_empty() { miss("打开", h, why); return false; }
     }
     #[cfg(feature = "shot")]
     log(&format!("藏住新窗口用时 {} ms 提前={done}", late()));
+    keep(h);
+    true
+}
+/// 已经藏住：记下并通知界面开始动画
+fn keep(h: HWND) {
     HELD.lock().unwrap().push((h.0 as isize, Instant::now()));
     tick();
-    let _ = PostMessageW(Some(HWND(EYE.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_BORN), LPARAM(h.0 as isize));
-    true
+    unsafe { let _ = PostMessageW(Some(HWND(EYE.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_BORN), LPARAM(h.0 as isize)); }
+}
+/// 刚创建、还没露过面的窗口
+static FRESH: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// 露面时应用正忙、暂时藏不了的新窗口：(窗口, 何时露面)
+static SLOW: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
+/// 最多等这么久；再久第一帧多半已经画出来，藏了反而会闪一下
+const PATIENT: Duration = Duration::from_millis(300);
+/// 应用一有空就把慢队列里的窗口藏住；返回还有没有在等的
+fn patient() -> bool {
+    let v = SLOW.lock().unwrap().clone();
+    for (id, t) in v {
+        let h = hw(id);
+        let gone = !shown(h);
+        if !gone && t.elapsed() <= PATIENT && !awake(h, 2) { continue; }
+        SLOW.lock().unwrap().retain(|x| x.0 != id);
+        if !gone && t.elapsed() <= PATIENT && !layered(h) && fade(h, true) {
+            log(&format!("打开动画: 应用忙了 {} 毫秒才藏住 [{}]", t.elapsed().as_millis(), tasks::class_of(h)));
+            keep(h);
+            continue;
+        }
+        quiet(h, false);
+        if !gone { miss("打开", h, if t.elapsed() > PATIENT { "应用忙了太久，没能藏住" } else { "藏不住" }); }
+    }
+    !SLOW.lock().unwrap().is_empty()
 }
 /// 动画线程接手；已经到点放出来的不再处理
 fn take(h: isize) -> bool { let mut v = HELD.lock().unwrap(); let n = v.len(); v.retain(|x| x.0 != h); v.len() < n }
