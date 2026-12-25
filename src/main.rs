@@ -19,6 +19,7 @@ mod glide;
 mod helper;
 mod hot;
 mod island;
+mod jshost;
 mod jump;
 mod launcher;
 mod layout;
@@ -300,6 +301,7 @@ fn main() {
     if let Some(c) = args.first().and_then(|a| admin::entry(a)) { std::process::exit(c); }
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
+        Some("--plugin-host") => { jshost::main(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
