@@ -406,6 +406,7 @@ impl App {
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
     pub fn draw_toast(&mut self) {
+        if self.away() { return self.home(|a| a.draw_toast()); }
         let Some(mut p) = self.toast.take() else { return };
         self.render(&mut p);
         self.toast = Some(p);

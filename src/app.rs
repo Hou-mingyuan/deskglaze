@@ -1130,7 +1130,7 @@ impl App {
     }
     fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
 
-    fn note(&mut self, n: usize) {
+    pub fn note(&mut self, n: usize) {
         match n {
             NOTE_WALL => {
                 if self.cfg.accent_auto {
@@ -1189,7 +1189,7 @@ impl App {
             // 显卡出错等：退回系统模糊
             NOTE_LENS => { self.each(|a| a.close_pop()); self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             // 面板或横幅的玻璃画好了第一帧
-            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if a.toast.is_some() { a.draw_toast(); } }),
+            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
             NOTE_PICS => self.draw_prefs(),
