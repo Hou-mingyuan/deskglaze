@@ -593,11 +593,22 @@ impl Surface {
         let _ = c.SetBottomRightRadius(v);
     }
 
+    /// 首帧提交前沿用系统模糊，提交后通知界面线程重画。
+    pub fn defer_lens(&self, note: usize) {
+        if let Some((p, _)) = self.glass.as_ref().and_then(|gl| gl.pane.as_ref()) {
+            p.notify_on_present(note);
+        }
+    }
+
     /// 真玻璃开着时把形状交给它，并在两种画刷之间切换；返回图层应有的不透明度
     fn lens(&self, gl: &Glass, v: &[(R, f32)], op: f32) -> f32 {
         let Some((p, b)) = &gl.pane else { return op };
-        let (live, s) = (self.liquid.get(), self.scale);
-        p.shapes(if live { v.iter().map(|(r, k)| ([r.x * s, r.y * s, r.w * s, r.h * s], k * s)).collect() } else { vec![] }, op);
+        let (liquid, s) = (self.liquid.get(), self.scale);
+        let shapes = if liquid {
+            v.iter().map(|(r, k)| ([r.x * s, r.y * s, r.w * s, r.h * s], k * s)).collect()
+        } else { vec![] };
+        let ready = p.shapes(shapes, op);
+        let live = liquid && ready;
         if gl.live.replace(live) != live {
             let b = if live { b } else { &gl.brush };
             let _ = gl.visual.SetBrush(b);
@@ -613,7 +624,7 @@ impl Surface {
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let op = self.lens(gl, v, op);
-        let brush = match &gl.pane { Some((_, b)) if self.liquid.get() => b, _ => &gl.brush };
+        let brush = match &gl.pane { Some((_, b)) if gl.live.get() => b, _ => &gl.brush };
         let clip = |k: &RectangleClip, r: R, rad: f32| -> Result<()> {
             k.SetLeft(r.x * s)?;
             k.SetTop(r.y * s)?;

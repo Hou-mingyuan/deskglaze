@@ -68,6 +68,8 @@ pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
     pub at: At,
+    // App::fg 只跟踪外部应用，单独记住打开控制中心前处于前台的设置窗口。
+    restore_prefs: Option<HWND>,
     hits: Vec<(R, Act)>,
     pub mouse: (f32, f32),
     pub scroll: f32,
@@ -93,7 +95,7 @@ impl Drop for Popup {
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at }
+        Popup { kind, surf, at, restore_prefs: None, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at }
     }
     #[cfg(feature = "shot")]
     pub fn apps_at(&self, k: usize) -> (f32, f32) { self.hits.iter().filter(|h| matches!(h.1, Act::App(_))).nth(k).map(|h| (h.0.x + h.0.w / 2.0, h.0.y + h.0.h / 2.0)).unwrap_or((-1.0, -1.0)) }
@@ -286,7 +288,13 @@ impl App {
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
         let toast = matches!(kind, Kind::Toast(_));
-        let p = Popup::new(kind, surf, at);
+        let mut p = Popup::new(kind, surf, at);
+        if matches!(p.kind, Kind::Control) {
+            let fg = unsafe { GetForegroundWindow() };
+            if self.is_prefs(fg.0 as isize) { p.restore_prefs = Some(fg); }
+            // 设备信息与玻璃首帧就绪都通过 NOTE_INFO 刷新控制中心。
+            p.surf.defer_lens(crate::NOTE_INFO);
+        }
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
         self.draw_pop();
@@ -300,10 +308,17 @@ impl App {
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
         if matches!(p.kind, Kind::Panel(_)) { self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }
-        // 焦点还给原来的应用
-        // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
-        let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else { self.fg };
-        if front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
+        if front && !cfg!(feature = "shot") {
+            // 设置可能已关闭、最小化或重建，只还给原来那个仍可见的窗口。
+            let prefs = self.prefs.as_ref().filter(|w| !w.min && w.surf.shown.get()).map(|w| w.surf.hwnd);
+            let to = match &p.kind {
+                // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
+                Kind::Menu(_) if self.front() != 0 => tasks::hw(self.front()),
+                Kind::Control => control_target(p.restore_prefs, prefs, tasks::hw(self.fg)),
+                _ => tasks::hw(self.fg),
+            };
+            if !to.0.is_null() { unsafe { let _ = SetForegroundWindow(to); } }
+        }
         // 正在处理右键菜单时 sub 里换进来的是面板，不能动
         if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
         drop(p);
@@ -1168,9 +1183,22 @@ pub fn ago(t: i64) -> String {
 #[allow(dead_code)]
 fn _i(_: Instant) {}
 
+fn control_target(previous: Option<HWND>, visible: Option<HWND>, fallback: HWND) -> HWND {
+    previous.filter(|h| Some(*h) == visible).unwrap_or(fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_restores_only_the_original_visible_settings() {
+        let (app, prefs, other) = (tasks::hw(1), tasks::hw(2), tasks::hw(3));
+        assert_eq!(control_target(Some(prefs), Some(prefs), app), prefs);
+        assert_eq!(control_target(None, Some(prefs), app), app);
+        assert_eq!(control_target(Some(prefs), None, app), app);
+        assert_eq!(control_target(Some(prefs), Some(other), app), app);
+    }
+
     #[test]
     fn calendar() {
         assert_eq!(weekday(2026, 12, 23), 3);
