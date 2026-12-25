@@ -40,7 +40,7 @@ pub enum Act {
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
-    /** 面板里的动作 */ Ui(String), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
+    /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
 
@@ -134,7 +134,7 @@ pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
     pub at: At,
-    hits: Vec<(R, Act)>,
+    pub hits: Vec<(R, Act)>,
     pub mouse: (f32, f32),
     pub scroll: f32,
     pub tab: usize,
@@ -142,6 +142,8 @@ pub struct Popup {
     pub query: String,
     pub month: i32,
     pub drag: Option<(R, Act)>,
+    /// 插件的滑块：现在拖到哪；上次告诉插件的时间和值
+    pub slid: Option<f32>, pub sent: Option<(std::time::Instant, String)>,
     /// 设置列表里正在拖动排序，或松手后还没停稳
     pub carry: Option<crate::glide::Carry>,
     /// 应用面板分组拖拽状态
@@ -181,7 +183,7 @@ impl Drop for Popup {
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     /// 检查窗口句柄是否属于当前菜单或其任意深度的级联子菜单
     pub fn has_hwnd(&self, h: isize) -> bool {
@@ -1275,7 +1277,7 @@ impl App {
                             }
                         }
                     }
-                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
+                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
@@ -1326,6 +1328,7 @@ impl App {
             if let Some(c) = &mut p.carry { c.release(); }
             unsafe { let _ = ReleaseCapture(); }
             if let Act::ModGrip(m) = a { return self.mod_drop(m, x, y); }
+            if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
             if matches!(a, Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
             if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
             return self.draw_pop();
@@ -1429,6 +1432,7 @@ impl App {
                 self.each(|a| { a.layout_dock(); a.draw_bar(); });
             }
             Act::PlugSlide(k) => self.plug_slide(k, v),
+            Act::UiSlide(k) => self.panel_slide(k, v),
             Act::ModGrip(m) => return self.mod_drag(*m),
             // 这里只排先后，画面等下一帧
             Act::PlugGrip(id) => {
@@ -1594,7 +1598,7 @@ impl App {
     pub fn run(&mut self, a: Act) {
         // 留在面板内的操作
         match &a {
-            Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
+            Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里
@@ -1602,6 +1606,12 @@ impl App {
             Act::NoteDel(i) if *i >= crate::update::NOTE_SEE => return,
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
+            Act::UiSet(x, v) => { let (x, v) = (x.clone(), v.clone()); return self.panel_set(&x, &v); }
+            Act::UiAt(x, r, k) => {
+                let m = self.pop.as_ref().map_or((0.0, 0.0), |p| p.mouse);
+                let (x, v) = (x.clone(), format!("{:.0},{:.0}", (m.0 - r.x) / k, (m.1 - r.y) / k));
+                return self.panel_set(&x, &v);
+            }
             // 没有面板的插件只收起提醒；面板已经开着就不动
             Act::PlugOpen(id) => {
                 let id = id.clone();

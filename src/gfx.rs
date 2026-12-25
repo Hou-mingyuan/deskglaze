@@ -296,6 +296,26 @@ impl Gfx {
     }
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    /// 折线
+    pub fn poly(&self, v: &[(f32, f32)], c: C, w: f32) {
+        if self.dry.get() || v.len() < 2 { return; }
+        let at = |p: &(f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        unsafe {
+            let Some((p, o)) = self.rt.GetFactory().ok().and_then(|f| f.CreatePathGeometry().ok()).and_then(|p| Some((p.clone(), p.Open().ok()?))) else { return };
+            o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            for q in &v[1..] { o.AddLine(at(q)); }
+            o.EndFigure(D2D1_FIGURE_END_OPEN);
+            if o.Close().is_ok() { if let Ok(p) = p.cast::<ID2D1Geometry>() { self.line_path(&p, c, w); } }
+        }
+    }
+    /// 圆弧，从正上方顺时针走 v 圈（0..1）；大小不限，边缘平滑
+    pub fn arc(&self, at: (f32, f32), rad: f32, v: f32, c: C, w: f32) {
+        if v >= 0.999 { return self.stroke(R::new(at.0 - rad, at.1 - rad, 2.0 * rad, 2.0 * rad), rad, c, w); }
+        let n = (v * 96.0).ceil().max(1.0);
+        let p: Vec<_> = (0..=n as usize).map(|i| { let a = v * i as f32 / n * std::f32::consts::TAU; (at.0 + rad * a.sin(), at.1 - rad * a.cos()) }).collect();
+        self.poly(&p, c, w);
+        for q in [p[0], p[p.len() - 1]] { self.circle(q.0, q.1, w / 2.0, c); }
+    }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };

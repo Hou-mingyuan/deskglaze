@@ -349,6 +349,28 @@ pub fn run() {
             // 插件面板：打开、执行动作、输入文字后回车
             "ui" => { with(|a| { let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.open_panel(v, popup::At::Mid(w / 2.0)); }); uiwait(); }
             "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
+            // 真的用鼠标点、拖面板控件：uiclick:动作/第几个/横向位置，uislide:动作/拖到哪（0..1）；拖到一半时存一张 slide 图
+            "uiclick" | "uislide" => {
+                let mut q = v.split('/');
+                let (act, n) = (q.next().unwrap_or(""), q.next().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0));
+                let k2 = q.next().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.5);
+                let mut found = None;
+                with(|a| { let s = a.scale; if let Some(p) = &a.pop {
+                    let all: Vec<_> = p.hits.iter().filter(|h| match &h.1 { popup::Act::UiSet(x, _) | popup::Act::UiSlide(x) | popup::Act::UiAt(x, ..) => x == act, _ => false }).collect();
+                    found = all.get(if k == "uiclick" { n as usize } else { 0 }).map(|h| (p.surf.hwnd.0 as isize, h.0, s));
+                } });
+                let Some((h, r, s)) = found else { say(format!("没找到 {act}")); continue };
+                let at = |k: f32| (((r.x + r.w * k) * s) as i32, ((r.y + r.h / 2.0) * s) as i32);
+                if k == "uiclick" { let p = at(k2); emit(Ev::Move(h, p.0, p.1)); emit(Ev::Down(h, 0, p.0, p.1)); emit(Ev::Up(h, 0, p.0, p.1)); }
+                else {
+                    let (a, b) = (at(0.1), at(n));
+                    emit(Ev::Move(h, a.0, a.1)); emit(Ev::Down(h, 0, a.0, a.1));
+                    for i in 1..=20 { emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 20, a.1)); pump(20); }
+                    save("slide");
+                    emit(Ev::Up(h, 0, b.0, b.1));
+                }
+                uiwait();
+            }
             "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
             // 插件的倒计时、唤醒、提醒：盯着 v 毫秒，记下变化和定时器次数

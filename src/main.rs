@@ -8,6 +8,7 @@ mod app;
 mod autostart;
 mod bar;
 mod beat;
+mod canvas;
 mod center;
 mod config;
 mod desk;
