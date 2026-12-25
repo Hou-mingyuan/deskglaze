@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! DeskGlaze：Windows 11 桌面外壳，用 Dock + 顶栏替代系统任务栏。
+//! DeskGlaze：Windows 10 / 11 桌面外壳，用 Dock + 顶栏替代系统任务栏。
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
 #[macro_use]
 mod lang;
@@ -38,6 +38,7 @@ mod tile;
 mod store;
 mod update;
 mod user;
+mod uwp;
 mod view;
 mod wall;
 mod weather;

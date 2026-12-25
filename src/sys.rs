@@ -33,6 +33,18 @@ fn reg_bin(k: PCWSTR, v: PCWSTR) -> Vec<u8> {
     b
 }
 
+/// Windows 11 从 22000 起；读不到时当作新系统
+pub fn win10() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        let mut b = [0u16; 16];
+        let mut n = size_of_val(&b) as u32;
+        let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.is_ok();
+        ok && String::from_utf16_lossy(&b).trim_end_matches('\0').parse::<u32>().is_ok_and(|v| v < 22000)
+    })
+}
+/// 系统主题色，0xAABBGGRR
+pub fn accent_menu() -> Option<u32> { reg_dw(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"), w!("AccentColorMenu")) }
 pub fn transparency() -> bool { reg_dw(THEME, w!("EnableTransparency")).unwrap_or(1) != 0 }
 /// 顶栏 / Dock 跟随「Windows 模式」
 pub fn dark() -> bool {
@@ -76,16 +88,28 @@ pub fn migrate_autostart() {
 /// (桌面总数, 当前序号)
 pub fn desktops() -> (usize, usize) {
     let k = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
-    let (all, cur) = (reg_bin(k, w!("VirtualDesktopIDs")), reg_bin(k, w!("CurrentVirtualDesktop")));
+    let (all, mut cur) = (reg_bin(k, w!("VirtualDesktopIDs")), reg_bin(k, w!("CurrentVirtualDesktop")));
+    // Windows 10 按登录会话分开存
+    if win10() {
+        let mut id = 0u32;
+        unsafe { let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut id); }
+        let k = HSTRING::from(format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\{id}\\VirtualDesktops"));
+        let v = reg_bin(PCWSTR(k.as_ptr()), w!("CurrentVirtualDesktop"));
+        if !v.is_empty() { cur = v; }
+    }
     let n = (all.len() / 16).max(1);
     (n, all.chunks_exact(16).position(|c| c == cur).unwrap_or(0))
 }
 /// 虚拟桌面注册表变化时通知界面（事件驱动，不轮询）
 pub fn watch_desktops(ui: HWND) {
-    let ui = ui.0 as isize;
+    watch_key(ui, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"));
+    if win10() { watch_key(ui, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo")); }
+}
+fn watch_key(ui: HWND, key: PCWSTR) {
+    let (ui, key) = (ui.0 as isize, key.0 as usize);
     let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || unsafe {
         let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() { return; }
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key as _), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() { return; }
         while RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME, None, false).is_ok() {
             let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
             std::thread::sleep(std::time::Duration::from_millis(60));

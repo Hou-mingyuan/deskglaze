@@ -587,11 +587,52 @@ impl Gpu {
     }
 }
 
-/// 一个窗口的实时画面
-struct Cap { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, asked: SizeInt32, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32) }
-impl Drop for Cap { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
+/// 窗口现在的画面（BGRA，不透明）。还没画出内容、整张一个颜色时返回 None，稍后再拍。最后一项：有大片没画过的地方
+fn still(h: HWND) -> Option<(i32, i32, Vec<u8>, bool)> {
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    let (f, mut r) = (frame(h)?, RECT::default());
+    unsafe {
+        GetWindowRect(h, &mut r).ok()?;
+        let (w, t) = (r.right - r.left, r.bottom - r.top);
+        if w < 16 || t < 16 || w > 8192 || t > 8192 { return None; }
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -t, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let Ok(bm) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return None };
+        let old = SelectObject(dc, bm.into());
+        // 2 = PW_RENDERFULLCONTENT
+        let ok = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(2)).as_bool() && !bits.is_null();
+        let _ = GdiFlush();
+        let px = ok.then(|| crop(std::slice::from_raw_parts(bits as *const u8, (w * t * 4) as usize), (w, t), [f.l as i32 - r.left, f.t as i32 - r.top, f.r as i32 - r.left, f.b as i32 - r.top]));
+        SelectObject(dc, old);
+        let _ = DeleteObject(bm.into());
+        let _ = DeleteDC(dc);
+        px.flatten()
+    }
+}
+/// 从 w×h 的画面里裁出 [左, 上, 右, 下]，并设为不透明；全是一个颜色时返回 None
+fn crop(px: &[u8], (w, h): (i32, i32), b: [i32; 4]) -> Option<(i32, i32, Vec<u8>, bool)> {
+    let (l, t, r, b) = (b[0].clamp(0, w), b[1].clamp(0, h), b[2].clamp(0, w), b[3].clamp(0, h));
+    if r <= l || b <= t { return None; }
+    let mut o = Vec::with_capacity(((r - l) * (b - t) * 4) as usize);
+    for y in t..b { o.extend_from_slice(&px[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize]); }
+    // 没画过的地方连透明度都是 0
+    let hollow = o.chunks_exact(4).filter(|p| **p == [0; 4]).count() * 4 > o.len() / 4;
+    for p in o.chunks_exact_mut(4) { p[3] = 255; }
+    let one = o[..4].to_vec();
+    o.chunks_exact(4).any(|p| p != one).then_some((r - l, b - t, o, hollow))
+}
+
+/// 实时捕获
+struct Live { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, asked: SizeInt32 }
+impl Drop for Live { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
+
+/// 一个窗口的画面。Windows 10 去不掉实时捕获的黄色边框，那里没有 live，只拍一张
+/// fresh：窗口刚露面，可能还没画好，还能再等几次
+struct Cap { hwnd: HWND, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32) }
 impl Cap {
     fn new(g: &Gpu, h: HWND) -> Result<Cap> {
+        if crate::sys::win10() { return Ok(Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0) }); }
         let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { f.CreateForWindow(h)? };
         let asked = item.Size()?;
@@ -601,11 +642,31 @@ impl Cap {
         // 去不掉黄色边框的旧系统上不做动画，免得难看
         session.SetIsBorderRequired(false)?;
         session.StartCapture()?;
-        Ok(Cap { pool, session, asked, tex: None, size: (0, 0) })
+        Ok(Cap { hwnd: h, fresh: 0, live: Some(Live { pool, session, asked }), tex: None, size: (0, 0) })
+    }
+    /// 拍一张静态画面，裁到看得见的边框
+    fn still(&mut self, g: &Gpu) -> Result<()> {
+        // 没响应的窗口会让拍照一直等下去
+        if !awake(self.hwnd, 100) { return Ok(()); }
+        if self.fresh > 0 { unsafe { let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN); } }
+        let Some((w, h, px, hollow)) = still(self.hwnd) else { return Ok(()) };
+        if hollow && self.fresh > 0 { self.fresh -= 1; return Ok(()); }
+        let d = D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+        let (mut c, mut v) = (None, None);
+        unsafe {
+            g.dev.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w as u32 * 4, SysMemSlicePitch: 0 }), Some(&mut c))?;
+            let c = c.ok_or_else(windows::core::Error::empty)?;
+            g.dev.CreateShaderResourceView(&c, None, Some(&mut v))?;
+            self.tex = Some((c, v.ok_or_else(windows::core::Error::empty)?, w as u32, h as u32));
+        }
+        self.size = (w, h);
+        Ok(())
     }
     /// 有新画面就取来；返回是否已有画面
     fn poll(&mut self, g: &Gpu) -> Result<bool> {
-        while let Ok(f) = self.pool.TryGetNextFrame() {
+        if self.live.is_none() && self.tex.is_none() { self.still(g)?; }
+        let Some(l) = &mut self.live else { return Ok(self.tex.is_some()) };
+        while let Ok(f) = l.pool.TryGetNextFrame() {
             let n = f.ContentSize()?;
             let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
             unsafe {
@@ -624,9 +685,9 @@ impl Cap {
                 self.size = (n.Width.min(d.Width as i32).max(1), n.Height.min(d.Height as i32).max(1));
             }
             let _ = f.Close();
-            if (n.Width, n.Height) != (self.asked.Width, self.asked.Height) && n.Width > 0 && n.Height > 0 {
-                self.asked = n;
-                self.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
+            if (n.Width, n.Height) != (l.asked.Width, l.asked.Height) && n.Width > 0 && n.Height > 0 {
+                l.asked = n;
+                l.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
             }
         }
         Ok(self.tex.is_some())
@@ -635,7 +696,7 @@ impl Cap {
         let t = Instant::now();
         while !self.poll(g)? {
             if t.elapsed() > Duration::from_millis(ms) { return Ok(false); }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(if self.live.is_some() { 2 } else { 20 }));
         }
         Ok(true)
     }
@@ -737,7 +798,7 @@ impl Fx {
             Cmd::Quit => Ok(()),
         }
     }
-    fn radius(h: HWND) -> f32 { if unsafe { IsZoomed(h) }.as_bool() { 0.0 } else { 8.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0 } }
+    fn radius(h: HWND) -> f32 { if crate::sys::win10() || unsafe { IsZoomed(h) }.as_bool() { 0.0 } else { 8.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0 } }
 
     /// 沿神奇曲线走一遍；有新命令时立即跳到终点
     fn genie(&mut self, cap: &mut Cap, h: HWND, mut b: Box4, s: Spot, rad: f32, back: bool) -> Result<()> {
@@ -824,6 +885,7 @@ impl Fx {
         }
         let g = self.gpu.as_ref().unwrap();
         let mut cap = Cap::new(g, h)?;
+        cap.fresh = 6;
         if !cap.wait(g, 300)? { return Ok(()); }
         let Some(b) = frame(h) else { return Ok(()) };
         let rad = Self::radius(h);
@@ -896,6 +958,17 @@ mod tests {
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0 };
 
+    #[test]
+    fn crops() {
+        // 4×3，每个像素的蓝色是序号
+        let px: Vec<u8> = (0..12u8).flat_map(|i| [i, 0, 0, 0]).collect();
+        assert_eq!(crop(&px, (4, 3), [1, 0, 3, 2]), Some((2, 2, vec![1, 0, 0, 255, 2, 0, 0, 255, 5, 0, 0, 255, 6, 0, 0, 255], false)));
+        assert_eq!(crop(&[[0; 8], [9; 8]].concat(), (4, 1), [0, 0, 4, 1]).map(|x| x.3), Some(true));
+        // 超出的部分截掉；空的、纯色的不要
+        assert_eq!(crop(&px, (4, 3), [-5, 2, 9, 9]).map(|x| (x.0, x.1)), Some((4, 1)));
+        assert_eq!(crop(&px, (4, 3), [3, 0, 3, 2]), None);
+        assert_eq!(crop(&[7; 48], (4, 3), [0, 0, 4, 3]), None);
+    }
     #[test]
     fn genie_ends_match() {
         for i in 0..=10 {

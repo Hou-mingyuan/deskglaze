@@ -4,9 +4,9 @@
 
 <br>
 
-**可自由定制的 Windows 11 桌面外壳：用 Dock + 顶栏替代系统任务栏，外观随心调，功能可用插件扩展。**
+**可自由定制的 Windows 10 / 11 桌面外壳：用 Dock + 顶栏替代系统任务栏，外观随心调，功能可用插件扩展。**
 
-*A customizable desktop shell for Windows 11: a Dock and top bar that replace the taskbar, with adjustable looks and plugin support.*
+*A customizable desktop shell for Windows 10 / 11: a Dock and top bar that replace the taskbar, with adjustable looks and plugin support.*
 
 <br>
 
@@ -14,7 +14,7 @@
 [![Stars](https://img.shields.io/github/stars/perfree/deskglaze?style=for-the-badge&logo=github&color=e0489b)](https://github.com/perfree/deskglaze/stargazers)
 [![Last commit](https://img.shields.io/github/last-commit/perfree/deskglaze?style=for-the-badge&color=17a854)](https://github.com/perfree/deskglaze/commits/main)
 <br>
-![Windows 11](https://img.shields.io/badge/Windows_11-0078D4?style=for-the-badge)
+![Windows 10 / 11](https://img.shields.io/badge/Windows_10%20%2F%2011-0078D4?style=for-the-badge)
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![Win32](https://img.shields.io/badge/纯_Win32-0d6e84?style=for-the-badge)
 
@@ -113,7 +113,7 @@ menu=任务管理器 | open=taskmgr.exe
 
 ## 🔨 构建
 
-需要 Windows 11 和 [Rust](https://rustup.rs/)。
+需要 Windows 11 或 Windows 10 22H2，以及 [Rust](https://rustup.rs/)。
 
 ```sh
 git clone https://github.com/perfree/deskglaze.git

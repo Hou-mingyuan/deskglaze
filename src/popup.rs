@@ -197,7 +197,7 @@ impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         vec![
             mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
-            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l("wt.exe")), sep(),
+            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())), sep(),
             mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
             mi(t!("menu.quit"), Act::Quit),
@@ -226,9 +226,11 @@ impl App {
         let f = self.front();
         let mut v = vec![
             mi(t!("menu.minimize"), Act::Min(f)), mi(t!("menu.zoom"), Act::Zoom(f)), sep(), mi(t!("menu.left"), Act::Keys(vec![VK_LWIN, VK_LEFT])).hint("Win+←"), mi(t!("menu.right"), Act::Keys(vec![VK_LWIN, VK_RIGHT])).hint("Win+→"),
-            mi(t!("menu.snap"), Act::Keys(vec![VK_LWIN, VK_Z])).hint("Win+Z"), sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
+            sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
             mi(t!("menu.desk.new"), Act::Keys(vec![VK_LWIN, VK_CONTROL, VK_D])),
         ];
+        // 贴靠布局是 Windows 11 才有的
+        if !crate::sys::win10() { v.insert(5, mi(t!("menu.snap"), Act::Keys(vec![VK_LWIN, VK_Z])).hint("Win+Z")); }
         if let Some(w) = self.active() {
             v.push(sep());
             for x in self.wins.iter().filter(|x| x.key == w.key).take(12) { v.push(mi(&shorten(&x.title, 36), Act::Activate(x.hwnd)).check(x.hwnd == f)); }
@@ -916,8 +918,8 @@ impl App {
                     n += 1;
                     let win = |k: &[VIRTUAL_KEY]| Act::Keys(std::iter::once(VK_LWIN).chain(k.iter().copied()).collect());
                     let a = match id {
-                        "shot" => win(&[VK_SHIFT, VK_S]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
-                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l("wt.exe"), "files" => l("explorer.exe"),
+                        "shot" => win(&[VK_SHIFT, VK_S]), "record" if crate::sys::win10() => win(&[VK_G]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
+                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
                         "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };
                     g.fill(b, g.soft(13.0), g.card());

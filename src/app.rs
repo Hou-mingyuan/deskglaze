@@ -416,7 +416,7 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
     g.enable_glass(c.needs_glass());
-    crate::lens::set(c.lens && g.has_glass() && c.any_liquid(), ctl);
+    crate::lens::set(c.lens && g.can_lens() && c.any_liquid(), ctl);
     crate::tile::ON.store(c.tile, SeqCst);
 }
 

@@ -4,7 +4,7 @@ version = "0.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/perfree/deskglaze"
-description = "可自由定制、支持插件的 Windows 11 桌面外壳（Dock + 顶栏）"
+description = "可自由定制、支持插件的 Windows 10 / 11 桌面外壳（Dock + 顶栏）"
 
 [features]
 # 离屏自检：不显示任何窗口，把界面画成图片并统计耗时（见 src/shot.rs）

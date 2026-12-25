@@ -739,7 +739,13 @@ impl App {
         let i = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid).cloned();
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
-        if let Some(i) = i { tray::click(&i, btn, ph, p.x, p.y); }
+        let Some(i) = i else { return };
+        // Windows 安全中心只在第一次登记时说明点击发给谁，之后只更新图案；我们启动得比它晚就无从得知，直接打开它
+        if i.cbmsg == 0 && i.exe.to_lowercase().ends_with("\\securityhealthsystray.exe") {
+            if btn < 2 && matches!(ph, tray::Phase::Up) { tasks::launch("windowsdefender:", ""); }
+            return;
+        }
+        tray::click(&i, btn, ph, p.x, p.y);
     }
 
     pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {

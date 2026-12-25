@@ -261,6 +261,7 @@ pub fn zoom(h: isize) {
 // ---------- 图标与名称 ----------
 
 pub fn shell_icon(target: &str, size: i32) -> Option<Pixels> {
+    if let Some(p) = crate::uwp::icon(target, size) { return Some(p); }
     unsafe {
         let it: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
         let hb = it.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
@@ -649,6 +650,13 @@ fn env_path(s: &str) -> String {
     let mut b = [0u16; 2048];
     let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;
     if n == 0 || n > b.len() { s.into() } else { String::from_utf16_lossy(&b[..n - 1]) }
+}
+
+/// Windows 10 不一定装了 Windows Terminal，没有就用 PowerShell
+pub fn terminal() -> &'static str {
+    // 应用别名是一种特殊链接，exists() 会说它不存在
+    let has = || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wt.exe").symlink_metadata().is_ok()));
+    if !crate::sys::win10() || has() { "wt.exe" } else { "powershell.exe" }
 }
 
 pub fn launch(target: &str, args: &str) {
