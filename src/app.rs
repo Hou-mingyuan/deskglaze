@@ -45,6 +45,8 @@ pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
+pub const T_APPS_TIP: usize = 27;
+pub const T_MENU_SUB: usize = 28;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -334,6 +336,8 @@ pub struct App {
     /// 应用面板里正在做悬浮动画的格子
     pub lift: std::cell::RefCell<Vec<crate::launcher::Lift>>,
     lift_at: Instant,
+    /// 应用面板最近一帧的布局几何（用于分组拖拽、提示气泡与方向键导航）
+    pub apps_geo: RefCell<crate::launcher::AppsGeo>,
     wheel: i32,
     /// 音乐条：该不该跳、是否还在动、上一帧的时刻，以及灵动岛上的小图层
     dance: bool,
@@ -454,7 +458,7 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
@@ -1063,12 +1067,12 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool { self.beating || self.prefs_moving() || self.bar.moving() || self.rest.iter().any(|v| v.bar.moving()) || self.lift.borrow().iter().any(|l| l.moving()) || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving()) }
+    pub fn animating(&self) -> bool { self.beating || self.prefs_moving() || self.bar.moving() || self.rest.iter().any(|v| v.bar.moving()) || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving()) }
 
     pub fn tick(&mut self) {
         if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
         if self.beating { self.beat_tick(); }
-        self.on_pop(|a| a.lift_tick());
+        self.on_pop(|a| { a.lift_tick(); a.apps_drag_tick(); });
         if self.prefs_moving() {
             if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.wheel.set(None); }
             self.glide.frame();
@@ -1119,15 +1123,18 @@ impl App {
         };
         if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.sub.is_some() && h != 0 {
+            if self.is_sub_child(h) { return self.in_sub_child(|a| a.route(e)); }
             if self.is_sub(h) { return self.in_sub(|a| a.route(e)); }
             match &e {
                 // 菜单开着时，键盘归菜单；点面板别处只收起菜单
                 Ev::Key(_, k) if self.is_pop(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
                 Ev::Char(..) if self.is_pop(h) => return,
-                Ev::Down(..) | Ev::Dbl(..) => { self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
-                Ev::Wheel(..) => self.sub = None,
+                Ev::Down(..) | Ev::Dbl(..) => { self.untimer(T_MENU_SUB); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
+                Ev::Wheel(..) => { self.untimer(T_MENU_SUB); self.sub = None; }
                 _ => {}
             }
+        } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
+            return self.in_pop_child(|a| a.route(e));
         }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
         self.route(e)
@@ -1219,6 +1226,11 @@ impl App {
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
+            Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
+            Ev::Timer(T_MENU_SUB) => {
+                self.untimer(T_MENU_SUB);
+                self.on_pop(|a| if a.sub.is_some() { a.in_sub(|a| a.menu_sub_fire()); } else { a.menu_sub_fire(); });
+            }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
@@ -1311,6 +1323,7 @@ impl App {
             }
             Ev::Key(h, k) => {
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.tray_drag.is_some() { self.tray_drag_cancel(); return; }
+                if VIRTUAL_KEY(k) == VK_ESCAPE && self.apps_drag_cancel() { return; }
                 if self.is_pop(h) { self.pop_key(k) }
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
@@ -1323,6 +1336,7 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
+                else if self.is_pop(h) && self.apps_drag_cancel() {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
@@ -1528,12 +1542,48 @@ impl App {
     }
 
     pub fn is_sub(&self, h: isize) -> bool { self.sub.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
+    pub fn is_sub_child(&self, h: isize) -> bool { self.sub.as_ref().and_then(|p| p.child.as_deref()).is_some_and(|c| c.surf.hwnd.0 as isize == h) }
+    pub fn is_pop_child(&self, h: isize) -> bool { self.pop.as_ref().and_then(|p| p.child.as_deref()).is_some_and(|c| c.surf.hwnd.0 as isize == h) }
     /// 在右键菜单的上下文中执行，做法与 in_prefs 相同
     pub fn in_sub(&mut self, f: impl FnOnce(&mut Self)) {
         std::mem::swap(&mut self.pop, &mut self.sub);
         f(self);
         std::mem::swap(&mut self.pop, &mut self.sub);
-        if std::mem::take(&mut self.leave) { self.sub = None; self.close_pop(); } else if self.sub.is_none() { self.draw_pop(); }
+        if std::mem::take(&mut self.leave) { self.sub = None; self.close_pop(); } else if self.sub.is_none() { self.draw_pop(); self.apps_focus(); }
+    }
+    /// 在面板右键菜单的级联二级菜单上下文中执行；二级菜单动作触发收起时连同父菜单一并关闭
+    pub fn in_sub_child(&mut self, f: impl FnOnce(&mut Self)) {
+        let Some(mut parent) = self.sub.take() else { return };
+        let Some(child) = parent.child.take() else { self.sub = Some(parent); return; };
+        let host = self.pop.take();
+        self.pop = Some(*child);
+        self.sub = host;
+        f(self);
+        let after_child = self.pop.take();
+        let after_host = self.sub.take();
+        self.pop = after_host;
+        if let Some(c) = after_child {
+            parent.child = Some(Box::new(c));
+            self.sub = Some(parent);
+        } else {
+            self.untimer(T_MENU_SUB);
+            drop(parent);
+            if std::mem::take(&mut self.leave) { self.close_pop(); } else { self.draw_pop(); self.apps_focus(); }
+        }
+    }
+    /// 在独立顶层菜单的级联二级菜单上下文中执行
+    pub fn in_pop_child(&mut self, f: impl FnOnce(&mut Self)) {
+        let Some(mut parent) = self.pop.take() else { return };
+        let Some(child) = parent.child.take() else { self.pop = Some(parent); return; };
+        self.pop = Some(*child);
+        f(self);
+        if let Some(c) = self.pop.take() {
+            parent.child = Some(Box::new(c));
+            self.pop = Some(parent);
+        } else {
+            self.untimer(T_MENU_SUB);
+            drop(parent);
+        }
     }
     /// 在鼠标处打开右键菜单，面板不关闭
     pub fn open_sub(&mut self, m: Vec<Mi>, x: i32, y: i32) {

@@ -11,9 +11,9 @@ pub struct Pin {
     pub icon: String,
 }
 
-/// 应用面板里的分组：名称，以及里面的应用标识、文件或文件夹路径
+/// 应用面板里的分组：名称、包含项以及是否折叠
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Group { pub name: String, pub items: Vec<String> }
+pub struct Group { pub name: String, pub items: Vec<String>, pub fold: bool }
 /// 分组名去掉配置文件里有特殊含义的字符，过长的截短
 pub fn group_name(s: &str) -> String { s.replace(['|', '\n', '\r'], " ").trim().chars().take(24).collect::<String>().trim().into() }
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +90,7 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -295,6 +295,7 @@ impl Config {
                 }
                 "hide" => c.hidden.push(v.into()),
                 "group" => { c.group_new(v); }
+                "group_fold" => { c.group_new(v); c.group_fold(v, true); }
                 "group_item" => if let Some((g, t)) = v.split_once('|') { c.group_put(g, t.trim()); },
                 "mute" => c.mutes.push(v.into()),
                 "tray" => if let Some((k, on)) = v.rsplit_once('|') { c.trays.push((k.into(), on.trim() == "1")); },
@@ -346,6 +347,7 @@ impl Config {
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for g in &self.groups {
             s += &format!("group={}\n", g.name);
+            if g.fold { s += &format!("group_fold={}\n", g.name); }
             for t in &g.items { s += &format!("group_item={}|{t}\n", g.name); }
         }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
@@ -478,7 +480,58 @@ impl Config {
     /// 建一个分组；已有同名的就用原来那个
     pub fn group_new(&mut self, name: &str) {
         let n = group_name(name);
-        if !n.is_empty() && !self.groups.iter().any(|g| g.name == n) { self.groups.push(Group { name: n, items: vec![] }); }
+        if !n.is_empty() && !self.groups.iter().any(|g| g.name == n) { self.groups.push(Group { name: n, items: vec![], fold: false }); }
+    }
+    /// 设置或切换分组折叠状态
+    pub fn group_fold(&mut self, name: &str, fold: bool) {
+        let n = group_name(name);
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == n) { g.fold = fold; }
+    }
+    pub fn group_toggle_fold(&mut self, name: &str) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.name == name) else { return false };
+        g.fold = !g.fold;
+        true
+    }
+    pub fn group_fold_all(&mut self, fold: bool) -> bool {
+        let mut changed = false;
+        for g in &mut self.groups { if g.fold != fold { g.fold = fold; changed = true; } }
+        changed
+    }
+    /// 将分组移动到第 to_idx 位（0-based）
+    pub fn group_move(&mut self, name: &str, to_idx: usize) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.name == name) else { return false };
+        let to = to_idx.min(self.groups.len().saturating_sub(1));
+        if from == to { return false; }
+        let g = self.groups.remove(from);
+        self.groups.insert(to, g);
+        true
+    }
+    /// 分组上下移动一格
+    pub fn group_shift(&mut self, name: &str, delta: i32) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.name == name) else { return false };
+        let to = (from as isize + delta as isize).clamp(0, self.groups.len().saturating_sub(1) as isize) as usize;
+        self.group_move(name, to)
+    }
+    /// 将 target 按可见同伴顺序 peers（不含 target）排到目标分组的第 to_idx 位；允许跨分组移动并保留隐藏/离线项相对位置
+    pub fn group_transfer_item(&mut self, from: &str, to: &str, target: &str, peers: &[String], to_idx: Option<usize>) -> bool {
+        if target.is_empty() { return false; }
+        let Some(fi) = self.groups.iter().position(|g| g.name == from) else { return false };
+        let Some(ti) = self.groups.iter().position(|g| g.name == to) else { return false };
+        if !self.groups[fi].items.iter().any(|x| x == target) { return false; }
+        let old = self.groups.clone();
+        self.groups[fi].items.retain(|x| x != target);
+        if fi != ti { self.groups[ti].items.retain(|x| x != target); }
+        let dst = &mut self.groups[ti].items;
+        let at = match to_idx {
+            None => dst.len(),
+            Some(0) => peers.first().and_then(|p| dst.iter().position(|x| x == p)).unwrap_or(0),
+            Some(idx) => {
+                let idx = idx.min(peers.len());
+                peers.get(idx - 1).and_then(|p| dst.iter().position(|x| x == p)).map(|i| i + 1).unwrap_or(dst.len())
+            }
+        };
+        dst.insert(at, target.into());
+        self.groups != old
     }
     /// 改名；名字空着或与别的分组重复时不改
     pub fn group_rename(&mut self, old: &str, name: &str) -> bool {
@@ -663,12 +716,35 @@ mod tests {
     }
     #[test]
     fn groups() {
-        let mut c = Config::parse("group=空的\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|shell:AppsFolder\\x!App\n");
-        assert_eq!(c.groups.iter().map(|g| (&g.name[..], g.items.len())).collect::<Vec<_>>(), [("空的", 0), ("工作", 2)]);
+        let mut c = Config::parse("group=空的\ngroup_fold=空的\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|shell:AppsFolder\\x!App\n");
+        assert_eq!(c.groups.iter().map(|g| (&g.name[..], g.items.len(), g.fold)).collect::<Vec<_>>(), [("空的", 0, true), ("工作", 2, false)]);
         assert_eq!(Config::parse(&c.text()).groups, c.groups);
         assert!(!c.group_rename("空的", "工作") && !c.group_rename("空的", " | ") && c.group_rename("空的", "a|b"));
         c.group_take("工作", "D:\\a b.docx");
         assert_eq!((&c.groups[0].name[..], c.groups[1].items.len()), ("a b", 1));
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+
+        // 分组折叠与排序
+        assert!(c.group_toggle_fold("a b") && !c.groups[0].fold);
+        assert!(c.group_fold_all(true) && c.groups.iter().all(|g| g.fold));
+        assert!(c.group_move("工作", 0));
+        assert_eq!(c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["工作", "a b"]);
+        assert!(!c.group_shift("工作", -1) && c.group_shift("工作", 1));
+        assert_eq!(c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["a b", "工作"]);
+
+        // 组内排序（保留隐藏/离线项相对位置）与跨组移动去重
+        c.group_put("工作", "hidden_missing");
+        c.group_put("工作", "b");
+        c.group_put("工作", "c");
+        // 当前工作组：[x!App, hidden_missing, b, c]，可见项（不含 x!App）为 [b, c]
+        assert!(c.group_transfer_item("工作", "工作", "shell:AppsFolder\\x!App", &["b".into(), "c".into()], Some(1)));
+        assert_eq!(c.groups[1].items, ["hidden_missing", "b", "shell:AppsFolder\\x!App", "c"]);
+        // 移到「a b」开头（已有重复项也会去重）
+        c.group_put("a b", "d");
+        c.group_put("a b", "c");
+        assert!(c.group_transfer_item("工作", "a b", "c", &["d".into()], Some(0)));
+        assert_eq!(c.groups[0].items, ["c", "d"]);
+        assert_eq!(c.groups[1].items, ["hidden_missing", "b", "shell:AppsFolder\\x!App"]);
         assert_eq!(Config::parse(&c.text()).groups, c.groups);
     }
 
