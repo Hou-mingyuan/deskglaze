@@ -22,7 +22,10 @@ pub struct El {
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
 /// 图片只能写文件名：先找插件的数据目录，再找插件文件夹
-fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && crate::tasks::is_image(s) }
+pub(crate) fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && crate::tasks::is_image(s) }
+pub(crate) fn pic_file(id: &str, dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    name_ok(name).then(|| [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file())).flatten()
+}
 
 pub fn el(s: &str) -> Option<El> {
     let s = s.trim();
@@ -80,8 +83,8 @@ pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
             // 新元素自己的选项；写在旧元素上还是当作不认识，原来怎么显示就怎么显示
             "min" | "max" | "step" if e.tag == Tag::Slider => if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-1e6, 1e6)) { *(match k { "min" => &mut e.lo, "max" => &mut e.hi, _ => &mut e.step }) = n; },
             "options" if e.tag == Tag::Select => e.labels = v.split(',').map(|x| clean(x, 24)).filter(|x| !x.is_empty()).take(8).collect(),
-            "w" if e.tag == Tag::Canvas => e.w = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(10.0, 4000.0)),
-            "draw" if e.tag == Tag::Canvas => e.draw = crate::canvas::parse(v),
+            "w" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.w = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(10.0, 4000.0)),
+            "draw" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.draw = crate::canvas::parse(v),
             _ => return false,
         }
         true
@@ -505,7 +508,8 @@ impl App {
                 Tag::Canvas => {
                     let q = R { h: r.h - 4.0, ..r };
                     let k = if e.w > 0.0 { q.w / e.w } else { 1.0 };
-                    crate::canvas::draw(g, q, k, &e.draw);
+                    let dir = q_dir(self, id);
+                    crate::canvas::draw(g, q, k, self.scale, &e.draw, |f, sz| pic_file(id, &dir, f).and_then(|p| self.icons.pic(&p.to_string_lossy(), sz)));
                     if !e.act.is_empty() { inside(hits, q, Act::UiAt(e.act.clone(), q, k)); }
                 }
                 Tag::Input | Tag::Gap | Tag::Isle | Tag::Columns | Tag::Col | Tag::End => {}

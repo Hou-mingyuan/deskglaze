@@ -52,14 +52,14 @@ pub const ISLE_MUSIC: &str = ":music";
 pub enum Level { Passive, #[default] Active, Urgent }
 /// 灵动岛上的一个活动，变量已经算好
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Show { pub line: Line, pub sub: String, pub level: Level }
-/// 没有文字就是不上岛
+pub struct Show { pub line: Line, pub sub: String, pub level: Level, pub w: f32, pub draw: Vec<crate::canvas::Op> }
+/// 没有文字也没有画布就是不上岛
 fn show(e: &El, icon: u32, mut f: impl FnMut(&str) -> String) -> Option<Show> {
     let mut f = |s: &str| f(s).chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string();
     let value = f(&e.value).trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
     let line = Line { text: f(&e.text), icon: if e.icon != 0 { e.icon } else { icon }, color: e.color, value, ..Default::default() };
     let sub = f(&e.sub);
-    (!line.text.is_empty()).then_some(Show { line, sub, level: e.level })
+    (!line.text.is_empty() || !e.draw.is_empty()).then_some(Show { line, sub, level: e.level, w: e.w, draw: e.draw.clone() })
 }
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
@@ -408,6 +408,8 @@ impl Plugin {
     }
     /// 岛上显示的内容；官方的灵动岛就是正在播放的那一行
     pub fn isle_bar(&self) -> &Line { self.isle.as_ref().map_or(&self.bar, |i| &i.line) }
+    pub fn isle_draw(&self) -> &[crate::canvas::Op] { self.isle.as_ref().map_or(&[], |i| &i.draw) }
+    pub fn isle_w(&self) -> f32 { self.isle.as_ref().map_or(0.0, |i| i.w) }
     pub fn isle_sub(&self) -> &str { self.isle.as_ref().map(|i| i.sub.as_str()).filter(|s| !s.is_empty()).unwrap_or(if self.sub.is_empty() { &self.name } else { &self.sub }) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();

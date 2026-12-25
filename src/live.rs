@@ -249,6 +249,8 @@ mod tests {
         assert_eq!((v[1].on, v[4].lo, v[4].hi, v[4].value.as_str()), (Some(true), 5.0, 60.0, "7"));
         let v = ui(r#"[{"tag":"canvas","draw":["circle 1 1 1 fg","text 0 0 9 9 9 l fg a;circle 1 1 1 fg",5]},{"tag":"canvas","draw":"circle 1 1 1 fg;circle 1 1 1 fg"},{"tag":"select","options":["天","周"]}]"#);
         assert_eq!((v[0].draw.len(), v[1].draw.len(), v[2].labels.len()), (2, 2, 2));
+        let i = out(r#"{"t":"out","id":"a","island":{"w":180,"draw":["img 10 4 18 18 4 a.png","ring 50 13 6 2 0.7 accent"]}}"#).isle.unwrap().unwrap();
+        assert_eq!((i.w, i.draw.len()), (180.0, 2));
     }
     #[test]
     fn reading() {
