@@ -174,6 +174,20 @@ fn fade(h: HWND, on: bool) -> bool {
     }
     false
 }
+/// 是否仍按我们设的那样透明着
+fn veiled(h: HWND) -> bool {
+    let (mut a, mut f) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    layered(h) && unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f)) }.is_ok() && f.contains(LWA_ALPHA) && a <= 1
+}
+/// 会自己改窗口样式或透明度的窗口（如某些自绘界面的远程软件）：藏不住，
+/// 硬做动画会同时看到真窗口和变形的画面。发现一次就记下，以后只用系统动画
+static SHY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+fn shy(h: HWND) -> bool { SHY.lock().unwrap().contains(&(h.0 as isize)) }
+fn mark_shy(h: HWND) {
+    let mut v = SHY.lock().unwrap();
+    v.retain(|x| *x != h.0 as isize && unsafe { IsWindow(Some(hw(*x))) }.as_bool());
+    v.push(h.0 as isize);
+}
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
     let v = BOOL::from(on);
@@ -302,9 +316,9 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     let id = h.0 as isize;
     if ev != EVENT_OBJECT_SHOW {
-        if ev == EVENT_OBJECT_DESTROY { PREP.lock().unwrap().retain(|x| x.0 != id); return; }
+        if ev == EVENT_OBJECT_DESTROY { SHY.lock().unwrap().retain(|x| *x != id); PREP.lock().unwrap().retain(|x| x.0 != id); return; }
         // 刚创建或刚隐藏。已经在显示的来不及了
-        if ARMED.load(Ordering::Relaxed) && !IsWindowVisible(h).as_bool() && maybe_main(h) && quiet(h, true) {
+        if ARMED.load(Ordering::Relaxed) && !IsWindowVisible(h).as_bool() && maybe_main(h) && !shy(h) && quiet(h, true) {
             let mut v = PREP.lock().unwrap();
             v.retain(|x| x.0 != id);
             v.push((id, Instant::now(), false));
@@ -678,6 +692,7 @@ impl Fx {
             let end = k >= 1.0 || self.busy();
             let g = self.gpu.as_ref().unwrap();
             let _ = cap.poll(g);
+            if back && !veiled(h) { mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
             // 收起：由慢到快；展开：由快到慢
             let t = if end { if back { 0.0 } else { 1.0 } } else if back { (1.0 - k).powf(1.6) } else { k.powf(1.25) };
@@ -731,6 +746,8 @@ impl Fx {
     fn appear(&mut self, c: &Cmd, h: HWND, s: Spot, done: &mut bool) -> Result<()> {
         let open = matches!(c, Cmd::Open(..));
         if open && !take(h.0 as isize) || !quiet(h, true) { return Ok(()); }
+        // 藏不住的窗口，还原时直接交给系统
+        if !open && shy(h) { quiet(h, false); return Ok(()); }
         let _q = Quiet(h);
         // 新窗口在露面时就已藏住
         if !open && !fade(h, true) { return Ok(()); }
@@ -747,6 +764,7 @@ impl Fx {
         if !cap.wait(g, 300)? { return Ok(()); }
         let Some(b) = frame(h) else { return Ok(()) };
         let rad = Self::radius(h);
+        if !veiled(h) { mark_shy(h); return Ok(()); }
         g.draw(&cap, (3, 100), 2.0, rad, 0.0, 0.0, |u, v| genie(b, s, 1.0, u, v))?;
         g.show(None);
         self.genie(&mut cap, h, b, s, rad, true)?;
