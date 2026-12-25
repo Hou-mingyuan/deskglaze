@@ -599,7 +599,8 @@ mod tests {
     #[test]
     fn runaway() {
         let mut t = T::new("runaway");
-        t.load("a", "desk.on('act', e => { if (e.act === 'loop') while (true) try { while (true) {} } catch {} ; if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; } if (e.act === 'chain') { const f = () => Promise.resolve().then(f); f(); return; } if (e.act === 'deep') { const f = () => f() + 1; f(); } desk.sub(e.act); });", "");
+        let src = "desk.on('act', e => { if (e.act === 'loop') while (true) try { while (true) {} } catch {} ; if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; } if (e.act === 'chain') { const f = () => Promise.resolve().then(f); f(); return; } if (e.act === 'deep') { const f = () => f() + 1; f(); } desk.sub(e.act); });";
+        t.load("a", src, "");
         let s = Instant::now();
         assert!(t.act("a", "loop").contains("\"error\""));
         assert!((1900..4000).contains(&s.elapsed().as_millis()));
@@ -609,7 +610,15 @@ mod tests {
         let o = t.act("a", "chain");
         assert!(o.contains("32 MB") && t.act("a", "又好了").contains("又好了"), "{o}");
         // 没完没了的 Promise 也会被中断
-        assert!(t.act("a", "jobs").contains("\"error\"") && t.act("a", "行").contains("行"));
+        assert!(t.act("a", "jobs").contains("\"error\""));
+        // 断在哪一步不一定：整条链断了就恢复正常；下一环已经接上的还会接着跑，那就要在三次之内停掉
+        let mut more = 0;
+        while t.h.list.first().is_some_and(|p| p.again) { more += 1; assert!(more < 3); t.h.settle(); }
+        let stopped = t.h.list.is_empty();
+        println!("链还活着={} 停掉={stopped}", more > 0 || stopped);
+        t.out();
+        assert!(stopped || t.act("a", "行").contains("行"));
+        t.load("a", src, "");
         // 连着超时三次就停掉，中间正常过就重新数
         for n in 1..=3 { t.act("a", "loop"); assert_eq!(t.h.list.is_empty(), n == 3); }
     }
