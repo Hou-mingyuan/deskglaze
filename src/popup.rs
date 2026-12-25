@@ -631,7 +631,10 @@ impl App {
                     let on = show.contains(&n);
                     let dim = drag.is_some_and(|d| (d.hwnd, d.uid) == (i.hwnd, i.uid));
                     if drag.is_none() && r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
-                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { g.image(b, r.inset(10.0), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 }); }
+                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) {
+                        let n = (self.cfg.bar_icon + 1.0).clamp(16.0, 20.0);
+                        g.image(b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 });
+                    }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
                     hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));
                 }
