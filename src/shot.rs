@@ -237,6 +237,29 @@ pub fn run() {
                 pump(200);
                 list("列出全部窗口");
             }
+            // 双屏（先设 DESKGLAZE_SCREENS=1）：横幅重画后还在主位；在主位最大化、普通位置在副屏的窗口，最小化后归属不变。只用自己建的窗口
+            "stray" => with(|a| {
+                let Some(o) = a.rest.first().map(|v| v.screen) else { return say("只有一块屏".into()) };
+                notify::FRESH.lock().unwrap().push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
+                a.next_toast();
+                let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
+                let was = at(a);
+                a.note(NOTE_GLASS);
+                say(format!("横幅 {was:?} 重画后 {:?} 不变={}", at(a), was.is_some() && was == at(a)));
+                a.toast = None;
+                unsafe {
+                    let Ok(h) = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("stray"), WS_OVERLAPPEDWINDOW, o.left + 200, o.top + 200, 500, 400, None, None, None, None) else { return };
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(h, SW_MAXIMIZE);
+                    let _ = SetWindowPos(h, None, a.screen.left + 100, a.screen.top + 100, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+                    let id = h.0 as isize;
+                    let was = view::note_mon(id);
+                    let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+                    let sys = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize;
+                    say(format!("窗口 主位={} 最小化前={was} 系统说={sys} 我们说={} 正确={}", a.mon, view::mon_of(id), was == a.mon && view::note_mon(id) == a.mon));
+                    let _ = DestroyWindow(h);
+                }
+            }),
             // 上次 cut 以来被裁掉的文字
             "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
             // 面板里每个应用的图标状态
