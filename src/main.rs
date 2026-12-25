@@ -100,6 +100,7 @@ pub enum Ev {
     Char(isize, u16),
     Blur(isize),
     Focus(isize),
+    Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
     Timer(usize),
     Hotkey(usize),
@@ -161,6 +162,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
         WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
+        WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
         WM_MOUSEACTIVATE => {
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
