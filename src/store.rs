@@ -334,7 +334,7 @@ mod tests {
         let h = "a".repeat(64);
         let x = parse(&format!("ref=v\n[todo]\nname=待办清单\ndesc=记事\ntag=效率\nfile=plugin.ini|{h}|5\n[b]\nname=B\ntag=没见过\nfile=plugin.ini|{h}|5\n")).unwrap().list;
         let ids = |p, f: &str| x.iter().filter(|e| e.fits(p, f)).map(|e| e.id.as_str()).collect::<Vec<_>>();
-        assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(7, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
+        assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(KINDS.len() + 1, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
         assert_eq!((ids(0, " TODO 记事 "), ids(0, "效率"), ids(0, "待办 没有")), (vec!["todo"], vec!["todo"], vec![]));
     }
     #[test]
