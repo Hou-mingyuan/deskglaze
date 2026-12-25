@@ -47,8 +47,10 @@ pub struct TrayDrag {
 }
 
 /// 系统状态，所有屏的顶栏共用
-pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String }
-impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new() } } }
+pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String,
+    /// 当前输入法、它登记的图标、此刻该画的图标（空：只显示文字）
+    pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: String, pub ime_pic: String }
+impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: String::new(), ime_pic: String::new() } } }
 
 pub struct Bar {
     pub surf: Surface,
@@ -137,7 +139,7 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Ime, Gap }
 
 /// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
 /// 它的前沿过了谁的中点就越过谁。各项有宽有窄，所以按「把它抽走、后面的往前补齐」来比：结果只取决于 x，不会来回跳
@@ -195,6 +197,13 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
 }
 
 impl App {
+    /// 按这块屏的实际像素取，小图标才清晰
+    fn ime_icon(&self) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        let f = &self.st.ime_pic;
+        if f.is_empty() { return None; }
+        let n = ((self.cfg.bar_icon + 1.0) * self.scale).round() as i32;
+        self.icons.get(&format!("{}{n}:{f}", crate::app::TIP), f, 0, n)
+    }
     fn pieces(&self, m: &str, tray: &[tray::Icon]) -> Vec<Piece> {
         let (g, st, c) = (&self.g, &self.st, &self.cfg);
         let f = c.bar_font;
@@ -228,6 +237,8 @@ impl App {
                 v
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
+            // 几个中文输入法都显示「中」，靠图标区分
+            "ime" if !st.ime.is_empty() && self.ime_icon().is_some() => vec![Piece { w: c.bar_icon + 1.0 + 5.0 + g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Ime }],
             "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), c.bar_bold, Al::C) }],
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
@@ -462,6 +473,11 @@ impl App {
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
+                        }
+                        D::Ime => {
+                            let n = c.bar_icon + 1.0;
+                            if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + 8.0, mid - n / 2.0, n, n), 1.0); }
+                            g.text(&st.ime, R::new(x + 8.0 + n + 5.0, y, p.w - n - 21.0, bh), f, c.bar_bold, Al::C, fg);
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),

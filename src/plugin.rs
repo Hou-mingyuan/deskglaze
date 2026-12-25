@@ -206,7 +206,7 @@ pub struct Plugin {
     pub opts: Vec<(String, String)>,
     pub name: String,
     pub desc: String,
-    icon: u32,
+    pub icon: u32,
     text: String,
     sub_t: String,
     value: String,

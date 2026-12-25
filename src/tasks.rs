@@ -541,8 +541,20 @@ pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
     unsafe {
         let mut i = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
         SHGetStockIconInfo(id, SHGSI_ICONLOCATION, &mut i).ok()?;
+        res_icon(PCWSTR(i.szPath.as_ptr()), i.iIcon, 96)
+    }
+}
+/// 「文件|序号」指明的图标
+pub fn file_icon(s: &str, size: i32) -> Option<Pixels> {
+    let (f, i) = s.rsplit_once('|')?;
+    res_icon(&HSTRING::from(f), i.parse().ok()?, size)
+}
+fn res_icon(file: impl windows::core::Param<PCWSTR>, i: i32, size: i32) -> Option<Pixels> {
+    unsafe {
         let mut ic = HICON::default();
-        SHDefExtractIconW(PCWSTR(i.szPath.as_ptr()), i.iIcon, 0, Some(&mut ic), None, 96).ok().ok()?;
+        // 文件里没有这个图标时返回 S_FALSE，不给图标
+        SHDefExtractIconW(file, i, 0, Some(&mut ic), None, size as u32).ok().ok()?;
+        if ic.is_invalid() { return None; }
         let p = crate::gfx::hicon_pixels(ic);
         let _ = DestroyIcon(ic);
         p

@@ -191,7 +191,7 @@ impl Rows<'_> {
     /// 这一组里叫 t 的东西滑到 to；测量时直接就位
     fn go(&self, t: &str, part: &str, to: f32) -> f32 {
         if self.g.dry.get() { return to; }
-        self.glide.at_in(&format!("{}{part}{t}", self.gi), to, R::new(self.cx, self.y - 1.0, self.w, 52.0))
+        self.glide.at_in(&format!("{}{part}{t}", self.gi), to, R::new(self.cx, self.y - 1.0, self.w, 58.0))
     }
     /// 开始一行：需要时开新卡片，行间画细线
     fn row(&mut self) {
@@ -1317,7 +1317,7 @@ impl App {
 
     fn tab_plug(&self, r: &mut Rows) {
         // 插件每行的高度
-        const LINE: f32 = 50.0;
+        const LINE: f32 = 56.0;
         let g = r.g;
         r.y += 4.0;
         r.btns(vec![(t!("set.store"), g.accent, Act::PlugPage(crate::store::PAGE.into())), (t!("set.plugins.folder"), g.fg(), Act::PlugDir), (t!("set.reload"), g.fg(), Act::PlugReload)]);
@@ -1325,6 +1325,8 @@ impl App {
             let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).collect();
             if v.is_empty() { continue; }
             r.head(t);
+            let on = v.iter().filter(|p| p.on).count();
+            g.text(&t!("set.plugins.count", on, v.len()), R::new(r.cx + r.w - 226.0, r.y - 26.0, 200.0, 20.0), 11.5, false, Al::R, g.fg2());
             // 底板和分隔线先画好，内容再盖上去：换了先后各行滑到新位置，拿着的跟着鼠标、最后画，压在别的上面
             let (top, len, name) = (r.y, v.len(), r.gi);
             for n in 0..len { r.y = top + n as f32 * LINE; r.row(); }
@@ -1346,18 +1348,22 @@ impl App {
                 }
                 // 这一行的底板已经有了
                 r.last = r.y;
-                let sub = if !p.err.is_empty() { p.err.clone() } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() { t!("set.isle.need").into() } else if p.run.is_empty() { p.desc.clone() } else { t!("set.plugins.run", p.desc, p.run) };
-                let q = R::new(r.e() - 78.0, r.y + 11.0, 28.0, 28.0);
+                let sub = if !p.err.is_empty() { p.err.clone() } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() { t!("set.isle.need").into() } else { p.desc.clone() };
+                let q = R::new(r.e() - 80.0, r.y + 14.0, 28.0, 28.0);
                 // 岛上活动的先后在灵动岛自己的设置页里排
                 let sort = w != plugin::Place::Island && len > 1;
-                let grip = R::new(r.cx + 18.0, r.y, 14.0, LINE);
-                if sort {
-                    let hot = held.is_some_and(|h| h.0 == n) || r.over(grip);
-                    for k in 0..6 { g.circle(grip.x + 4.0 + (k % 2) as f32 * 4.0, grip.y + 20.0 + (k / 2) as f32 * 5.0, 1.1, if hot { g.fg() } else { g.fg2() }); }
+                let grip = R::new(r.cx + 18.0, r.y, 18.0, LINE);
+                // 拖动点和上下箭头只在鼠标指着这一行时出现，平时列表干净
+                let line = R::new(r.cx + 18.0, r.y, r.w - 36.0, LINE);
+                let lit = match held { Some(h) => h.0 == n, None => r.over(line) };
+                if lit && held.is_none() { g.fill(line.inset(3.0), 9.0, C { a: g.hover().a * 0.5, ..g.hover() }); }
+                if sort && lit {
+                    let hot = held.is_some() || r.over(grip);
+                    for k in 0..6 { g.circle(grip.x + 8.0 + (k % 2) as f32 * 4.0, grip.y + 23.0 + (k / 2) as f32 * 5.0, 1.1, if hot { g.fg() } else { g.fg2() }); }
                 }
-                r.switch_in(&p.name, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { r.w - 204.0 } else { r.w - 150.0 }, p.on, Act::Plug(p.id.clone()));
+                self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { 146.0 } else { 90.0 }, LINE);
                 r.shut();
-                if p.has_prefs() {
+                if p.has_prefs() || !p.run.is_empty() {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
@@ -1368,7 +1374,7 @@ impl App {
                     if if d < 0 { n == 0 } else { n + 1 >= len } { continue; }
                     let q = R { x: q.x - 60.0 + k as f32 * 28.0, ..q };
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
-                    g.glyph(c, q, 10.0, g.fg2());
+                    if lit { g.glyph(c, q, 10.0, g.fg2()); }
                     r.hit(q, Act::PlugShift(p.id.clone(), d));
                 }
             }
@@ -1379,6 +1385,47 @@ impl App {
             r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
         }
         r.note(t!("set.plugins.note"));
+    }
+
+    /// 插件列表的一行：图标、名称、说明、开关。room：右边留给按钮和开关的宽度
+    fn plug_row(&self, r: &mut Rows, p: &plugin::Plugin, sub: &str, room: f32, h: f32) {
+        let g = r.g;
+        r.row();
+        r.seen(&p.name, sub);
+        // 没启用的淡一些，一眼看出哪些在用
+        let k = r.go(&p.id, "开关", p.on as u8 as f32);
+        let q = R::new(r.x() + 10.0, r.y + (h - 34.0) / 2.0, 34.0, 34.0);
+        if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+            let op = 0.5 + 0.5 * k;
+            match self.icons.pic(&p.dir.join("icon.png").to_string_lossy(), (q.w * self.scale).round() as i32) {
+                Some(b) => g.image_in(&b, q, 8.0, op),
+                // 没带图片的：按名字定一个颜色，画它在顶栏上的图标或者名称的第一个字
+                None => {
+                    let c = ACCENTS[p.id.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % (ACCENTS.len() - 1)];
+                    g.fill(q, 8.0, rgba(c, op));
+                    let ink = rgba(0xFFFFFF, 0.6 + 0.4 * k);
+                    if p.icon != 0 { g.glyph(p.icon, q, 17.0, ink); } else { g.text(&p.name.chars().take(1).collect::<String>(), q, 15.0, true, Al::C, ink); }
+                }
+            }
+        }
+        let x = q.x + q.w + 12.0;
+        let w = r.e() - room - x;
+        let tag = t!("set.store.script");
+        // 会运行命令的标出来；具体命令在它自己的设置页里
+        let tw = if p.run.is_empty() { 0.0 } else { g.width(tag, 10.0, false) + 12.0 };
+        let nw = g.width(&p.name, 13.0, true).min(w - tw - 8.0) + 2.0;
+        g.text(&p.name, R::new(x, r.y + 9.0, nw, 20.0), 13.0, true, Al::L, mix(g.fg2(), g.fg(), k));
+        if tw > 0.0 {
+            let t = R::new(x + nw + 6.0, r.y + 11.5, tw, 16.0);
+            g.fill(t, 5.0, g.track());
+            g.text(tag, t, 10.0, false, Al::C, g.fg2());
+        }
+        g.text(sub, R::new(x, r.y + 30.0, w, 16.0), 11.0, false, Al::L, if p.err.is_empty() { g.fg2() } else { rgba(0xFF453A, 1.0) });
+        let b = R::new(r.e() - 40.0, r.y + h / 2.0 - 10.5, 40.0, 21.0);
+        g.fill(b, 10.5, mix(g.track(), g.accent, k));
+        g.knob(R::new(b.x + 2.0 + 13.0 * k, b.y + 2.0, 23.0, 17.0));
+        r.hit(R::new(r.cx + 18.0, r.y, r.w - 36.0, h), Act::Plug(p.id.clone()));
+        r.y += h;
     }
 
     /// 单个插件的设置：内容由它的 plugin.ini 中 set= 行声明
@@ -1416,6 +1463,7 @@ impl App {
             r.end();
         }
         if !x.err.is_empty() { r.note(&x.err); }
+        if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); }
         r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
         r.note(t!("set.uninstall.note"));
     }

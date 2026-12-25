@@ -47,6 +47,7 @@ pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
 pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
+pub const T_TIPS: usize = 29;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -78,6 +79,8 @@ const APP: &str = "app:";
 pub const PIC: &str = "pic:";
 /// 灵动岛中转站里的文件图标，文件离开中转站就释放
 pub const SHELF: &str = "shelf:";
+/// 输入法的图标：原样显示，不加底板、不改色调
+pub const TIP: &str = "tip:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
@@ -108,6 +111,7 @@ impl Icons {
                     "bin:0" => tasks::stock_icon(SIID_RECYCLER),
                     "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
                     "" => None,
+                    t if key.starts_with(TIP) => tasks::file_icon(t, size),
                     // 指明是图片的（通知头像等）不看扩展名：应用存的头像常常没有
                     t if key.starts_with(PIC) || tasks::is_image(t) || tasks::kept_icon(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
@@ -116,7 +120,7 @@ impl Icons {
                 let px = if own.is_some() { own }
                     else if win != 0 && !key.contains('#') { match looks.load(&key, win, check, plain) { Some(p) => p, None => continue } }
                     else { plain().or_else(|| if win != 0 { tasks::window_icon(win) } else { None }) };
-                let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
+                let px = if target.starts_with("bin:") || key.starts_with(PIC) || key.starts_with(TIP) { px } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
             }
@@ -243,7 +247,7 @@ impl Icons {
         ICON_NOTED.store(false, SeqCst);
         let mut r = (false, false);
         for (k, p) in LOADED.lock().unwrap().drain(..) {
-            let b = p.and_then(|(n, px)| if k.starts_with(PIC) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
+            let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
@@ -255,7 +259,7 @@ impl Icons {
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
     /// 应用面板的图标由 apps_close 释放
-    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || f(k)); }
+    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k)); }
 }
 
 pub struct App {
@@ -488,6 +492,7 @@ impl App {
         notify::own(a.cfg.own_toasts);
         a.arm_clock();
         a.timer(T_IME, 1000);
+        a.timer(T_TIPS, 250);
         a.timer(T_TRIM, 8000);
         a.timer(T_RESERVE, 1200);
         a.timer(T_WARM, 5000);
@@ -505,6 +510,17 @@ impl App {
         Ok(a)
     }
 
+    /// 核对中英文状态，ask 时连同是哪个输入法，变了才重画
+    fn ime_poll(&mut self, ask: bool) {
+        // 没显示输入法状态就不去询问
+        let on = self.shows("ime");
+        let fg = tasks::hw(self.fg);
+        let tip = if !on { None } else if ask { self.st.tip_at = Some((self.fg, sys::last_input().0, Instant::now())); sys::tip() } else { self.st.tip };
+        if tip != self.st.tip { self.st.tip = tip; self.st.tip_file = tip.map(|t| sys::tip_icon(&t)).unwrap_or_default(); }
+        let s = if on { sys::ime(fg) } else { String::new() };
+        let pic = if tip.is_some_and(|t| sys::tip_fits(&t, fg)) { self.st.tip_file.clone() } else { String::new() };
+        if s != self.st.ime || pic != self.st.ime_pic { self.st.ime = s; self.st.ime_pic = pic; self.draw_bars(); }
+    }
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
 
@@ -1186,6 +1202,11 @@ impl App {
             }
             Ev::FullScreen => self.dirty(),
             Ev::Timer(T_BUSY) => self.busy_draw(),
+            // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问
+            Ev::Timer(T_TIPS) => if self.shows("ime") && !self.all_full() && self.fg != 0 {
+                let (at, ago) = sys::last_input();
+                if self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000)) { self.ime_poll(true); }
+            },
             Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
             Ev::Timer(T_CLOCK) => {
@@ -1213,9 +1234,7 @@ impl App {
                 notify::poll();
                 self.isle_second();
                 if !self.all_full() && self.fg != 0 {
-                    // 没显示输入法状态就不去询问
-                    let s = if self.shows("ime") { sys::ime(tasks::hw(self.fg)) } else { String::new() };
-                    if s != self.st.ime { self.st.ime = s; self.draw_bars(); }
+                    self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
                 }
                 // 补抓尚无预览帧的可见窗口（例如刚恢复或启动时还在渲染的窗口），每秒最多 1 扇且 4 秒冷却
                 if self.cfg.previews && !self.all_full() {
@@ -1489,7 +1508,7 @@ impl App {
             }
             NOTE_ICON => {
                 let (apps, other) = self.icons.drain(&self.g);
-                if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || self.shows("tasks") { self.draw_bars(); } }
+                if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
                 if other && self.prefs.is_some() { self.draw_prefs(); }
                 if other && self.island.as_ref().is_some_and(|i| i.open) { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
