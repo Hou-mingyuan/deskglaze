@@ -11,6 +11,7 @@ mod center;
 mod config;
 mod desk;
 mod dock;
+mod feedback;
 mod fx;
 mod gfx;
 mod glide;
@@ -315,6 +316,7 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));
             shutdown_clean(false);

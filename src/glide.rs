@@ -145,6 +145,9 @@ impl Carry {
     }
     /// 竖排的列表：这一组从 top 开始，它自己的位置是 q
     pub fn see(&self, top: f32, q: R) { self.line.set(Some((top, q))); }
+    /// see 记下的位置
+    pub fn seat(&self) -> Option<(f32, R)> { self.line.get() }
+    pub fn held(&self) -> bool { self.held }
     /// 照鼠标的位置，它该排第几行；还没画过时不知道
     pub fn nth(&self) -> Option<usize> { let (top, q) = self.line.get()?; Some(((self.want(q).1 - top) / q.h).round().max(0.0) as usize) }
     /// 名为 key 的该在 to，现在画的地方离那里多远

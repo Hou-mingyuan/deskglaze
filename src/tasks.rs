@@ -773,7 +773,8 @@ pub fn clip_note() -> Option<String> {
 }
 
 /// 剪贴板里的文字（第一行）
-pub fn clip_text() -> String {
+pub fn clip_text() -> String { clip_all().lines().next().unwrap_or("").trim().to_string() }
+pub fn clip_all() -> String {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
         if OpenClipboard(None).is_err() { return String::new(); }
@@ -787,7 +788,7 @@ pub fn clip_text() -> String {
             Some(s)
         }).unwrap_or_default();
         let _ = CloseClipboard();
-        t.lines().next().unwrap_or("").trim().to_string()
+        t
     }
 }
 

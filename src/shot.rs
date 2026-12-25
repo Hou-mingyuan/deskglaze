@@ -421,6 +421,41 @@ pub fn run() {
                 say(format!("真玻璃={} 自然变化 {}% 显示 Dock 后截图变化 {}%", lens::on(), diff(&a0, &a1), diff(&a1, &b)));
             }
             "state" => with(|a| say(format!("面板={:?} 子菜单={} 设置={:?} 样式={} 可撤销={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some(), a.prefs.as_ref().map(|p| p.tab), a.cfg.apps_view, a.undo.is_some()))),
+            // 拖顶栏模块：mod:第几个/横,竖（逻辑像素，都是 0 就是点一下）
+            "mod" => {
+                let (m, d) = v.split_once('/').unwrap_or((v, "0,0"));
+                let (m, d): (u8, Vec<f32>) = (m.parse().unwrap_or(0), d.split(',').filter_map(|x| x.parse().ok()).collect());
+                let mut q = None;
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|x| matches!(x, popup::Act::ModGrip(k) if *k == m)) { q = Some((w.surf.hwnd.0 as isize, r.x + r.w / 2.0, r.y + r.h / 2.0, a.scale)); } });
+                let Some((h, x, y, k)) = q else { say("没有这个模块".into()); continue };
+                let at = |t: f32| (((x + d[0] * t) * k) as i32, ((y + d[1] * t) * k) as i32);
+                let p = at(0.0);
+                emit(Ev::Move(h, p.0, p.1)); emit(Ev::Down(h, 0, p.0, p.1));
+                let zones = || { let mut z = Default::default(); with(|a| z = a.cfg.zones.clone()); z };
+                let mut seen: Vec<[Vec<u8>; 3]> = vec![zones()];
+                if d != [0.0, 0.0] { for i in 1..=30 {
+                    let p = at(i as f32 / 30.0);
+                    emit(Ev::Move(h, p.0, p.1));
+                    with(|a| if a.animating() { a.tick(); });
+                    pump(10);
+                    let z = zones();
+                    if seen.last() != Some(&z) { seen.push(z); }
+                } }
+                pump(300); save(&format!("mod{m}-hold"));
+                let p = at(1.0);
+                emit(Ev::Up(h, 0, p.0, p.1)); pump(600); save(&format!("mod{m}-end"));
+                with(|a| say(format!("拖模块 {m}: {seen:?} 已存盘={} 菜单={} 还在画={}", config::Config::load().zones == a.cfg.zones, matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })), a.animating())));
+            }
+            "place" => { let (m, z) = v.split_once(',').unwrap_or((v, "0")); with(|a| a.run(popup::Act::Place(m.parse().unwrap_or(0), z.parse().unwrap_or(0)))); pump(300); with(|a| say(format!("选位置后 {:?} 面板={}", a.cfg.zones, a.pop.is_some()))); }
+            // 往反馈的描述框里打字，| 是回车
+            "bug" => {
+                let mut h = 0;
+                with(|a| { a.in_prefs(|a| a.setting(popup::Act::PlugFocus(feedback::FOCUS.into()))); h = a.prefs.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize); });
+                for c in v.encode_utf16() { if c == '|' as u16 { emit(Ev::Key(h, 13)); emit(Ev::Char(h, 13)); } else { emit(Ev::Char(h, c)); } }
+                pump(200);
+                say(format!("反馈描述 {:?}", feedback::DRAFT.lock().unwrap().text));
+            }
+            "ctl" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Ctl(v.parse().unwrap_or(0))))); pump(400); }
             "goto" => { with(|a| a.run(popup::Act::Goto(v.parse().unwrap_or(0)))); pump(300); }
             "view" => { with(|a| a.run(popup::Act::AppsView(v.parse().unwrap_or(0)))); pump(300); }
             // 真实点击子菜单里的「分栏」

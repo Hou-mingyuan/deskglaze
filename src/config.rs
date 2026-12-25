@@ -163,6 +163,8 @@ pub struct Config {
     pub hotkeys: Vec<Hotkey>,
     /// 已启用的插件
     pub plugins: Vec<String>,
+    /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
+    pub plug_order: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
@@ -179,6 +181,8 @@ pub struct Config {
     pub tray_order: Vec<String>,
     /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
     pub control: Vec<u8>,
+    /// 设置列表里这些模块的先后，没显示的也在内
+    pub ctl_order: Vec<u8>,
     /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
     pub icons: Vec<(String, String)>,
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
@@ -204,9 +208,8 @@ pub fn dir() -> PathBuf {
 pub fn log(s: &str) {
     use std::io::Write;
     let p = dir().join("log.txt");
-    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(&p);
-    }
+    // 写满了留一份旧的，反馈问题时两份都看
+    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::rename(&p, dir().join("log.old.txt")); }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
@@ -217,11 +220,20 @@ pub fn log(s: &str) {
 
 pub fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
 
+/// 列表里的先后：记着的顺序在前，没记过的启用项、其余的依次接上；启用的之间总是照 on 的先后
+fn line<T: Clone + PartialEq>(order: &[T], on: &[T], all: &[T]) -> Vec<T> {
+    let mut v: Vec<T> = vec![];
+    for x in order.iter().chain(on).chain(all) { if !v.contains(x) { v.push(x.clone()); } }
+    let mut next = on.iter();
+    for x in &mut v { if on.contains(x) { if let Some(n) = next.next() { *x = n.clone(); } } }
+    v
+}
+
 impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -272,6 +284,7 @@ impl Config {
                 "seconds" => secs = v == "1",
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
+                "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = v.splitn(3, '|');
                     if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a, b, x.into()); }
@@ -296,6 +309,7 @@ impl Config {
                     if !c.control.contains(&id("stats")) { let b = c.control.iter().rposition(row).unwrap_or(a) + 1; c.control.insert(b, id("stats")); }
                 }
                 "control2" => c.control = ctls(v),
+                "control_order" => c.ctl_order = ctls(v),
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
@@ -326,6 +340,7 @@ impl Config {
         s += &format!("clock={}\nbar_left={}\nbar_center={}\nbar_right={}\n", self.clock, z(&self.zones[0]), z(&self.zones[1]), z(&self.zones[2]));
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
+        for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
@@ -336,7 +351,9 @@ impl Config {
         for t in &self.mutes { s += &format!("mute={t}\n"); }
         for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
         for k in &self.tray_order { s += &format!("tray_order={k}\n"); }
-        s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
+        let ids = |v: &[u8]| v.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(",");
+        s += &format!("control2={}\n", ids(&self.control));
+        if !self.ctl_order.is_empty() { s += &format!("control_order={}\n", ids(&self.ctl_order)); }
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
@@ -377,27 +394,36 @@ impl Config {
         let (u, logo) = (id("user"), id("logo"));
         if self.zone_of(u) < 3 { self.place(u, 3); } else { let at = self.zones[0].iter().position(|m| *m == logo).map(|i| i + 1).unwrap_or(0); self.zones[0].insert(at, u); }
     }
-    pub fn shift(&mut self, m: u8, d: i32) {
-        for z in &mut self.zones {
-            if let Some(i) = z.iter().position(|x| *x == m) {
-                let j = i as i32 + d;
-                if j >= 0 && (j as usize) < z.len() { z.swap(i, j as usize); }
-                return;
-            }
-        }
+    /// 拖到 to 区的第 at 个（不算它自己）；3 是隐藏
+    pub fn place_at(&mut self, m: u8, to: usize, at: usize) {
+        for z in &mut self.zones { z.retain(|x| *x != m); }
+        if let Some(z) = self.zones.get_mut(to) { z.insert(at.min(z.len()), m); }
     }
-    /// 启用的插件在 row 里前移 / 后移一位；row 是同在顶栏的插件，中间隔着的别处插件不动
+    /// 设置列表里插件的先后；没记过的由 Host::lineup 按标识排在后面
+    pub fn plug_line(&self) -> Vec<String> { line(&self.plug_order, &self.plugins, &[]) }
+    /// 开关一个插件，它在列表里的位置不变；all 是装着的全部插件
+    pub fn plug_flip(&mut self, id: &str, all: &[String]) {
+        self.plug_order = line(&self.plug_order, &self.plugins, all);
+        let on = self.plugins.iter().any(|p| p == id);
+        if !self.plug_order.iter().any(|p| p == id) { self.plug_order.push(id.into()); }
+        let v = self.plug_order.iter().filter(|p| if *p == id { !on } else { self.plugins.contains(p) }).cloned().collect();
+        self.plugins = v;
+    }
+    /// 插件在 row 里前移 / 后移一位；row 是同在一处的插件（含没启用的），中间隔着的别处插件不动
     pub fn plug_shift(&mut self, id: &str, d: i32, row: &[String]) {
-        let v: Vec<usize> = (0..self.plugins.len()).filter(|i| row.contains(&self.plugins[*i])).collect();
-        let Some(k) = v.iter().position(|i| self.plugins[*i] == id) else { return };
-        if let Some(j) = usize::try_from(k as i32 + d).ok().and_then(|j| v.get(j)) { self.plugins.swap(v[k], *j); }
+        let v: Vec<String> = line(&self.plug_order, &self.plugins, row).into_iter().filter(|p| row.contains(p)).collect();
+        let to = v.iter().position(|p| p == id).and_then(|k| usize::try_from(k as i32 + d).ok()).and_then(|j| v.get(j));
+        if let Some(to) = to { self.plug_move(id, to, row); }
     }
-    /// 启用的插件排到 to 的位置，中间的依次让开；row 同上
+    /// 插件排到 to 的位置，中间的依次让开；row 同上
     pub fn plug_move(&mut self, id: &str, to: &str, row: &[String]) {
-        let v: Vec<usize> = (0..self.plugins.len()).filter(|i| row.contains(&self.plugins[*i])).collect();
-        let at = |x: &str| v.iter().position(|i| self.plugins[*i] == x);
+        let mut l = line(&self.plug_order, &self.plugins, row);
+        let v: Vec<usize> = (0..l.len()).filter(|i| row.contains(&l[*i])).collect();
+        let at = |x: &str| v.iter().position(|i| l[*i] == x);
         let (Some(mut a), Some(b)) = (at(id), at(to)) else { return };
-        while a != b { let n = if b > a { a + 1 } else { a - 1 }; self.plugins.swap(v[a], v[n]); a = n; }
+        while a != b { let n = if b > a { a + 1 } else { a - 1 }; l.swap(v[a], v[n]); a = n; }
+        self.plugins = l.iter().filter(|p| self.plugins.contains(p)).cloned().collect();
+        self.plug_order = l;
     }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
@@ -405,15 +431,38 @@ impl Config {
         self.icons.retain(|i| i.0 != k);
         if !file.is_empty() { self.icons.push((k.into(), file.into())); }
     }
-    /// 控制中心：开关一个模块；调整先后
-    pub fn ctl_flip(&mut self, i: u8) { if self.control.contains(&i) { self.control.retain(|x| *x != i) } else {
-        // 新加的排在同形状的最后，版面保持整齐
-        let kind = |x: u8| CTLS[x as usize].3;
-        let at = self.control.iter().rposition(|x| kind(*x) == kind(i)).map(|p| p + 1).unwrap_or(self.control.len());
-        self.control.insert(at, i);
-    } }
+    /// 控制中心里形状为 kind 的模块在设置列表里的先后，没显示的也在内
+    pub fn ctl_line(&self, kind: u8) -> Vec<u8> {
+        let of = |v: &[u8]| v.iter().copied().filter(|i| CTLS[*i as usize].3 == kind).collect::<Vec<_>>();
+        line(&of(&self.ctl_order), &of(&self.control), &of(&(0..CTLS.len() as u8).collect::<Vec<_>>()))
+    }
+    fn ctl_keep(&mut self) { self.ctl_order = (0..3).flat_map(|k| self.ctl_line(k)).collect(); }
+    /// 开关一个模块，它在列表里的位置不变
+    pub fn ctl_flip(&mut self, i: u8) {
+        self.ctl_keep();
+        if self.control.contains(&i) { return self.control.retain(|x| *x != i); }
+        // 挨着列表里前面那个已显示的，没有就在后面那个之前：同形状的总在一起，版面整齐
+        let l = self.ctl_line(CTLS[i as usize].3);
+        let k = l.iter().position(|x| *x == i).unwrap_or(l.len());
+        let at = |x: &u8| self.control.iter().position(|y| y == x);
+        let to = l[..k].iter().rev().find_map(at).map(|p| p + 1).or_else(|| l[k..].iter().find_map(at)).unwrap_or(self.control.len());
+        self.control.insert(to, i);
+    }
+    /// 在同形状的里面前移 / 后移一位
+    pub fn ctl_shift(&mut self, i: u8, d: i32) {
+        self.ctl_keep();
+        let mut l = self.ctl_line(CTLS[i as usize].3);
+        let Some(k) = l.iter().position(|x| *x == i) else { return };
+        let Some(j) = usize::try_from(k as i32 + d).ok().filter(|j| *j < l.len()) else { return };
+        let other = l[j];
+        l.swap(k, j);
+        let at = |c: &Config, x: u8| c.control.iter().position(|y| *y == x);
+        if let (Some(a), Some(b)) = (at(self, i), at(self, other)) { self.control.swap(a, b); }
+        let (a, b) = (self.ctl_order.iter().position(|x| *x == i), self.ctl_order.iter().position(|x| *x == other));
+        if let (Some(a), Some(b)) = (a, b) { self.ctl_order.swap(a, b); }
+    }
     pub fn ctl_on(&self, id: &str) -> bool { self.control.iter().any(|i| CTLS[*i as usize].0 == id) }
-    pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); }
+    pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); self.ctl_order.clear(); }
     /// 时间里带不带农历：跟在日期后面（两个空格之前），没有日期就放最后
     pub fn clock_lunar(&self) -> bool { self.clock.contains("{lunar}") }
     pub fn set_clock_lunar(&mut self, on: bool) {
@@ -527,8 +576,10 @@ mod tests {
         k.icons.remove(0);
         assert_eq!((k.control[3], k.image("x!y"), Config::parse(&k.text()) == k), (4, Some("D:\\图.png"), true));
         c.place(9, 0);
-        c.shift(9, -1);
+        c.place_at(9, 0, 2);
         assert_eq!(c.zones[0], [0, 1, 9, 2]);
+        c.place_at(9, 1, 7);
+        assert_eq!((c.zone_of(9), &c.zones[0][..]), (1, &[0, 1, 2][..]));
         c.place(9, 3);
         assert!(!c.has("clock"));
         c.set_secs(true);
@@ -545,7 +596,7 @@ mod tests {
     #[test]
     fn plugin_order() {
         let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c");
-        let row = ["a".to_string(), "b".into(), "c".into(), "off".into()];
+        let row = ["a".to_string(), "b".into(), "c".into()];
         c.plug_shift("b", -1, &row);
         assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
         c.plug_shift("b", -1, &row);
@@ -560,6 +611,45 @@ mod tests {
         assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
         for (a, b) in [("a", "a"), ("a", "isle"), ("off", "a")] { c.plug_move(a, b, &row); }
         assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+    }
+    /// 开关时列表里的位置不变，没启用的也能排
+    #[test]
+    fn stay() {
+        let mut c = Config::parse("plugin=b\nplugin=isle\nplugin=a");
+        let all = ["a", "b", "c", "d", "isle"].map(String::from);
+        let row = ["a", "b", "c", "d"].map(String::from);
+        c.plug_flip("d", &all);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("b,isle,a,c,d".into(), "b,isle,a,d".into()));
+        c.plug_flip("b", &all);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("b,isle,a,c,d".into(), "isle,a,d".into()));
+        c.plug_flip("b", &all);
+        assert_eq!(c.plugins, ["b", "isle", "a", "d"]);
+        // 没启用的 c 拖到最前；d 前移越过 a
+        c.plug_move("c", "b", &row);
+        c.plug_shift("d", -1, &row);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("c,isle,b,d,a".into(), "isle,b,d,a".into()));
+        assert_eq!(Config::parse(&c.text()), c);
+        // 手改过配置文件：启用的以 plugin= 的先后为准，没启用的留在原处
+        c.plugins = ["a", "b", "isle"].map(String::from).to_vec();
+        assert_eq!(c.plug_line().join(","), "c,a,b,d,isle");
+        // 控制中心
+        let mut c = Config::parse("");
+        let (was, on) = (c.ctl_line(2), c.control.clone());
+        let last = *was.last().unwrap();
+        c.ctl_flip(last);
+        c.ctl_flip(was[1]);
+        assert_eq!(c.ctl_line(2), was);
+        c.ctl_flip(was[1]);
+        c.ctl_flip(last);
+        assert_eq!((c.ctl_line(2), &c.control), (was.clone(), &on));
+        c.ctl_shift(was[1], -1);
+        assert_eq!((c.ctl_line(2)[..2].to_vec(), Config::parse(&c.text()) == c), (vec![was[1], was[0]], true));
+        // 整类都关掉再打开，也回到原处
+        let tiles = c.ctl_line(0);
+        for i in &tiles { if c.control.contains(i) { c.ctl_flip(*i); } }
+        c.ctl_flip(tiles[2]);
+        c.ctl_flip(tiles[0]);
+        assert_eq!(c.ctl_line(0), tiles);
     }
     #[test]
     fn control_upgrade() {

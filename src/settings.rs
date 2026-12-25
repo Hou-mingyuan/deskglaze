@@ -69,6 +69,65 @@ fn plate(g: &Gfx, r: R, rad: f32) {
 }
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
+/// 模块位置那块板：区域名字的宽度、一个模块的高度、之间的空隙
+const BOARD_X: f32 = 64.0;
+const CHIP: f32 = 28.0;
+const GAP: f32 = 7.0;
+const ZONES: [&str; 4] = ["set.zone.left", "set.zone.center", "set.zone.right", "set.zone.hide"];
+fn mod_of(key: &str) -> Option<u8> { key.strip_prefix("#mod")?.parse().ok() }
+pub fn mod_key(m: u8) -> String { format!("#mod{m}") }
+fn mod_widths(g: &Gfx) -> Vec<f32> { MODS.iter().map(|m| (g.width(tr(m.1), 12.5, false) + 26.0).ceil()).collect() }
+
+/// 各模块排在哪：一排放不下就折行
+struct Board { /** (模块, 区, 位置) */ at: Vec<(u8, usize, R)>, rows: [R; 4], h: f32 }
+impl Board {
+    fn lists(zones: &[Vec<u8>; 3]) -> [Vec<u8>; 4] {
+        let rest = (0..MODS.len() as u8).filter(|m| !zones.iter().any(|z| z.contains(m))).collect();
+        [zones[0].clone(), zones[1].clone(), zones[2].clone(), rest]
+    }
+    /// 一个区里每个模块的 (左边, 第几行)
+    fn flow(l: &[u8], ws: &[f32], w: f32) -> Vec<(f32, usize)> {
+        let (mut x, mut n) = (0.0, 0);
+        l.iter().map(|m| {
+            let mw = ws[*m as usize];
+            if x > 0.0 && x + mw > w { (x, n) = (0.0, n + 1); }
+            let at = (x, n);
+            x += mw + GAP;
+            at
+        }).collect()
+    }
+    fn lines(l: &[u8], ws: &[f32], w: f32) -> usize { Self::flow(l, ws, w).last().map_or(1, |a| a.1 + 1) }
+    /// held：正拿着的模块。每排都按「它放在这里」留够高度，拖动时各排的位置才不会来回跳
+    fn new(zones: &[Vec<u8>; 3], ws: &[f32], w: f32, held: Option<u8>) -> Board {
+        let (l, mut at, mut y) = (Self::lists(zones), vec![], 0.0);
+        let rows = std::array::from_fn(|z| {
+            let n = match held {
+                None => Self::lines(&l[z], ws, w),
+                Some(m) => {
+                    let v: Vec<u8> = l[z].iter().copied().filter(|x| *x != m).collect();
+                    (0..=v.len()).map(|i| { let mut v = v.clone(); v.insert(i, m); Self::lines(&v, ws, w) }).max().unwrap_or(1)
+                }
+            };
+            for (m, (x, k)) in l[z].iter().zip(Self::flow(&l[z], ws, w)) { at.push((*m, z, R::new(x, y + 9.0 + k as f32 * (CHIP + GAP), ws[*m as usize], CHIP))); }
+            let r = R::new(0.0, y, w, 18.0 + n as f32 * (CHIP + GAP) - GAP);
+            y += r.h;
+            r
+        });
+        Board { at, rows, h: y }
+    }
+    /// 拿着的 m 左边缘、纵向中心在 p：该放进哪个区的第几个。只看其余模块的位置，与 m 现在排在哪无关，不会来回换
+    fn drop(zones: &[Vec<u8>; 3], ws: &[f32], w: f32, m: u8, p: (f32, f32)) -> (usize, usize) {
+        let b = Self::new(zones, ws, w, Some(m));
+        let z = b.rows.iter().position(|r| p.1 < r.y + r.h).unwrap_or(3);
+        let l: Vec<u8> = Self::lists(zones)[z].iter().copied().filter(|x| *x != m).collect();
+        // 快到边上时仍算最后一行
+        let last = ((b.rows[z].h - 18.0 + GAP) / (CHIP + GAP)).round() as usize - 1;
+        let k = (((p.1 - b.rows[z].y - 9.0 + GAP / 2.0) / (CHIP + GAP)).floor().max(0.0) as usize).min(last);
+        let n = l.iter().zip(Self::flow(&l, ws, w)).take_while(|(x, a)| a.1 < k || a.1 == k && a.0 + ws[**x as usize] / 2.0 < p.0).count();
+        (z, n)
+    }
+}
+
 /// 搜索到的一项设置：在哪一页、哪一小节，名称，说明和选项，所在位置的名字，在页面里的位置
 #[derive(Clone, Debug)]
 pub struct Found { tab: usize, sec: usize, pub name: String, more: String, path: Vec<String>, r: R }
@@ -97,7 +156,7 @@ impl Found {
 /// 逐行排版；滚出可视区的部分不接收点击。
 /// 卡片要先知道高度才能画底色：测量那一遍记下各组高度，正式绘制时取用
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 正在输入的框 */ focus: Option<&'a str> }
 impl Rows<'_> {
     fn x(&self) -> f32 { self.cx + 30.0 }
     /// 控件的左、右边缘
@@ -384,7 +443,7 @@ impl App {
             APPS => vec![t!("set.sec.main"), t!("set.sec.content")],
             6 => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
             10 => {
-                let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim")];
+                let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("bug.title")];
                 if crate::view::displays().len() > 1 { v.push(t!("set.screens")); }
                 v
             }
@@ -416,7 +475,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, focus: None };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -596,7 +655,7 @@ impl App {
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll + drop;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref() };
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), focus: p.focus.as_deref() };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
@@ -808,23 +867,20 @@ impl App {
         let g = r.g;
         for (kind, t) in [(0u8, t!("set.ctl.tiles")), (1, t!("set.ctl.rows")), (2, t!("set.ctl.buttons"))] {
             r.head(t);
-            // 已显示的按当前顺序在前，未显示的在后
-            let all = (0..CTLS.len() as u8).filter(|i| CTLS[*i as usize].3 == kind);
-            let shown = self.cfg.control.iter().copied().filter(|i| CTLS[*i as usize].3 == kind);
-            for i in shown.chain(all.filter(|i| !self.cfg.control.contains(i))).collect::<Vec<_>>() {
+            let l = self.cfg.ctl_line(kind);
+            for (n, i) in l.iter().copied().enumerate() {
                 let (_, name, ic, _) = CTLS[i as usize];
                 let name = tr(name);
                 let on = self.cfg.control.contains(&i);
                 let y = r.y;
                 r.switch(&format!("        {name}"), "", on, Act::Ctl(i));
                 g.glyph(ic, R::new(r.x(), y, 22.0, 38.0), 15.0, if on { g.fg() } else { g.fg2() });
-                if on {
-                    for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
-                        let q = R::new(r.e() - 108.0 + k as f32 * 28.0, y + 6.0, 26.0, 26.0);
-                        if r.over(q) { g.fill(q, 13.0, g.hover()); }
-                        g.glyph(c, q, 10.0, g.fg2());
-                        r.hit(q, Act::CtlMove(i, d));
-                    }
+                for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
+                    if if d < 0 { n == 0 } else { n + 1 >= l.len() } { continue; }
+                    let q = R::new(r.e() - 108.0 + k as f32 * 28.0, y + 6.0, 26.0, 26.0);
+                    if r.over(q) { g.fill(q, 13.0, g.hover()); }
+                    g.glyph(c, q, 10.0, g.fg2());
+                    r.hit(q, Act::CtlMove(i, d));
                 }
             }
         }
@@ -939,21 +995,8 @@ impl App {
         let g = r.g;
         if r.sec == 2 {
             r.head(t!("set.modules"));
-            for (i, (_, name)) in MODS.iter().enumerate() {
-                let name = tr(name);
-                let m = i as u8;
-                let z = self.cfg.zone_of(m);
-                r.row();
-                if z < 3 {
-                    for (k, (c, d)) in [(0xE76B, -1), (0xE76C, 1)].into_iter().enumerate() {
-                        let q = R::new(r.l() - 8.0 + k as f32 * 28.0, r.y + 6.0, 26.0, 26.0);
-                        if r.over(q) { g.fill(q, 13.0, g.hover()); }
-                        g.glyph(c, q, 10.0, g.fg2());
-                        r.hit(q, Act::Shift(m, d));
-                    }
-                }
-                r.seg(name, r.l() + 60.0, &[t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right"), t!("set.zone.hide")], Some(z), |k| Act::Place(m, k));
-            }
+            self.board(r);
+            r.note(t!("set.modules.note"));
             return;
         }
         if r.sec == 3 {
@@ -998,6 +1041,83 @@ impl App {
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
         r.note(t!("set.tray.note"));
         if all.iter().any(|&n| tray::twin(&ic[n], &ic)) { r.note(t!("set.tray.twin")); }
+    }
+
+    /// 模块位置：左、中、右、隐藏各一排，按住拖到哪就放哪，点一下出菜单
+    fn board(&self, r: &mut Rows) {
+        let g = r.g;
+        r.row();
+        let (x, y) = (r.x() + BOARD_X, r.y);
+        let b = Board::new(&self.cfg.zones, &mod_widths(g), r.e() - x, r.carry.filter(|c| c.held()).and_then(|c| mod_of(&c.key)));
+        let area = R::new(r.cx, y - 18.0, r.w, b.h + 36.0);
+        for (z, (t, line)) in ZONES.into_iter().zip(&b.rows).enumerate() {
+            let top = y + line.y;
+            if z > 0 { g.fill(R::new(r.x(), top - 0.5, r.e() - r.x(), 0.7), 0.0, g.line()); }
+            g.text(tr(t), R::new(r.x(), top + 9.0, BOARD_X - 8.0, CHIP), 13.0, false, Al::L, g.fg2());
+            if b.at.iter().all(|a| a.1 != z) { g.text(t!("set.zone.empty"), R::new(x, top + 9.0, 300.0, CHIP), 12.0, false, Al::L, C { a: 0.6 * g.fg2().a, ..g.fg2() }); }
+        }
+        let held = r.carry.and_then(|c| Some((mod_of(&c.key)?, c)));
+        // 拿着的最后画，压在别的上面
+        for (m, _, q) in b.at.iter().filter(|a| held.is_none_or(|h| h.0 != a.0)).chain(b.at.iter().filter(|a| held.is_some_and(|h| h.0 == a.0))) {
+            let name = tr(MODS[*m as usize].1);
+            let mut p = R { x: x + q.x, y: y + q.y, ..*q };
+            r.seen_in(p, name, &ZONES.map(tr).join(" "));
+            let mut up = 0.0;
+            if !g.dry.get() {
+                // 拿着的也要记下新位置，放下后才不会从老地方再滑一次
+                let go = |k: &str, to: f32| self.glide.at_in(&format!("模块{k}{m}"), to, area);
+                (p.x, p.y) = (x + go("横", q.x), y + go("竖", q.y));
+                if let Some((_, c)) = held.filter(|h| h.0 == *m) {
+                    let slot = R { x: x + q.x, y: y + q.y, ..*q };
+                    c.see(y, R::new(x, y, r.e() - x, b.h));
+                    let want = c.want(slot);
+                    (p.x, p.y) = c.xy((rubber(want.0, x, r.e() - q.w), rubber(want.1, y, y + b.h - q.h)), (slot.x, slot.y));
+                    up = c.lift();
+                    self.glide.mark(area);
+                }
+            }
+            let rad = CHIP / 2.0;
+            g.fill(p, rad, g.track());
+            g.lifted(p, rad, up);
+            if up == 0.0 && r.carry.is_none() && r.over(p) { g.fill(p, rad, g.hover()); }
+            g.text(name, p, 12.5, false, Al::C, if self.cfg.zone_of(*m) < 3 || up > 0.0 { g.fg() } else { g.fg2() });
+            r.hit(p, Act::ModGrip(*m));
+        }
+        r.y = y + b.h;
+    }
+    /// 拖着模块：照它现在的位置，排到该去的地方
+    pub fn mod_drag(&mut self, m: u8) {
+        let Some(p) = &mut self.pop else { return };
+        let (now, Some(c)) = (p.mouse, &mut p.carry) else { return };
+        c.nudge(now);
+        // 手抖几个像素算点击
+        if p.base.w == 0.0 && (now.0 - p.base.x).abs().max((now.1 - p.base.y).abs()) < 4.0 { return; }
+        p.base.w = 1.0;
+        let Some((_, area)) = c.seat() else { return };
+        let ws = mod_widths(&self.g);
+        let b = Board::new(&self.cfg.zones, &ws, area.w, Some(m));
+        let Some(q) = b.at.iter().find(|a| a.0 == m).map(|a| a.2) else { return };
+        let to = c.want(R { x: area.x + q.x, y: area.y + q.y, ..q });
+        let (z, n) = Board::drop(&self.cfg.zones, &ws, area.w, m, (to.0 - area.x, to.1 - area.y + CHIP / 2.0));
+        let old = self.cfg.zones.clone();
+        self.cfg.place_at(m, z, n);
+        if old != self.cfg.zones { self.draw_bars(); }
+    }
+    /// 松手。没拖动过就是点了一下：出菜单选位置
+    pub fn mod_drop(&mut self, m: u8, x: i32, y: i32) {
+        let Some(p) = &self.pop else { return };
+        if p.base.w > 0.0 {
+            let c = self.cfg.clone();
+            self.apply(&c);
+            // 时间、插件刚放上顶栏时要重新安排刷新
+            return self.timer(T_CLOCK, 10);
+        }
+        let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
+        let z = self.cfg.zone_of(m);
+        let v = ZONES.iter().enumerate().map(|(k, t)| mi(tr(t), Act::Place(m, k)).check(k == z)).collect();
+        self.draw_pop();
+        // 设置窗口正换在 pop 里：先换回去，菜单按普通弹出菜单打开
+        self.in_prefs(|a| a.open(Kind::Menu(v), at));
     }
 
     fn tab_panel(&self, r: &mut Rows) {
@@ -1082,7 +1202,8 @@ impl App {
         match r.sec {
             1 => return self.sec_update(r),
             2 => return self.sec_anim(r),
-            3 => return self.sec_screens(r),
+            3 => return self.sec_bug(r),
+            4 => return self.sec_screens(r),
             _ => {}
         }
         r.head(t!("set.lang"));
@@ -1129,6 +1250,51 @@ impl App {
         r.note(t!("set.hot.note"));
     }
 
+    /// 反馈问题，见 feedback.rs
+    fn sec_bug(&self, r: &mut Rows) {
+        const LINE: f32 = 19.0;
+        let g = r.g;
+        let d = feedback::DRAFT.lock().unwrap();
+        r.head(t!("bug.what"));
+        r.seen(t!("bug.title"), t!("bug.hint"));
+        let on = r.focus == Some(feedback::FOCUS);
+        // 随内容变高，太长时只显示末尾，光标始终可见
+        let lines: Vec<String> = d.text.split('\n').flat_map(|l| crate::panel::wrap(g, l, 13.0, r.w - 66.0, usize::MAX)).collect();
+        let show = lines.len().clamp(5, 12);
+        let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, show as f32 * LINE + 20.0);
+        plate(g, q, 12.0);
+        if on { g.stroke(q.inset(0.5), 11.5, g.accent, 1.6); }
+        let (x, y) = (q.x + 14.0, q.y + 10.0);
+        if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
+        let v = &lines[lines.len().saturating_sub(show)..];
+        for (i, l) in v.iter().enumerate() { g.text(l, R::new(x, y + i as f32 * LINE, q.w - 20.0, LINE), 13.0, false, Al::L, g.fg()); }
+        if on { g.fill(R::new(x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0, y + (v.len().max(1) - 1) as f32 * LINE + 1.5, 1.5, 16.0), 0.0, g.accent); }
+        r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
+        r.y += q.h + 10.0;
+        r.shut();
+        r.switch(t!("bug.with_log"), t!("bug.with_log.sub"), d.log, Act::Bug(3));
+        r.end();
+        r.btns(vec![(t!("bug.open"), g.accent, Act::Bug(0)), (t!("bug.copy"), g.fg(), Act::Bug(1)), (t!("bug.view"), g.fg(), Act::Bug(2))]);
+        r.note(if d.said.is_empty() { t!("bug.note") } else { tr(d.said) });
+        // 搜索时不必去读日志和显卡
+        if r.log.is_some() { return; }
+        let mut list = |t: &str, v: &[String]| {
+            r.head(t);
+            r.row();
+            r.y += 9.0;
+            for l in v.iter().flat_map(|l| crate::panel::wrap(g, l, 11.5, r.w - 62.0, 3)) {
+                g.text(&l, R::new(r.x(), r.y, r.w - 56.0, 17.0), 11.5, false, Al::L, g.fg2());
+                r.y += 17.0;
+            }
+            r.y += 9.0;
+        };
+        list(t!("bug.about"), &feedback::about(&self.cfg));
+        if d.log {
+            let v = feedback::recent();
+            if v.is_empty() { list(t!("bug.log"), &[t!("bug.log.none").to_string()]); } else { list(&t!("bug.log.last", v.len()), &v[v.len().saturating_sub(8)..]); }
+        }
+    }
+
     /// 在线更新，见 update.rs
     fn sec_update(&self, r: &mut Rows) {
         let u = crate::update::UP.lock().unwrap();
@@ -1148,8 +1314,7 @@ impl App {
         r.y += 4.0;
         r.btns(vec![(t!("set.store"), g.accent, Act::PlugPage(crate::store::PAGE.into())), (t!("set.plugins.folder"), g.fg(), Act::PlugDir), (t!("set.reload"), g.fg(), Act::PlugReload)]);
         for (w, t) in [(plugin::Place::Bar, t!("set.plugins.bar")), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
-            let v: Vec<_> = self.plugins.lineup(&self.cfg.plugins, w).into_iter().map(|i| &self.plugins.list[i]).collect();
-            let on = v.iter().filter(|p| p.on).count();
+            let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).collect();
             if v.is_empty() { continue; }
             r.head(t);
             // 底板和分隔线先画好，内容再盖上去：换了先后各行滑到新位置，拿着的跟着鼠标、最后画，压在别的上面
@@ -1166,7 +1331,7 @@ impl App {
                     if let Some((_, c)) = held.filter(|h| h.0 == n) {
                         let q = R::new(r.cx + 18.0, top + own, r.w - 36.0, LINE);
                         c.see(top, q);
-                        r.y = c.xy((0.0, rubber(c.want(q).1, top, top + (on.max(1) - 1) as f32 * LINE)), (0.0, q.y)).1;
+                        r.y = c.xy((0.0, rubber(c.want(q).1, top, top + (len - 1) as f32 * LINE)), (0.0, q.y)).1;
                         g.lifted(R { y: r.y, ..q }, 10.0, c.lift());
                         self.glide.mark(area);
                     }
@@ -1176,7 +1341,7 @@ impl App {
                 let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { t!("set.plugins.run", p.desc, p.run) };
                 let q = R::new(r.e() - 78.0, r.y + 11.0, 28.0, 28.0);
                 // 灵动岛只有一个，不用排
-                let sort = w != plugin::Place::Island && p.on && on > 1;
+                let sort = w != plugin::Place::Island && len > 1;
                 let grip = R::new(r.cx + 18.0, r.y, 14.0, LINE);
                 if sort {
                     let hot = held.is_some_and(|h| h.0 == n) || r.over(grip);
@@ -1192,7 +1357,7 @@ impl App {
                 if !sort { continue; }
                 r.hit(grip, Act::PlugGrip(p.id.clone()));
                 for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
-                    if if d < 0 { n == 0 } else { n + 1 >= on } { continue; }
+                    if if d < 0 { n == 0 } else { n + 1 >= len } { continue; }
                     let q = R { x: q.x - 60.0 + k as f32 * 28.0, ..q };
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(c, q, 10.0, g.fg2());
@@ -1447,7 +1612,7 @@ impl App {
         let Some(k) = p.focus.take() else { return };
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
         // 搜索不改设置，只收起光标
-        if k == FIND { return self.draw_prefs_now(); }
+        if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
         let c = self.cfg.clone();
         self.apply(&c);
     }
@@ -1460,6 +1625,14 @@ impl App {
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
             self.glide.wheel.set(None);
             self.look();
+            return self.draw_pop();
+        }
+        if p.focus.as_deref() == Some(feedback::FOCUS) {
+            let mut d = feedback::DRAFT.lock().unwrap();
+            f(&mut d.text);
+            d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
+            d.said = "";
+            drop(d);
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
@@ -1562,14 +1735,7 @@ impl App {
                 if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
             }
             Act::Ctl(i) => self.cfg.ctl_flip(i),
-            Act::CtlMove(i, d) => {
-                // 只和同形状的相邻模块交换
-                let kind = CTLS[i as usize].3;
-                let v: Vec<u8> = self.cfg.control.iter().copied().filter(|x| CTLS[*x as usize].3 == kind).collect();
-                let to = v.iter().position(|x| *x == i).and_then(|p| v.get((p as i32 + d) as usize)).copied();
-                let at = |c: &Config, x: u8| c.control.iter().position(|y| *y == x);
-                if let (Some(a), Some(b)) = (at(&self.cfg, i), to.and_then(|t| at(&self.cfg, t))) { self.cfg.control.swap(a, b); }
-            }
+            Act::CtlMove(i, d) => self.cfg.ctl_shift(i, d),
             Act::Screen(id, dock) => { let all: Vec<String> = crate::view::displays().into_iter().map(|i| i.id).collect(); self.cfg.flip_screen(&id, dock, &all); }
             Act::Home(id) => self.cfg.home = id,
             Act::CtlReset => self.cfg.ctl_reset(),
@@ -1599,12 +1765,16 @@ impl App {
                 if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
             }
             Act::Place(m, z) => self.cfg.place(m, z),
-            Act::Shift(m, d) => self.cfg.shift(m, d),
             Act::PlugShift(id, d) => {
                 let row = self.plugins.row(&id);
                 self.cfg.plug_shift(&id, d, &row);
             }
-            Act::Plug(id) => { if old.plugins.contains(&id) { self.cfg.plugins.retain(|p| *p != id) } else { self.cfg.plugins.push(id) } }
+            Act::Plug(id) => {
+                let mut all: Vec<String> = self.plugins.list.iter().map(|p| p.id.clone()).collect();
+                // 与列表里没记过的排法一致
+                all.sort();
+                self.cfg.plug_flip(&id, &all);
+            }
             _ => return,
         }
         self.apply(&old);
@@ -1628,6 +1798,30 @@ mod tests {
         assert_eq!(s(&f("打开应用列表", "关闭 Win 键", &["应用面板"]), "win"), Some(3));
         assert_eq!(bin.place(), "Dock › 显示内容");
         assert_eq!(f("a", "", &["图标", "图标", ""]).place(), "图标");
+    }
+    #[test]
+    fn board() {
+        let ws = [50.0; 13];
+        let z = [vec![0, 1, 2], vec![], vec![3, 4, 5]];
+        let b = Board::new(&z, &ws, 400.0, None);
+        assert_eq!((b.at.len(), b.rows.iter().filter(|r| r.h == 46.0).count()), (13, 4));
+        // 窄到放不下就折行，不超出右边
+        let n = Board::new(&z, &ws, 120.0, None);
+        assert!(n.h > b.h && n.at.iter().all(|a| a.2.x + a.2.w <= 120.0));
+        let at = |m: u8, x: f32, row: usize| Board::drop(&z, &ws, 400.0, m, (x, 23.0 + 46.0 * row as f32));
+        // 原地不动；往右越过一个；到空着的中间；到右边最前、最后；隐藏
+        assert_eq!((at(0, 0.0, 0), at(0, 40.0, 0), at(0, 200.0, 1)), ((0, 0), (0, 1), (1, 0)));
+        assert_eq!((at(0, -5.0, 2), at(0, 390.0, 2), at(0, 0.0, 3).0, at(0, 0.0, 9).0), ((2, 0), (2, 3), 3, 3));
+        // 直着往下拖，到换排之前不会先跳到本排末尾
+        assert!((0..46).all(|y| Board::drop(&z, &ws, 400.0, 0, (0.0, y as f32)) == (0, 0)));
+        // 放下以后同一个位置再算一遍，结果不变
+        for w in [120.0, 200.0, 400.0] { for m in 0..13u8 { for y in (0..400).step_by(7) { for x in (0..400).step_by(9) {
+            let mut c = Config { zones: z.clone(), ..Config::default() };
+            let p = (x as f32, y as f32);
+            let a = Board::drop(&c.zones, &ws, w, m, p);
+            c.place_at(m, a.0, a.1);
+            assert_eq!(Board::drop(&c.zones, &ws, w, m, p), a);
+        } } } }
     }
     #[test]
     fn palettes() {

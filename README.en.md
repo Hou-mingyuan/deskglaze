@@ -97,12 +97,14 @@ Click the leftmost top bar icon and open DeskGlaze settings, or right-click an e
 - **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; app button first or last; optional dimming of apps that are not running; pinned folders can list their contents on click; right-click an icon to change its image
 - **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icons can be unified into rounded squares
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
-- **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; drag plugins in the top bar or the Dock to reorder them, or drag them under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
+- **Top bar**: drag each module left, center or right, or hide it, and drag to change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; drag plugins in the top bar or the Dock to reorder them, or drag them under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
 - **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel. Choose Win under Settings → Hotkeys (`hotkey=win|:apps`) to open the app panel instead of the Start menu by tapping the Win key; Win+D and other combinations still work
 
 Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
+
+To report a problem, go to Settings → System → Report a problem. It adds the version, system details and recent log (without your user name and other personal details) and opens a filled-in GitHub page for you to check and submit. The app never uploads anything by itself.
 
 ## 🗺️ Roadmap
 
