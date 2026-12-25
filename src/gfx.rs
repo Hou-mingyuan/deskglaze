@@ -88,6 +88,8 @@ pub struct Gfx {
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
     /// 边缘折射位图，尺寸位置不变时复用
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
+    /// 折射里与底板宽度无关的部分，见 wall::Bend
+    bend: RefCell<crate::wall::Bend>,
     /// 测量模式：只排版不落笔
     pub dry: std::cell::Cell<bool>,
     /// 正在画的面板的材质；255 表示跟随全局
@@ -116,7 +118,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -492,36 +494,7 @@ impl Gfx {
         let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
         let mut c = self.lens.borrow_mut();
         if c.as_ref().is_none_or(|c| c.0 != key) {
-            let (hw, hh, rad) = (r.w * s / 2.0, r.h * s / 2.0, (rad * s).min(r.h * s / 2.0));
-            let (cx, cy) = (r.x * s - x0 + hw, r.y * s - y0 + hh);
-            let band = (10.0 * s).min(hh);
-            let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
-            let mut o = vec![0u8; (pw * ph * 4) as usize];
-            for y in 0..ph {
-                let mid = y >= bi && y < ph - bi;
-                // 中间一段没有折射，直接跳过
-                let skip = if !mid { pw } else if y >= ri && y < ph - ri { bi } else { ri };
-                let mut x = 0;
-                while x < pw {
-                    if x == skip && pw - skip > x { x = pw - skip; }
-                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                    let (qx, qy) = (dx.abs() - hw + rad, dy.abs() - hh + rad);
-                    let len = qx.max(0.0).hypot(qy.max(0.0));
-                    let d = rad - len - qx.max(qy).min(0.0);
-                    if d > -0.5 && d < band {
-                        let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
-                        let e = 1.0 - (d / band).clamp(0.0, 1.0);
-                        let m = 34.0 * s * e * e;
-                        let p = w.at(x as f32 + key[0] as f32 - nx * dx.signum() * m, y as f32 + key[1] as f32 - ny * dy.signum() * m);
-                        let l = crate::wall::lum(p[0], p[1], p[2]);
-                        let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
-                        let i = ((y * pw + x) * 4) as usize;
-                        for k in 0..3 { o[i + k] = ((l + (p[k] - l) * 1.45) * 1.05 + 10.0).clamp(0.0, 255.0).mul_add(a, 0.0) as u8; }
-                        o[i + 3] = (255.0 * a) as u8;
-                    }
-                    x += 1;
-                }
-            }
+            let o = self.bend.borrow_mut().draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
             let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             *c = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(o.as_ptr() as _), pw as u32 * 4, &p) }.ok().map(|b| (key, b));
         }
