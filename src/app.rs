@@ -488,7 +488,7 @@ impl App {
         sys::watch_net(ctl);
         tasks::watch_bin(ctl);
         sys::watch_desktops(ctl);
-        if !cfg!(feature = "shot") { crate::hot::watch(ctl); }
+        if !cfg!(feature = "shot") || std::env::var_os("DESKGLAZE_HOT").is_some() { crate::hot::watch(ctl); }
         notify::start(ctl);
         notify::own(a.cfg.own_toasts);
         a.arm_clock();
