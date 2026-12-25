@@ -326,6 +326,12 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     o.set("open", Function::new(c.clone(), move |t: String, a: String| q.borrow_mut().say("open", &format!(",\"target\":{},\"args\":{}", quote(&cut(&t, 2000)), quote(&cut(&a, 2000)))))?)?;
     let q = s.clone();
     o.set("log", Function::new(c.clone(), move |l: String, t: String| q.borrow_mut().say("log", &format!(",\"level\":{},\"text\":{}", quote(&l), quote(&cut(&t, 500)))))?)?;
+    let q = s.clone();
+    o.set("found", Function::new(c.clone(), move |c: Ctx<'js>, n: u32, v: String| -> rquickjs::Result<()> {
+        if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
+        q.borrow_mut().say("results", &format!(",\"n\":{n},\"list\":{v}"));
+        Ok(())
+    })?)?;
     // 先取文字再借用：取的时候可能运行脚本里的 getter
     let q = s.clone();
     o.set("fail", Function::new(c.clone(), move |v: Value<'js>| { let t = explain(&v); q.borrow_mut().fail(&t); })?)?;
@@ -426,7 +432,10 @@ return {
     if (name === 'set') Object.assign(desk.settings, d);
     if (name === 'theme') desk.dark = !!d.dark;
     // 一个处理函数出错，其余的照常；超时的中断不会被 catch 拦下
-    for (const f of on.get(name) ?? []) try { f(d); } catch (e) { n.fail(e); }
+    const back = [];
+    for (const f of on.get(name) ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
+    // 搜索的返回值就是结果，可以是 Promise；什么都没返回算没有结果
+    if (name === 'search') Promise.all(back).then(v => n.found(d.n, stringify(v.flatMap(x => x ?? []).slice(0, 6))));
   },
   fire(id) { const t = timers.get(id); if (!t) return; if (!t.again) timers.delete(id); t.fn(...t.args); },
   done(id, ok, code, body) { const c = calls.get(id); calls.delete(id); if (ok) c?.ok({ code, body }); else c?.no(new Error(body)); },
@@ -696,6 +705,20 @@ mod tests {
         for n in 1..=3 { let o = t.wait(); assert!(o.contains(&format!("\"sub\":\"{n}\"")), "{o}"); }
         assert!(s.elapsed() >= Duration::from_millis(290) && t.h.due().is_none());
         assert!(t.load("b", "for (let i = 0; i < 999; i++) setTimeout(() => {}, 1e6)", "").contains("\"error\""));
+    }
+    #[test]
+    fn search() {
+        let mut t = T::new("search");
+        let ask = |q: &str, n: u32| format!("{{\"t\":\"event\",\"id\":\"a\",\"name\":\"search\",\"data\":{{\"q\":\"{q}\",\"n\":{n}}}}}");
+        t.load("a", "desk.on('search', async ({ q }) => { if (q === '坏') throw new Error('甲'); await null; return q === '多' ? Array(9).fill({ text: q }) : q === '无' ? undefined : [{ text: q }]; });", "");
+        assert_eq!(t.send(&ask("x", 3)), r#"{"t":"results","id":"a","n":3,"list":[{"text":"x"}]}"#);
+        assert_eq!(t.send(&ask("无", 4)), r#"{"t":"results","id":"a","n":4,"list":[]}"#);
+        assert_eq!(t.send(&ask("多", 5)).matches("text").count(), 6);
+        assert!(t.send(&ask("坏", 6)).contains("Error: 甲"));
+        // 示例：算式才有结果，不执行别的
+        t.load("a", include_str!("../examples/plugins/js-search/main.js"), "");
+        for (q, v) in [("1+2*3", "7"), ("（1 + 2）× 3", "9"), ("2^3^2", "512"), ("-2^2 + 0.1+0.2", "-3.7"), ("7 % 4 / 2", "1.5"), ("1,000*2", "2000")] { let o = t.send(&ask(q, 1)); assert!(o.contains(&format!("\"copy\":\"{v}\"")), "{q} {o}"); }
+        for q in ["12", "1/0", "1+", "a-1", "desk.run(1)+1", "微信", "2024-"] { assert!(t.send(&ask(q, 1)).ends_with("\"list\":[]}"), "{q}"); }
     }
     /// 示例插件能跑
     #[test]

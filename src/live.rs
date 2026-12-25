@@ -24,7 +24,7 @@ const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// (第几个子进程, 消息)：旧进程迟到的消息不算
@@ -101,6 +101,13 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     }
     e
 }
+/// 一条搜索结果；没有文字的不要
+fn found(o: &JsonObject) -> Option<crate::seek::Found> {
+    let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+    // 复制的内容可以有换行
+    let copy = word(o, "copy").chars().take(10_000).collect();
+    Some(crate::seek::Found { text: clean("text", 200), sub: clean("sub", 200), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), copy }).filter(|f| !f.text.is_empty())
+}
 /// 顶栏文字、菜单项
 fn line(o: &JsonObject) -> Line {
     let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
@@ -124,6 +131,7 @@ pub fn parse(s: &str) -> Option<Msg> {
         "open" => What::Open(short("target", 2000), short("args", 2000)),
         "log" => What::Log(short("level", 8), short("text", 500)),
         "error" => What::Err(short("text", 500)),
+        "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
     };
     Some(Msg { id: word(&o, "id"), what })
@@ -258,6 +266,14 @@ mod tests {
         let e = out(r#"{"t":"out","id":"a","island":{"text":"专注","level":"urgent","value":5}}"#).isle.unwrap().unwrap();
         assert_eq!((e.tag, e.level, e.pct()), (Tag::Isle, crate::plugin::Level::Urgent, Some(5.0)));
         for s in ["", "[]", "{", r#"{"t":"没有","id":"a"}"#, r#"{"id":"a"}"#] { assert!(parse(s).is_none(), "{s}"); }
+    }
+    #[test]
+    fn results() {
+        let What::Found(n, l) = parse(r#"{"t":"results","id":"a","n":7,"list":[{"text":"42","sub":"6*7","icon":"E8EF","copy":"4\n2"},{"sub":"没有文字"},{"text":3,"open":":lock"}]}"#).unwrap().what else { panic!() };
+        assert_eq!((n, l.len(), l[0].icon, l[0].copy.as_str(), l[1].text.as_str(), l[1].open.as_str()), (7, 2, 0xE8EF, "4\n2", "3", ":lock"));
+        let many = format!(r#"{{"t":"results","id":"a","n":1,"list":[{}]}}"#, vec![r#"{"text":"x"}"#; 50].join(","));
+        assert!(matches!(parse(&many).unwrap().what, What::Found(1, l) if l.len() == crate::seek::MOST));
+        assert!(matches!(parse(r#"{"t":"results","id":"a","n":1,"list":"坏"}"#).unwrap().what, What::Found(1, l) if l.is_empty()) && parse(r#"{"t":"results","id":"a"}"#).is_none());
     }
     #[test]
     fn quoting() {

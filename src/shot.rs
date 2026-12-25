@@ -372,6 +372,8 @@ pub fn run() {
                 uiwait();
             }
             "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
+            // 面板里按一个键（虚拟键码）；打开的是应用面板时说说选中了什么
+            "uikey" => { with(|a| { a.pop_key(v.parse().unwrap_or(0)); let g = a.apps_geo.borrow(); say(format!("按键 {v}：选中 {:?}，共 {} 项 {:?}", a.pop.as_ref().map(|p| p.sel), g.nav.len(), g.nav.last().map(|n| n.act.clone()))); }); pump(300); }
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
             // 插件的倒计时、唤醒、提醒：盯着 v 毫秒，记下变化和定时器次数
             "plugrun" => {

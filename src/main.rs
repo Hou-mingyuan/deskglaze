@@ -35,6 +35,7 @@ mod pinyin;
 mod live;
 mod plog;
 mod plugin;
+mod seek;
 mod popup;
 mod settings;
 #[cfg(feature = "shot")]

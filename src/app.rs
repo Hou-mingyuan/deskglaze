@@ -48,6 +48,7 @@ pub const T_TRAY_MENU: usize = 26;
 pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
 pub const T_TIPS: usize = 29;
+pub const T_SEEK: usize = 30;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -1323,6 +1324,7 @@ impl App {
             // 提前备好应用面板的缓存，第一次打开也不用等
             Ev::Timer(T_WARM) => { self.untimer(T_WARM); self.icons.apps_open(self.ctl, true); }
             Ev::Timer(T_PLUG) => self.plug_tick(),
+            Ev::Timer(T_SEEK) => self.seek_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
             Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.draw_prefs(); }
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
@@ -1585,6 +1587,7 @@ impl App {
                     self.next_toast();
                     for (t, a) in std::mem::take(&mut self.plugins.opens) { self.command(&t, &a); }
                 }
+                if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },

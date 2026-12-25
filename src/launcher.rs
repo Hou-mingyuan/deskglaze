@@ -764,7 +764,7 @@ impl App {
         }
     }
     /// 画悬浮底色，返回图标此刻的位置
-    fn app_lift(&self, g: &Gfx, name: &str, r: R, q: R, rad: f32, hot: bool) -> R {
+    pub fn app_lift(&self, g: &Gfx, name: &str, r: R, q: R, rad: f32, hot: bool) -> R {
         let fx = self.cfg.apps_fx;
         if fx == 3 { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
         let at = (r.x as i32, r.y as i32);
@@ -1309,7 +1309,7 @@ impl App {
         if ids.is_empty() && query(p).is_empty() { return (w, 58.0, 0.0); }
         g.fill(R::new(M, M + 58.0, w, 0.8), 0.0, g.line());
         let mut y = M + 66.0;
-        if ids.is_empty() { g.text(t!("apps.none"), R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
+        if ids.is_empty() && !self.seek_quiet() { g.text(t!("apps.none"), R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(M + 8.0, y, w - 16.0, 46.0);
             let a = &all[*k];
@@ -1319,6 +1319,7 @@ impl App {
             g.text(tr(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize]), R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());
             y += 46.0;
         }
+        self.seek_rows(g, p, hits, geo, (M + 8.0, w - 16.0), &mut y, (M + 66.0, 9999.0));
         geo.viewport = R::new(M, M + 58.0, w, (y - M - 58.0).max(0.0));
         (w, y + 8.0 - M, 0.0)
     }
@@ -1377,8 +1378,9 @@ impl App {
         };
         if !query(p).is_empty() {
             let v = sections(&all, query(p), 1, &self.cfg, &self.used, now());
-            title(&mut y, if v.is_empty() { t!("apps.none") } else { t!("apps.results") }, None, hits);
+            if !v.is_empty() || !self.seek_quiet() { title(&mut y, if v.is_empty() { t!("apps.none") } else { t!("apps.results") }, None, hits); }
             for s in &v { list(&s.1, &mut y, 2, true, 46.0, true, None, hits, geo); }
+            self.seek_rows(g, p, hits, geo, (x0, iw), &mut y, (top, bot));
         } else if p.tab == 1 {
             title(&mut y, t!("apps.all"), Some((t!("apps.back"), 0)), hits);
             for (t, ids) in sections(&all, "", 2, &self.cfg, &self.used, now()) {
@@ -1542,7 +1544,7 @@ impl App {
         geo.viewport = R::new(M + side + 4.0, top, w - side - 4.0, (bot - top).max(0.0));
         let found: Vec<usize> = if query(p).is_empty() { vec![] } else { sections(&all, query(p), 1, &self.cfg, &self.used, now()).into_iter().flat_map(|s| s.1).collect() };
         let ids = if query(p).is_empty() { cats.get(sel).map(|c| &c.3[..]).unwrap_or(&[]) } else { &found };
-        if ids.is_empty() { g.text(if own_active { t!("group.empty") } else if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
+        if ids.is_empty() && !self.seek_quiet() { g.text(if own_active { t!("group.empty") } else if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
         let active_name = own_active.then(|| cats[sel].0.clone());
@@ -1576,9 +1578,11 @@ impl App {
             let kb = p.sel == i + 1 || (p.sel == 0 && i == 0 && !query(p).is_empty());
             self.app_cell(g, hits, geo, a, r, false, 46.0, !dragging && my >= top && my < bot && r.has(mx, my), kb, dim, (top, bot));
         }
+        y += ids.len().div_ceil(cols) as f32 * ch;
+        self.seek_rows(g, p, hits, geo, (x0, iw), &mut y, (top, bot));
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
-        let max = (y + ids.len().div_ceil(cols) as f32 * ch + p.scroll - bot).max(0.0);
+        let max = (y + p.scroll - bot).max(0.0);
         scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
         (w, h, max)
     }
@@ -1622,7 +1626,7 @@ impl App {
         geo.viewport = R::new(M, top, w, vh.max(0.0));
         let all = self.apps_all();
         let v = self.shelves(&all, query(p));
-        if v.is_empty() {
+        if v.is_empty() && !self.seek_quiet() {
             let m = if c.apps_tab == 4 && query(p).is_empty() { t!("group.none") } else if all.is_empty() { t!("apps.loading") } else if !query(p).is_empty() { t!("apps.none") } else if c.apps_tab == 0 { t!("apps.unused") } else { t!("apps.empty") };
             g.text(m, R::new(M, top, w, 100.0), 13.0, false, Al::C, g.fg2());
         }
@@ -1689,6 +1693,7 @@ impl App {
             }
             if !title.is_empty() || all_head { y += 6.0; }
         }
+        self.seek_rows(g, p, hits, geo, (x0, gw), &mut y, (top, top + vh));
         if own {
             if v.is_empty() { y += 76.0; }
             let bw = gw.min(if v.is_empty() { 300.0 } else { 320.0 });
