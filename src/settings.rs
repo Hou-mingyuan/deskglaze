@@ -528,8 +528,8 @@ impl App {
         r.flip("显示顶栏", "bar");
         if !self.cfg.bar { return; }
         r.pick("屏幕位置", "bar_pos", &["顶部", "底部（任务栏）"]);
-        r.flip("自动隐藏顶栏", "bar_autohide");
-        if self.cfg.bar_autohide { r.note("隐藏后窗口可以用满整块屏；把鼠标移到屏幕边缘停一下即可唤出"); }
+        r.flip("窗口最大化或全屏时隐藏顶栏", "bar_autohide");
+        if self.cfg.bar_autohide { r.note("最大化的窗口可以用满整块屏；还原、最小化或关闭后顶栏重新显示"); }
         if self.cfg.has("tasks") { r.flip("每个窗口一个带标题的按钮", "task_names"); r.note("任务图标和窗口按钮都可以按住左右拖动，调整先后"); }
         r.head("背景与颜色");
         r.pick("材质", "bar_style", &["跟随 Dock", "毛玻璃", "液态", "透明", "纯色"]);

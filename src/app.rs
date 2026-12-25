@@ -715,22 +715,21 @@ impl App {
         let mut on = self.cfg.bar_max != 0;
         self.each(|a| if a.cfg.dodge() { on = true } else { a.dock.blocked = false });
         if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
-        if self.cfg.bar && self.cfg.bar_autohide { self.timer(T_TUCK, 100); } else {
+        if self.cfg.bar && self.cfg.bar_autohide { self.timer(T_TUCK, 200); } else {
             self.untimer(T_TUCK);
             self.each(|a| if std::mem::take(&mut a.bar.tucked) { a.draw_bar(); });
         }
     }
-    /// 自动隐藏顶栏：鼠标贴着屏幕边缘停一下就出来，离开后收起。不在边缘放感应窗口，免得挡住全屏应用的点击
+    /// 自动隐藏顶栏：这块屏上有窗口最大化时收起，都还原、最小化或关闭后显示。
+    /// 收起后鼠标移到屏幕边缘也不出来，否则会挡住窗口自己的最小化、关闭按钮
     fn tuck(&mut self) {
         if self.full || !self.cfg.bar_on() { return; }
-        let (mut p, s) = (POINT::default(), self.screen);
-        unsafe { let _ = GetCursorPos(&mut p); }
-        let depth = if self.bar.tucked { 2 } else { (self.cfg.bar_total() * self.scale).round() as i32 + 4 };
-        let near = crate::bar::near(s, self.cfg.low(), depth, p);
-        // 按着鼠标拖东西经过时不唤出；菜单、面板还开着，或正按着图标时不收起
-        let near = if self.bar.tucked { near && !unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 } } else { near || self.pop.is_some() || self.bar.hold.is_some() };
-        if !crate::bar::tuck(&mut self.bar.tucked, &mut self.bar.still, near) { return; }
-        if self.bar.tucked { self.bar.hover = None; }
+        // 菜单、面板还开着，或正按着图标时先不收
+        let busy = !self.bar.tucked && (self.pop.is_some() || self.bar.hold.is_some());
+        let on = !busy && self.maxed();
+        if on == self.bar.tucked { return; }
+        self.bar.tucked = on;
+        if on { self.bar.hover = None; }
         self.draw_bar();
         if !self.away() { self.eq = None; self.isle_top(); }
     }
@@ -744,19 +743,23 @@ impl App {
             if n != self.fit { self.fit = n; self.over(); }
         }
         if !self.cfg.dodge() { return; }
-        let (s, any) = (self.screen, self.cfg.hide_when == 2);
         let d = self.dock_area();
-        let on = self.wins.iter().any(|w| {
-            let h = tasks::hw(w.hwnd);
-            // 先比位置，绝大多数窗口到这里就排除了；查询是否被隐藏要跨进程，放在最后
-            let r = rect(w.hwnd);
-            let hit = if any { crate::dock::meets(r, d) } else {
-                // 最大化的窗口四边会伸到隔壁屏几像素，按所在的屏判断
-                view::mon_of(w.hwnd) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(h) }.as_bool())
-            };
-            hit && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && tasks::cloaked(h) == 0
-        });
+        let on = if self.cfg.hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, d)) } else { self.maxed() };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
+    }
+
+    /// 有没有看得见的窗口符合条件。先比位置，绝大多数窗口到这里就排除了；查询是否被隐藏要跨进程，放在最后
+    fn any_win(&self, hit: impl Fn(isize, RECT) -> bool) -> bool {
+        self.wins.iter().any(|w| {
+            let (h, mut r) = (tasks::hw(w.hwnd), RECT::default());
+            unsafe { let _ = GetWindowRect(h, &mut r); }
+            hit(w.hwnd, r) && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && tasks::cloaked(h) == 0
+        })
+    }
+    /// 这块屏上有最大化或铺满的窗口。最大化的窗口四边会伸到隔壁屏几像素，按所在的屏判断
+    fn maxed(&self) -> bool {
+        let s = self.screen;
+        self.any_win(|h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
     }
 
     /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色

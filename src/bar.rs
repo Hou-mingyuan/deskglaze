@@ -37,15 +37,13 @@ pub struct Bar {
     pub plate: bool,
     /// 自动隐藏时已经收起
     pub tucked: bool,
-    /// 鼠标状态与现在的显隐不符，已经连续几次
-    pub still: u8,
     pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
 }
 
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tucked: false, still: 0, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -53,19 +51,6 @@ impl Bar {
         std::mem::replace(&mut self.minute, m) != m
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
-}
-
-/// 鼠标是否在这块屏的顶边（low 为底边）depth 像素以内
-pub fn near(s: RECT, low: bool, depth: i32, p: POINT) -> bool {
-    p.x >= s.left && p.x < s.right && if low { p.y >= s.bottom - depth && p.y < s.bottom } else { p.y >= s.top && p.y < s.top + depth }
-}
-/// 每 0.1 秒看一次：靠近两次才唤出，离开四次才收起，路过时不闪。返回显隐是否改变
-pub fn tuck(tucked: &mut bool, still: &mut u8, near: bool) -> bool {
-    if near != *tucked { *still = 0; return false; }
-    *still += 1;
-    if *still < if *tucked { 2 } else { 4 } { return false; }
-    (*tucked, *still) = (!*tucked, 0);
-    true
 }
 
 pub const WEEK: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
@@ -652,22 +637,7 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{arrange, near, tuck};
-    use windows::Win32::Foundation::{POINT, RECT};
-    #[test]
-    fn tucking() {
-        let s = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
-        let at = |x, y| POINT { x, y };
-        assert!(near(s, false, 2, at(-5, 1)) && !near(s, false, 2, at(-5, 2)) && !near(s, false, 2, at(5, 0)));
-        assert!(near(s, true, 2, at(-5, 1079)) && !near(s, true, 2, at(-5, 1077)) && !near(s, true, 2, at(-5, 1080)));
-        let (mut t, mut n) = (false, 0);
-        // 短暂离开不收起，离开够久才收起
-        for near in [false, false, false, true, false, false, false] { assert!(!tuck(&mut t, &mut n, near)); }
-        assert!(tuck(&mut t, &mut n, false) && t);
-        // 路过不唤出，停一下才唤出
-        assert!(!tuck(&mut t, &mut n, true) && !tuck(&mut t, &mut n, false) && !tuck(&mut t, &mut n, true));
-        assert!(tuck(&mut t, &mut n, true) && !t);
-    }
+    use super::arrange;
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
