@@ -65,6 +65,9 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
 
+/// 子菜单展开后，鼠标在别的行上停留多久（毫秒）才收起或切换
+const MENU_STAY: u32 = 320;
+
 /// 计算级联二级菜单在屏幕逻辑坐标中的左上角（含阴影边距 M）：优先展开在右侧，空间不足自动翻到左侧，底边不越屏
 pub fn cascade_pos(pl: f32, pr: f32, py: f32, w: f32, h: f32, sw: f32, sh: f32) -> (f32, f32) {
     let gap = 4.0;
@@ -2110,19 +2113,12 @@ impl App {
             Some((r, a)) if self.has_hover_submenu(&a) => {
                 if has_child && child_at == Some(r) {
                     self.cancel_menu_sub();
-                } else if has_child {
-                    self.cancel_menu_sub();
-                    self.open_menu_child(r, &a, true, false);
                 } else {
-                    self.arm_menu_sub();
+                    self.arm_menu_sub(if has_child { MENU_STAY } else { 110 });
                 }
             }
-            Some((r, _)) => {
-                self.cancel_menu_sub();
-                if has_child && child_at != Some(r) {
-                    if let Some(p) = &mut self.pop { p.child = None; p.child_at = None; }
-                }
-            }
+            // 斜着移向子菜单会路过别的行：停留一会儿才收起
+            Some((r, _)) => if has_child && child_at != Some(r) { self.arm_menu_sub(MENU_STAY) } else { self.cancel_menu_sub() },
             None => {
                 // 滑过菜单右/左边缘过渡到子菜单时不关闭已展开的子菜单，只取消未触发的计时
                 self.cancel_menu_sub();
@@ -2130,7 +2126,7 @@ impl App {
         }
     }
 
-    /// 悬停二级菜单计时器到点：若光标仍在同一菜单项上则展开级联子菜单
+    /// 悬停二级菜单计时器到点：光标停在有下一级的菜单项上就展开，停在别的项上就收起已展开的
     pub fn menu_sub_fire(&mut self) {
         let cand = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Menu(_))).and_then(|p| {
             let (r, a) = p.hit().map(|i| p.hits[i].clone())?;
@@ -2139,6 +2135,8 @@ impl App {
         if let Some((r, a)) = cand {
             if self.has_hover_submenu(&a) {
                 self.open_menu_child(r, &a, true, false);
+            } else if let Some(p) = &mut self.pop {
+                if p.child.take().is_some() { p.child_at = None; self.draw_pop(); }
             }
         }
     }

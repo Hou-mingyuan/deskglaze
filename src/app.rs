@@ -1555,9 +1555,9 @@ impl App {
     pub fn is_sub_child(&self, h: isize) -> bool { self.sub.as_ref().is_some_and(|p| p.has_child_hwnd(h)) }
     pub fn is_pop_child(&self, h: isize) -> bool { self.pop.as_ref().is_some_and(|p| p.has_child_hwnd(h)) }
     pub fn cancel_menu_sub(&mut self) { self.untimer(T_MENU_SUB); self.menu_sub_hwnd = 0; }
-    pub fn arm_menu_sub(&mut self) {
+    pub fn arm_menu_sub(&mut self, ms: u32) {
         self.menu_sub_hwnd = self.pop.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize);
-        if self.menu_sub_hwnd != 0 { self.timer(T_MENU_SUB, 110); } else { self.untimer(T_MENU_SUB); }
+        if self.menu_sub_hwnd != 0 { self.timer(T_MENU_SUB, ms); } else { self.untimer(T_MENU_SUB); }
     }
     /// 在右键菜单的上下文中执行，做法与 in_prefs 相同
     pub fn in_sub(&mut self, f: impl FnOnce(&mut Self)) {

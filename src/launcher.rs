@@ -1010,9 +1010,7 @@ impl App {
         g.glyph(0xE712, more_r, 12.0, if more_hot { g.fg() } else { g.fg2() });
 
         if !dragging && self.sub.is_none() {
-            if add_hot { geo.tip = Some((add_r, t!("group.tip.add").into(), format!("gadd:{name}"))); }
-            else if more_hot { geo.tip = Some((more_r, t!("group.tip.more").into(), format!("gmore:{name}"))); }
-            else if head_hot && tw > max_tw + 0.5 { geo.tip = Some((R::new(r.x + 22.0, r.y, shown_tw, r.h), name.into(), format!("gtitle:{name}"))); }
+            if head_hot && tw > max_tw + 0.5 { geo.tip = Some((R::new(r.x + 22.0, r.y, shown_tw, r.h), name.into(), format!("gtitle:{name}"))); }
         }
         let vt = r.y.max(top);
         let vb = (r.y + r.h).min(bot);
@@ -1502,7 +1500,7 @@ impl App {
             g.fill(q, 6.0, rgba(c.2, 1.0));
             g.glyph(c.1, q, 12.0, rgba(0xFFFFFF, 1.0));
             let ink = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
-            let tw = r.w - if show_btns { 88.0 } else { 66.0 };
+            let tw = r.w - if show_btns { 94.0 } else { 66.0 };
             g.text(&c.0, R::new(r.x + 38.0, r.y, tw.max(20.0), r.h), 12.5, on, Al::L, ink);
             hits.push((r, Act::Tab(i)));
             if is_own {
@@ -1510,20 +1508,18 @@ impl App {
                     geo.groups.push(GroupSecGeo { group_idx: i - own.start, name: c.0.clone(), header: r, body: r, count: c.3.len(), fold: false, sidebar: true });
                 }
                 if show_btns {
-                    let add_b = R::new(r.x + r.w - 46.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0);
-                    let more_b = R::new(r.x + r.w - 24.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0);
+                    let add_b = R::new(r.x + r.w - 52.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+                    let more_b = R::new(r.x + r.w - 27.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
                     let add_hot = add_b.has(mx, my);
                     let more_hot = more_b.has(mx, my);
-                    if add_hot { g.fill(add_b, 10.0, g.hover()); }
-                    g.glyph(0xE710, add_b, 9.5, ink);
+                    if add_hot { g.fill(add_b, 12.0, g.hover()); }
+                    g.glyph(0xE710, add_b, 11.0, ink);
                     hits.push((add_b, Act::Group(Do::AddMenu(c.0.clone()))));
-                    if more_hot { g.fill(more_b, 10.0, g.hover()); }
-                    g.glyph(0xE712, more_b, 10.5, ink);
+                    if more_hot { g.fill(more_b, 12.0, g.hover()); }
+                    g.glyph(0xE712, more_b, 13.0, ink);
                     hits.push((more_b, Act::Group(Do::ManageMenu(c.0.clone()))));
                     if !g.dry.get() && self.sub.is_none() {
-                        if add_hot { geo.tip = Some((add_b, t!("group.tip.add").into(), format!("sadd:{i}"))); }
-                        else if more_hot { geo.tip = Some((more_b, t!("group.tip.more").into(), format!("smore:{i}"))); }
-                        else if row_hot && g.width(&c.0, 12.5, on) > tw + 0.5 { geo.tip = Some((r, c.0.clone(), format!("side:{i}"))); }
+                        if row_hot && !add_hot && !more_hot && g.width(&c.0, 12.5, on) > tw + 0.5 { geo.tip = Some((r, c.0.clone(), format!("side:{i}"))); }
                     }
                 } else {
                     g.text(&c.3.len().to_string(), R::new(r.x, r.y, r.w - 10.0, r.h), 11.0, false, Al::R, if on { ink } else { g.fg2() });
