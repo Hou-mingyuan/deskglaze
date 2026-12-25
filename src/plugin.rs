@@ -696,16 +696,23 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
         // 残留的子进程一并结束，管道随之关闭，下面的读取不会卡住
         let _ = TerminateJobObject(job.0, 1);
         if late { return Err(t!("plugin.err.late", secs)); }
-        let (mut out, mut b) = (vec![], [0u8; 4096]);
-        while out.len() < OUT {
-            let mut n = 0u32;
-            if ReadFile(r.0, Some(&mut b), Some(&mut n), None).is_err() || n == 0 { break; }
-            out.extend_from_slice(&b[..n as usize]);
-        }
-        let s = decode(&out);
+        let s = decode(&ready(r.0));
         if code != 0 { return Err(t!("plugin.err.exit", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(t!("plugin.err.silent")).chars().take(80).collect::<String>())); }
         Ok(s)
     }
+}
+
+/// 管道里已经有的内容。进程都结束了，写的都在里面；不等对方关闭：
+/// 同一时刻启动的别的子进程（JS 宿主、取图标的）可能带走了写入端，等下去就永远卡住
+fn ready(r: HANDLE) -> Vec<u8> {
+    let (mut out, mut b) = (vec![], [0u8; 4096]);
+    while out.len() < OUT {
+        let (mut has, mut n) = (0u32, 0u32);
+        if unsafe { windows::Win32::System::Pipes::PeekNamedPipe(r, None, 0, None, Some(&mut has), None) }.is_err() || has == 0 { break; }
+        if unsafe { ReadFile(r, Some(&mut b), Some(&mut n), None) }.is_err() || n == 0 { break; }
+        out.extend_from_slice(&b[..n as usize]);
+    }
+    out
 }
 
 /// UTF-8 优先，否则按系统控制台代码页（中文系统为 GBK）
@@ -888,6 +895,8 @@ impl Host {
                 if !timed && self.live.has(&p.id) { continue; }
                 // 停用过再启用的还没安排；失败停下的等主人刷新
                 if p.fails >= 3 || !timed && p.next.is_some() { continue; }
+                // 重新载入从头开始：子进程只发变了的部分，旧内容留着会对不上
+                if self.live.has(&p.id) { p.reset(); (changed[p.place as usize], changed[2]) = (true, true); }
                 p.next = None;
                 if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets)) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
@@ -1006,7 +1015,8 @@ impl Host {
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
                     crate::plog::add(&p.id, "error", &e);
-                    p.err = e;
+                    // 列表里只有一行的位置，调用栈在日志里看
+                    p.err = e.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
                 // 重新载入；反复出问题时 Link 会拒绝启动
@@ -1284,6 +1294,17 @@ mod tests {
         assert_eq!(exec(&format!("cmd /c echo {t}& cd"), &d, 10, 64).unwrap().lines().next(), Some(t));
         assert!(exec("cmd /c echo oops& exit 3", &d, 10, 64).unwrap_err().contains("退出码 3：oops"));
         assert!(exec("no-such-program-x", &d, 10, 64).unwrap_err().contains("无法启动"));
+    }
+    /// 写入端还被别的进程拿着也不会卡住
+    #[test]
+    fn pipe_held_open() {
+        let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+        unsafe { CreatePipe(&mut r, &mut w, None, OUT as u32).unwrap(); }
+        let (r, w) = (Own(r), Own(w));
+        assert!(ready(r.0).is_empty());
+        let t = vec![b'x'; 10_000];
+        unsafe { windows::Win32::Storage::FileSystem::WriteFile(w.0, Some(&t), None, None).unwrap(); }
+        assert_eq!(ready(r.0), t);
     }
     #[test]
     fn exec_timeout_kills_tree() {
