@@ -88,6 +88,8 @@ pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
+/// 在系统代管的标题栏按钮上按下了鼠标（见 fx.rs）
+pub const NOTE_PRESS: usize = 28;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
@@ -205,6 +207,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER => emit(Ev::Timer(wp.0)),
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
+        WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
