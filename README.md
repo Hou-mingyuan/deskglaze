@@ -96,7 +96,7 @@ menu=任务管理器 | open=taskmgr.exe
 - **顶栏**：每个模块放在左 / 中 / 右或隐藏，并可调整顺序；高度、宽度、悬浮、圆角、字号、时间格式、文字加粗、托盘图标数量；滚轮和双击空白处的动作
 - **面板**：控制中心、通知中心、日历、菜单和应用面板的材质、浓度、圆角；应用面板可单独设置布局、大小和图标
 - **通知**：横幅位置、停留时间、勿扰
-- **快捷键**：在 `config.ini` 中添加，如 `hotkey=ctrl+alt+t|wt.exe`；目标还可以写 `:apps`、`:control`、`:monitor`、`:settings`、`:autohide`
+- **快捷键**：在 `config.ini` 中添加，如 `hotkey=ctrl+alt+t|wt.exe`；目标还可以写 `:apps`、`:control`、`:monitor`、`:settings`、`:autohide`，或用 `:plugin:插件id` 打开某个插件的面板
 
 配置和日志在 `%APPDATA%\DeskGlaze\`。
 

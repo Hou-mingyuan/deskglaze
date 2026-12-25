@@ -1,5 +1,5 @@
 //! 应用状态与事件处理。
-use crate::bar::{Bar, Status};
+use crate::bar::{Bar, Hit, Status};
 use crate::config::{log, Config, Pin};
 use crate::dock::Dock;
 use crate::fx;
@@ -446,6 +446,20 @@ impl App {
             if !ok { log(&format!("快捷键不可用: {}", h.keys)); self.hot_bad.push(h.keys.clone()); }
         }
     }
+    /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
+    /// 插件不在顶栏显示时锚在屏幕中间上方
+    fn open_plugin(&mut self, id: &str) {
+        let Some(i) = self.plugins.list.iter().position(|p| p.id == id && p.on) else {
+            return log(&format!("快捷键指向的插件不存在或未启用: {id}"));
+        };
+        let w = (self.screen.right - self.screen.left) as f32 / self.scale;
+        let r = self.bar.rect(&Hit::Plug(i));
+        match self.plugins.list[i].panel.as_str() {
+            "custom" => { let at = if r.w > 0.0 { At::Mid(r.x + r.w / 2.0) } else { At::Mid(w / 2.0) }; self.open_panel(id, at) }
+            "monitor" => self.open_monitor(At::BelowRight(if r.w > 0.0 { r.x + r.w } else { w - 8.0 })),
+            _ => log(&format!("插件没有面板，快捷键无事可做: {id}")),
+        }
+    }
     fn hotkey(&mut self, i: usize) {
         let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
         match h.target.as_str() {
@@ -454,6 +468,7 @@ impl App {
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
             ":autohide" => self.flip("autohide"),
+            t if t.starts_with(":plugin:") => self.open_plugin(&t[":plugin:".len()..]),
             t => tasks::launch(t, &h.args),
         }
     }
