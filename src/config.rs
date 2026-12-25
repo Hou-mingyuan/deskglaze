@@ -524,11 +524,10 @@ impl Config {
         let dst = &mut self.groups[ti].items;
         let at = match to_idx {
             None => dst.len(),
-            Some(0) => peers.first().and_then(|p| dst.iter().position(|x| x == p)).unwrap_or(0),
-            Some(idx) => {
-                let idx = idx.min(peers.len());
-                peers.get(idx - 1).and_then(|p| dst.iter().position(|x| x == p)).map(|i| i + 1).unwrap_or(dst.len())
-            }
+            Some(idx) => match idx.min(peers.len()).checked_sub(1) {
+                None => peers.first().and_then(|p| dst.iter().position(|x| x == p)).unwrap_or(0),
+                Some(prev) => peers.get(prev).and_then(|p| dst.iter().position(|x| x == p)).map(|i| i + 1).unwrap_or(dst.len()),
+            },
         };
         dst.insert(at, target.into());
         self.groups != old
@@ -745,6 +744,14 @@ mod tests {
         assert!(c.group_transfer_item("工作", "a b", "c", &["d".into()], Some(0)));
         assert_eq!(c.groups[0].items, ["c", "d"]);
         assert_eq!(c.groups[1].items, ["hidden_missing", "b", "shell:AppsFolder\\x!App"]);
+        // 两分组仅含同一目标项时（排除自身后 peers 为空、to_idx > 0），截断后不得下溢
+        c.groups = vec![
+            Group { name: "G1".into(), items: vec!["only".into()], fold: false },
+            Group { name: "G2".into(), items: vec!["only".into()], fold: false },
+        ];
+        assert!(c.group_transfer_item("G1", "G2", "only", &[], Some(1)));
+        assert!(c.groups[0].items.is_empty());
+        assert_eq!(c.groups[1].items, ["only"]);
         assert_eq!(Config::parse(&c.text()).groups, c.groups);
     }
 
