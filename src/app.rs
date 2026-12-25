@@ -875,7 +875,7 @@ impl App {
         let now = Instant::now();
         let cand: Vec<isize> = self.wins.iter().filter(|w| {
             let hw = tasks::hw(w.hwnd);
-            key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw)
+            key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw) && !tasks::self_drawn(hw)
         }).map(|w| w.hwnd).collect();
         if cand.is_empty() { return; }
         if key.is_some() {
@@ -1207,6 +1207,7 @@ impl App {
                             && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 4000)
                             && !unsafe { IsIconic(hw) }.as_bool()
                             && !fx::is_faded(hw)
+                            && !tasks::self_drawn(hw)
                     }) {
                         self.shots.insert(h, now);
                         tasks::shoot(h);

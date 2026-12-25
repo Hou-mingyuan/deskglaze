@@ -1296,11 +1296,18 @@ pub fn window_aspect(h: isize, iconic: bool) -> Option<f32> {
     }
 }
 
+/// 自己把整幅画面交给系统的窗口（UpdateLayeredWindow，如 EasyConnect）。PrintWindow 会让它把自己重画一遍，
+/// 有些界面库经不起，之后就一直白屏、点不动，所以不抓；最小化后的预览用系统缩略图和图标代替
+pub fn self_drawn(w: HWND) -> bool {
+    let mut f = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    unsafe { GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 && GetLayeredWindowAttributes(w, None, None, Some(&mut f)).is_err() }
+}
+
 /// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
 pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let w = hw(h);
-        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 || crate::fx::is_faded(w) { return None; }
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 || crate::fx::is_faded(w) || self_drawn(w) { return None; }
         let iconic = IsIconic(w).as_bool();
         let mut wr = RECT::default();
         if GetWindowRect(w, &mut wr).is_err() { return None; }
@@ -1634,6 +1641,51 @@ mod tests {
             assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
             // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
             if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
+        }
+    }
+
+    /// 自绘的分层窗口不能被叫去重画；只是设了透明度的照常抓
+    #[test]
+    fn self_drawn_window_is_never_asked_to_paint() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                if matches!(m, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_ERASEBKGND | WM_NCPAINT) { ASKED.fetch_add(1, SeqCst); }
+                DefWindowProcW(h, m, w, l)
+            }
+            let class = w!("DeskGlazeSelfDrawnFixture");
+            let _ = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() });
+            let new = |s| CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, class, w!("deskglaze self drawn fixture"), s, 80, 80, 200, 120, None, None, None, None).unwrap();
+            let h = new(WS_POPUP);
+            let dc = CreateCompatibleDC(None);
+            let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 200, biHeight: -120, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let hb = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            std::slice::from_raw_parts_mut(bits as *mut u8, 200 * 120 * 4).fill(200);
+            let old = SelectObject(dc, hb.into());
+            let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+            UpdateLayeredWindow(h, None, None, Some(&SIZE { cx: 200, cy: 120 }), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            ASKED.store(0, SeqCst);
+            let (own, shot, asked) = (self_drawn(h), snapshot(h.0 as isize), ASKED.load(SeqCst));
+            let _ = DestroyWindow(h);
+            SelectObject(dc, old);
+            let _ = DeleteObject(hb.into());
+            let _ = DeleteDC(dc);
+            assert!(own && shot.is_none());
+            assert_eq!(asked, 0);
+
+            let h = new(WS_POPUP);
+            SetLayeredWindowAttributes(h, COLORREF(0), 240, LWA_ALPHA).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            // 等它画完、显示出来
+            let _ = UpdateWindow(h);
+            for _ in 0..3 { let _ = DwmFlush(); }
+            let (own, shot) = (self_drawn(h), snapshot(h.0 as isize));
+            let _ = DestroyWindow(h);
+            assert!(!own, "只是半透明的窗口被当成自绘的");
+            assert!(shot.is_some(), "没抓到");
         }
     }
 
