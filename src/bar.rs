@@ -222,12 +222,8 @@ impl App {
                 if v.is_empty() { return vec![text(t!("bar.edit").into(), false, 260.0, Hit::Edit), text(t!("bar.window").into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
-                let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
-                // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-                let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
-                Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
-            }).collect(),
+            "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|i| !self.stands(&self.plugins.list[*i])).flat_map(|i| self.plug_piece(i)).collect(),
+            m if m.starts_with('@') => self.plugins.list.iter().position(|p| p.id == m[1..]).and_then(|i| self.plug_piece(i)).into_iter().collect(),
             // 应用只能查到一个图标位置，托盘只放在主位
             "tray" if self.away() => vec![],
             "tray" => {
@@ -277,6 +273,28 @@ impl App {
             }
             _ => vec![],
         }
+    }
+
+    /// 插件在顶栏上的一块；没有内容时是 None
+    fn plug_piece(&self, i: usize) -> Option<Piece> {
+        let (g, c, p) = (&self.g, &self.cfg, &self.plugins.list[i]);
+        if p.place != crate::plugin::Place::Bar || !p.visible() { return None; }
+        let f = c.bar_font;
+        let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
+        // 宽度取整到 8，数字跳动时相邻内容不跟着抖
+        let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
+        Some(Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) })
+    }
+    /// 不跟着「插件」模块走的：单独放在顶栏某处，或者代替了某个内置模块
+    fn stands(&self, p: &crate::plugin::Plugin) -> bool { self.cfg.alone(&p.id) || p.replaces.iter().any(|m| self.cfg.in_zones(m)) }
+    /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
+    fn stand_in(&self, m: &str) -> Option<Piece> {
+        let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
+        self.plug_piece(i)
+    }
+    /// 有没有插件要在顶栏上显示
+    pub fn shows_plugs(&self) -> bool {
+        self.shows("plugins") || self.plugins.list.iter().any(|p| p.on && p.place == crate::plugin::Place::Bar && (self.shows(&format!("@{}", p.id)) || p.replaces.iter().any(|m| self.shows(m))))
     }
 
     pub fn draw_bar(&mut self) {
@@ -332,7 +350,7 @@ impl App {
                 if let Some((n, px)) = &i.px { m.entry(i.rev).or_insert_with(|| self.g.bitmap(*n, px)); }
             }
         }
-        let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| self.pieces(crate::config::MODS[*m as usize].0, &tray)).collect());
+        let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| { let m = crate::config::mod_id(*m); self.stand_in(m).map(|p| vec![p]).unwrap_or_else(|| self.pieces(m, &tray)) }).collect());
         let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
         let gap = self.island_gap();
@@ -351,6 +369,8 @@ impl App {
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
+        // 单独放的不参加拖动排序
+        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
         let drag = (!away).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
         let drag_bar_idx = drag.filter(|d| d.from == TrayFrom::Bar).and_then(|d| {
@@ -382,7 +402,7 @@ impl App {
             if let Some(k) = &b.carry {
                 let kind = |i: usize| std::mem::discriminant(&row[i].0.hit);
                 held = row.iter().position(|p| name(&p.0.hit) == k.key);
-                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h))).collect();
+                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h)) && !matches!(row[*i].0.hit, Hit::Plug(p) if alone.contains(&p))).collect();
                 for &i in &same {
                     let (p, x, _) = row[i];
                     row[i].2 = if held == Some(i) {
@@ -591,7 +611,8 @@ impl App {
                 self.dock.armed = false;
                 self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             }
-            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
+            let stands = matches!(&h, Hit::Plug(i) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
+            if !stands { self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false }); }
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
                 self.close_pop();
@@ -633,10 +654,11 @@ impl App {
             // 先按原来的先后画一次，记下各自从哪里出发
             self.draw_bar();
         }
+        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         let (Some(hit), Some(c)) = (self.bar.hold.as_ref().map(|d| d.hit.clone()), &mut self.bar.carry) else { return true };
         c.nudge((lx, 0.0));
         // 只在同类之间排
-        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit)).cloned().unzip();
+        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit) && !matches!(h.1, Hit::Plug(i) if alone.contains(&i))).cloned().unzip();
         let Some(from) = hs.iter().position(|h| *h == hit) else { return true };
         let to = slot(&rs, from, c.want(rs[from]).0);
         if to == from { return true; }
@@ -725,6 +747,13 @@ impl App {
             Hit::Bell => self.open_notes(),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
+            // 新写法里点一下可以直接做事；以前的插件照旧出菜单
+            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty())) => {
+                let p = &self.plugins.list[i];
+                let (id, l) = (p.id.clone(), p.bar.clone());
+                self.close_pop();
+                if l.act.is_empty() { self.command(&l.open, &l.args) } else { self.plugins.act(self.ctl, &id, &l.act, "") }
+            }
             Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
         }

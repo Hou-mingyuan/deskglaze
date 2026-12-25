@@ -435,7 +435,7 @@ fn import_pins() -> Vec<Pin> {
 /// 把外观设置同步到绘图层
 fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     g.dark = c.dark();
-    g.pal = c.palette;
+    (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow) = (c.edge, c.shadow);
@@ -455,6 +455,11 @@ impl App {
             cfg.pins = import_pins();
             cfg.save();
         }
+        // 先读插件：主题要在建窗口之前换好
+        let mut plugins = crate::plugin::Host::default();
+        if !cfg.plugins.is_empty() { plugins.load(&cfg, false); }
+        cfg.adopt(&plugins.enlist(&cfg.plugins));
+        cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new()?;
         look(&mut g, &cfg, ctl);
         let all = view::displays();
@@ -464,7 +469,7 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
@@ -504,7 +509,6 @@ impl App {
         a.fit_arm();
         a.corner_arm();
         if !a.cfg.plugins.is_empty() {
-            a.plugins.load(&a.cfg, false);
             a.sync_dock();
             a.plug_sync();
         }
@@ -589,7 +593,7 @@ impl App {
     pub fn plug_tick(&mut self) {
         if self.away() { return self.home(|a| a.plug_tick()); }
         if self.all_full() { return self.untimer(T_PLUG); }
-        let bar = self.shows("plugins");
+        let bar = self.shows_plugs();
         self.plugins.theme(self.g.dark);
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
@@ -694,6 +698,11 @@ impl App {
             self.cfg.localize();
             self.plugins.load(&self.cfg, true);
         }
+        // 主题插件的设置、启用状态先更新，外观才是新的
+        self.plugins.set(&self.cfg.sets);
+        if self.cfg.plugins != old.plugins { self.plugins.sync(&self.cfg.plugins, false); }
+        self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
+        self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
         let glass = (self.g.has_glass(), crate::lens::on());
         let tone = crate::tile::LOOK.load(SeqCst);
         look(&mut self.g, &self.cfg, self.ctl);
@@ -722,8 +731,6 @@ impl App {
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
-        self.plugins.set(&n.sets);
-        if n.plugins != old.plugins { self.plugins.sync(&n.plugins, false); }
         crate::watch_windows(n.genie, n.wobble);
         n.save();
         // 换主位要重建界面，放到这次操作之后
@@ -1568,7 +1575,7 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 if self.plugins.drain(self.ctl) {
-                    self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); });
+                    self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });
                     self.draw_bars();
                     self.island_update();
                     self.isle_pops();

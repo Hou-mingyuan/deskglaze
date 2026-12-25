@@ -1035,6 +1035,27 @@ pub fn run() {
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }
             // 鼠标停在第 n 个运行中的应用上，检查预览
+            // 打开控制中心；center:插件标识 再点一下它，center:插件标识/40 把滑块拖到 40%
+            "center" => {
+                with(|a| if !matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Control, .. })) { a.command(":control", ""); });
+                pump(500);
+                let (id, to) = v.split_once('/').map_or((v, None), |(a, b)| (a, b.parse::<f32>().ok()));
+                let mut q = None;
+                with(|a| if let Some(p) = &a.pop { q = p.find(&|x| matches!(x, popup::Act::PlugCtl(k) | popup::Act::CtlSlide(k) if k == id)).map(|r| (p.surf.hwnd.0 as isize, r, a.scale)); });
+                if let Some((h, r, s)) = q.filter(|_| !id.is_empty()) {
+                    let (x, y) = (((r.x + 13.0 + (r.w - 26.0) * to.unwrap_or(50.0) / 100.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32);
+                    emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                    pump(500);
+                }
+                with(|a| say(format!("控制中心 {v}：找到={} 内容={:?}", q.is_some(), a.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.ctl.as_ref()).map(|c| (c.text.clone(), c.value.clone(), c.on)))));
+            }
+            // 点顶栏上的插件
+            "barplug" => {
+                let mut q = None;
+                with(|a| if let Some(i) = a.plugins.list.iter().position(|p| p.id == v) { let r = a.bar.rect(&bar::Hit::Plug(i)); if r.w > 0.0 { q = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
+                if let Some((h, x, y)) = q { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(600); }
+                with(|a| say(format!("点顶栏插件 {v}：在={} 现在显示「{}」", q.is_some(), a.plugins.list.iter().find(|p| p.id == v).map_or("", |p| &p.bar.text))));
+            }
             "hover" => {
                 let mut p = None;
                 with(|a| if let Some(i) = a.dock.items.iter().position(|i| !i.wins.is_empty()) { p = Some((a.dock.center(i), a.dock.surf.h as f32 / a.scale - 24.0, a.scale, a.dock.surf.hwnd.0 as isize)); });

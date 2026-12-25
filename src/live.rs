@@ -22,7 +22,7 @@ const QUEUE: usize = 256;
 
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
-pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>> }
+pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
 pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
@@ -94,6 +94,7 @@ pub fn parse(s: &str) -> Option<Msg> {
             menu: get(&o, "menu").map(|v| list(&v, crate::plugin::MENU).iter().map(line).collect()),
             ui: get(&o, "ui").map(|v| list(&v, panel::MAX).iter().filter_map(|o| Some(el(o, panel::tag(&word(o, "tag"))?))).collect()),
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
+            ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
@@ -119,7 +120,7 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Out(o) if x.0 == gen && x.1.id == id => Some(o), _ => None });
             if let Some(o) = old {
                 macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { o.$k = n.$k; })* } }
-                over!(bar sub menu ui isle);
+                over!(bar sub menu ui isle ctl);
                 return false;
             }
             What::Out(n)

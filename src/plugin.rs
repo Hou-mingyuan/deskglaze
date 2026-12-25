@@ -178,6 +178,8 @@ fn may_say(v: &mut Vec<Instant>, now: Instant) -> bool {
     ok
 }
 
+/// 「===」之后的 control 行：控制中心里显示的内容，写法同 island
+fn ctl_out(s: &str) -> Option<El> { s.lines().skip_while(|l| l.trim() != "===").filter_map(|l| l.trim().strip_prefix("control ")).last().and_then(crate::panel::isle) }
 /// 输出 → (顶栏内容, 菜单, 面板, 提醒, 下次唤醒, 灵动岛)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板，
 /// 其中 notify、wake、island 三种行不在面板里显示，写了多行时以最后一行为准
 fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64, Option<El>) {
@@ -189,6 +191,7 @@ fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64, Option<El>)
             Some(("notify", t)) => say = crate::panel::el(&format!("title {t}")).filter(|e| !e.text.is_empty()),
             Some(("wake", t)) => wake = t.trim().parse().unwrap_or(0),
             Some(("island", t)) => isle = crate::panel::isle(t),
+            Some(("control", _)) => {}
             _ => rest.push(l),
         }
     }
@@ -222,6 +225,13 @@ pub struct Plugin {
     pub perms: Vec<String>,
     /// 常驻脚本的文件名
     pub js: String,
+    /// 清单里 control= 写的，在控制中心里的形状；以及脚本给的内容
+    pub shape: Option<u8>,
+    pub ctl: Option<El>,
+    /// 代替顶栏上的哪些内置模块；没有内容时原来的照常显示
+    pub replaces: Vec<String>,
+    /// 清单里 look_名称= 写的外观
+    pub looks: Vec<(String, String)>,
     pub icon: u32,
     text: String,
     sub_t: String,
@@ -313,6 +323,10 @@ impl Plugin {
                 "permissions" => p.perms = perms(v),
                 // 只能是插件文件夹里的文件
                 "js" => if v.ends_with(".js") && !v.starts_with('.') && !v.contains(['/', '\\', ':']) { p.js = v.into() },
+                "control" => p.shape = match v { "tile" => Some(0), "row" => Some(1), "button" => Some(2), _ => None },
+                // 系统菜单和「插件」本身不能被代替，免得找不到设置
+                "replaces" => p.replaces = v.split(',').map(str::trim).filter(|m| !matches!(*m, "logo" | "plugins") && crate::config::MODS.iter().any(|x| x.0 == *m)).map(String::from).collect(),
+                _ if k.starts_with("look_") => if crate::config::look_ok(&k[5..], v) { p.looks.push((k[5..].into(), v.into())); },
                 "icon" => p.icon = hex(v).unwrap_or(0),
                 "text" => p.text = v.into(),
                 "sub" => p.sub_t = v.into(),
@@ -337,6 +351,10 @@ impl Plugin {
                 _ => {}
             }
         }
+        // 自己带了颜色的，不跟随配色方案和壁纸
+        let has = |p: &Plugin, k: &str| p.looks.iter().any(|l| l.0 == k);
+        if (has(&p, "dark") || has(&p, "light")) && !has(&p, "palette") { p.looks.push(("palette".into(), "0".into())); }
+        if has(&p, "accent") && !has(&p, "accent_auto") { p.looks.push(("accent_auto".into(), "0".into())); }
         p.isle_ok = !sets.iter().any(|s| s.0 == id && s.1 == ISLE_ON && s.2 == "0");
         // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
         if lines().any(|l| l.1.contains("{down}") || l.1.contains("{up}")) && !p.fields.iter().any(|f| f.key == NIC) {
@@ -362,7 +380,7 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar sub menu ui raw raw_ui until isle raw_isle isle_until popped said say_icon err fails next);
+        same!(on bar sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped said say_icon err fails next);
     }
     /// 有没有自己的程序：定时运行的脚本，或者 JS
     pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
@@ -420,7 +438,7 @@ impl Plugin {
         end > now
     }
     /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
-    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
+    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.shape.is_some() || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
@@ -462,9 +480,10 @@ impl Plugin {
         let now = unix();
         let ok = |t: &str| crate::live::may_open(&self.perms, t);
         let (menu, ui) = (o.menu.map(|v| v.into_iter().map(|l| if ok(&l.open) { l } else { Line { open: String::new(), ..l } }).collect()), o.ui.map(|v| v.into_iter().map(|e| if ok(&e.open) { e } else { El { open: String::new(), ..e } }).collect()));
-        if let Some(b) = o.bar { self.put_bar(b, now); }
+        if let Some(b) = o.bar { let b = if ok(&b.open) { b } else { Line { open: String::new(), ..b } }; self.put_bar(b, now); }
         if let Some(s) = o.sub { self.sub = s; }
         if let Some(m) = menu { self.menu = m; }
+        if let Some(c) = o.ctl { self.ctl = c; }
         if let Some(u) = ui { self.put_ui(u, now); }
         o.isle.is_some_and(|i| self.put_isle(i, isle, now))
     }
@@ -486,7 +505,7 @@ impl Plugin {
         self.raw_ui.clear();
         self.raw.clear();
         (self.until, self.wake, self.isle_until) = (0, 0, 0);
-        (self.isle, self.raw_isle) = (None, None);
+        (self.isle, self.raw_isle, self.ctl) = (None, None, None);
         self.popped.clear();
         self.acts.clear();
         self.ran = None;
@@ -808,6 +827,15 @@ impl Host {
             if want != p.on || force { p.on = want; p.reset(); }
         }
     }
+    /// 启用的插件要的外观，照启用的先后
+    pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
+        on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new())).flat_map(|p| p.looks.iter().map(|(k, v)| (p.id.clone(), k.clone(), v.clone()))).collect()
+    }
+    /// 登记名称和形状；返回启用着的、要放进控制中心的
+    pub fn enlist(&self, on: &[String]) -> Vec<String> {
+        for p in &self.list { crate::config::own_as(&p.id, &p.name, p.icon, p.shape.filter(|_| on.contains(&p.id))); }
+        on.iter().filter(|id| self.list.iter().any(|p| p.id == **id && p.shape.is_some())).cloned().collect()
+    }
     pub fn at(&self, w: Place) -> impl Iterator<Item = &Plugin> { self.list.iter().filter(move |p| p.on && p.place == w) }
     /// 与 id 同在一处（顶栏、Dock）的插件
     pub fn row(&self, id: &str) -> Vec<String> {
@@ -985,6 +1013,7 @@ impl Host {
                 Ok(s) => {
                     let (b, m, u, say, wake, live) = parse_out(&s);
                     // 每次都以这次的输出为准：没写 wake 就是不用再唤醒，没写 island 就是下岛
+                    p.ctl = ctl_out(&s);
                     (p.menu, p.fails, p.wake, p.ran) = (m, 0, wake, Some(Instant::now()));
                     let now = unix();
                     p.put_bar(b, now);
@@ -1087,6 +1116,15 @@ mod tests {
         assert_eq!(parse_out(&format!("a\n===\n{}wake 7", "text a\n".repeat(300))).4, 7);
     }
     /// 慢的定时任务占不满，主人点的总有位置
+    #[test]
+    fn slots() {
+        let p = Plugin::parse("t", PathBuf::new(), "control=tile\nreplaces=clock, logo,plugins,没有\nlook_bar_h=40\nlook_admin=0\nlook_dark=101010,FFFFFF\nlook_accent=#FF0000".into(), &[]);
+        assert_eq!((p.shape, p.replaces.clone()), (Some(0), vec!["clock".to_string()]));
+        assert_eq!(p.looks.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["bar_h", "dark", "accent", "palette", "accent_auto"]);
+        let c = ctl_out("1\n===\ntitle x\ncontrol 24° | value=40 icon=E706").unwrap();
+        assert_eq!((c.text.as_str(), c.pct(), c.icon), ("24°", Some(40.0), 0xE706));
+        assert!(ctl_out("control 不在面板部分").is_none() && parse_out("1\n===\ncontrol a").2.is_empty());
+    }
     #[test]
     fn lanes() {
         let t = |id: &str, act: &str| Task { id: id.into(), cmd: String::new(), dir: PathBuf::new(), secs: 1, mb: 16, act: act.into(), text: String::new() };

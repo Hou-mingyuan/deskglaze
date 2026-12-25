@@ -76,7 +76,7 @@ const GAP: f32 = 7.0;
 const ZONES: [&str; 4] = ["set.zone.left", "set.zone.center", "set.zone.right", "set.zone.hide"];
 fn mod_of(key: &str) -> Option<u8> { key.strip_prefix("#mod")?.parse().ok() }
 pub fn mod_key(m: u8) -> String { format!("#mod{m}") }
-fn mod_widths(g: &Gfx) -> Vec<f32> { MODS.iter().map(|m| (g.width(tr(m.1), 12.5, false) + 26.0).ceil()).collect() }
+fn mod_widths(g: &Gfx) -> Vec<f32> { (0..crate::config::mods_len() as u8).map(|m| (g.width(&crate::config::mod_name(m), 12.5, false).min(140.0) + 26.0).ceil()).collect() }
 
 /// 各模块排在哪：一排放不下就折行
 struct Board { /** (模块, 区, 位置) */ at: Vec<(u8, usize, R)>, rows: [R; 4], h: f32 }
@@ -869,8 +869,7 @@ impl App {
             r.head(t);
             let l = self.cfg.ctl_line(kind);
             for (n, i) in l.iter().copied().enumerate() {
-                let (_, name, ic, _) = CTLS[i as usize];
-                let name = tr(name);
+                let Some((_, name, ic, _)) = crate::config::ctl(i) else { continue };
                 let on = self.cfg.control.contains(&i);
                 let y = r.y;
                 r.switch(&format!("        {name}"), "", on, Act::Ctl(i));
@@ -1067,7 +1066,7 @@ impl App {
         let held = r.carry.and_then(|c| Some((mod_of(&c.key)?, c)));
         // 拿着的最后画，压在别的上面
         for (m, _, q) in b.at.iter().filter(|a| held.is_none_or(|h| h.0 != a.0)).chain(b.at.iter().filter(|a| held.is_some_and(|h| h.0 == a.0))) {
-            let name = tr(MODS[*m as usize].1);
+            let name = &crate::config::mod_name(*m);
             let mut p = R { x: x + q.x, y: y + q.y, ..*q };
             r.seen_in(p, name, &ZONES.map(tr).join(" "));
             let mut up = 0.0;
@@ -1363,7 +1362,7 @@ impl App {
                 }
                 self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { 146.0 } else { 90.0 }, LINE);
                 r.shut();
-                if p.has_prefs() || !p.run.is_empty() {
+                if p.has_prefs() || p.alive() || !p.looks.is_empty() || p.place == plugin::Place::Bar {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
@@ -1448,6 +1447,13 @@ impl App {
             }
         }
         r.end();
+        if let Some(m) = (x.place == plugin::Place::Bar && x.looks.is_empty()).then(|| crate::config::own(&x.id)).flatten() {
+            let z = self.cfg.zone_of(m);
+            r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
+            r.end();
+        }
+        if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
+        if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
@@ -1690,6 +1696,8 @@ impl App {
     pub fn plug_reload(&mut self, force: bool) {
         let c = self.cfg.clone();
         self.plugins.load(&c, force);
+        // 主题、控制中心里的插件可能增减了
+        if self.cfg.dressed() || self.plugins.list.iter().any(|p| p.on && (p.shape.is_some() || !p.looks.is_empty())) { self.apply(&c); }
         self.sync_dock();
         self.plug_sync();
         self.draw_bars();
@@ -1873,6 +1881,7 @@ impl App {
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }
                 self.cfg.plugins.retain(|p| *p != id);
+                self.cfg.forget(&id);
                 crate::store::scan();
                 if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
                 self.plug_reload(false);

@@ -2,6 +2,7 @@
 //! 每个插件一个独立的 QuickJS 运行时，内存、栈、每次回调的时间都有上限；脚本只能碰到这里给它的接口。
 //! 与主程序一行一个 JSON：标准输入收 load / unload / event，标准输出发 ready / out / notify / open / log / error。
 //! 联网和运行命令在临时线程里做，结果送回同一个循环，脚本始终是单线程的。
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::context::EvalOptions;
 use rquickjs::{Array, CatchResultExt, Coerced, Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
 use std::cell::{Cell, RefCell};
@@ -28,7 +29,7 @@ const JOBS: usize = 4;
 const WAIT: usize = 64;
 const TIMERS: usize = 200;
 const SAYS: usize = 100;
-const KEYS: [&str; 5] = ["bar", "sub", "menu", "ui", "island"];
+const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
 fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
@@ -114,6 +115,37 @@ fn fetch(cfg: &str, body: Option<&str>, head: bool, name: &str) -> Answer {
     r
 }
 
+// ---------- 内存 ----------
+
+/// 限量的分配器。引擎自己的上限用满时，错误可能在引擎内部被丢掉（比如正好断在接 Promise 的地方），脚本无声无息地停住；
+/// 在这里记下来就一定说得出原因
+struct Capped { used: usize, full: Rc<Cell<bool>> }
+impl Capped {
+    fn room(&self, more: usize) -> bool { let ok = self.used.checked_add(more).is_some_and(|n| n <= MEMORY); if !ok { self.full.set(true); } ok }
+    /// 指针非空，且是这个分配器给的
+    unsafe fn size(p: *mut u8) -> usize { if p.is_null() { 0 } else { RustAllocator::usable_size(p) } }
+}
+// SAFETY: 全部交给 RustAllocator，这里只计数；放不下时返回空指针，是约定允许的
+unsafe impl Allocator for Capped {
+    fn alloc(&mut self, n: usize) -> *mut u8 { if !self.room(n) { return std::ptr::null_mut(); } let p = RustAllocator.alloc(n); self.used += unsafe { Self::size(p) }; p }
+    fn calloc(&mut self, k: usize, n: usize) -> *mut u8 {
+        if !self.room(k.checked_mul(n).unwrap_or(usize::MAX)) { return std::ptr::null_mut(); }
+        let p = RustAllocator.calloc(k, n);
+        self.used += unsafe { Self::size(p) };
+        p
+    }
+    unsafe fn dealloc(&mut self, p: *mut u8) { self.used -= Self::size(p); RustAllocator.dealloc(p) }
+    unsafe fn realloc(&mut self, p: *mut u8, n: usize) -> *mut u8 {
+        let old = Self::size(p);
+        if n > old && !self.room(n - old) { return std::ptr::null_mut(); }
+        let q = RustAllocator.realloc(p, n);
+        // 失败时原来的还在；n 为 0 是释放
+        if !q.is_null() || n == 0 { self.used = self.used - old + Self::size(q); }
+        q
+    }
+    unsafe fn usable_size(p: *mut u8) -> usize { RustAllocator::usable_size(p) }
+}
+
 // ---------- 一个插件 ----------
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
@@ -135,8 +167,9 @@ impl Shared {
 type Share = Rc<RefCell<Shared>>;
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
-struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
+struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
 
+fn no_room() -> String { tr("内存超过 32 MB，已中断", "Stopped: out of memory (32 MB limit)") }
 /// 出错的内容和位置：「TypeError: … at f (main.js:3:5)」
 fn explain(v: &Value) -> String {
     match v.as_exception() {
@@ -145,7 +178,7 @@ fn explain(v: &Value) -> String {
             format!("{name}: {}\n{}", e.message().unwrap_or_default(), e.stack().unwrap_or_default()).trim().into()
         }
         // 内存用满时引擎连错误对象都建不出来，只给一个 null
-        None if v.is_null() => tr("内存超过 32 MB，已中断", "Stopped: out of memory (32 MB limit)"),
+        None if v.is_null() => no_room(),
         None => v.get::<Coerced<String>>().map(|s| s.0).unwrap_or_else(|_| "?".into()),
     }
 }
@@ -157,8 +190,8 @@ impl Plug {
     fn new(info: &str, file: &str, s: Shared, gen: u32) -> Result<Plug, String> {
         let src = read(&s.dir, file)?;
         let bad = |e: rquickjs::Error| e.to_string();
-        let rt = Runtime::new().map_err(bad)?;
-        rt.set_memory_limit(MEMORY);
+        let full = Rc::new(Cell::new(false));
+        let rt = Runtime::new_with_alloc(Capped { used: 0, full: full.clone() }).map_err(bad)?;
         rt.set_max_stack_size(STACK);
         let (end, hit) = (Rc::new(Cell::new(Instant::now() + TURN)), Rc::new(Cell::new(false)));
         let (e, h) = (end.clone(), hit.clone());
@@ -180,7 +213,7 @@ impl Plug {
             };
             make().catch(&c).map_err(|e| e.to_string())
         })?;
-        let mut p = Plug { event, fire, done, ctx, rt, s, end, hit, strikes: 0, again: false, gen };
+        let mut p = Plug { event, fire, done, ctx, rt, s, end, hit, full, strikes: 0, again: false, gen };
         let name = file.to_string();
         // 顶层可以直接写 await；出错时变成没人处理的 Promise，和别的错误一样报出来
         p.turn(move |c, _| c.eval_with_options::<Value, _>(src, named(&name, true)).map(|_| ()));
@@ -190,7 +223,8 @@ impl Plug {
     fn turn(&mut self, f: impl for<'js> FnOnce(&Ctx<'js>, &Plug) -> rquickjs::Result<()>) {
         self.end.set(Instant::now() + TURN);
         self.hit.set(false);
-        let mut errs = vec![];
+        self.full.set(false);
+        let mut errs: Vec<String> = vec![];
         self.ctx.with(|c| {
             let mut late = false;
             if f(&c, self).is_err() { let v = c.catch(); late = self.hit.get(); if !late { errs.push(explain(&v)); } }
@@ -207,6 +241,7 @@ impl Plug {
         let mut s = self.s.borrow_mut();
         errs.extend(std::mem::take(&mut s.lost));
         if late { errs.push(tr("脚本运行超过 2 秒，已中断", "The script ran for more than 2 seconds and was stopped")); }
+        if self.full.get() && !errs.contains(&no_room()) { errs.push(no_room()); }
         for e in &errs { s.fail(e); }
         drop(s);
         // 内存用满时，断开的循环引用尽快收回来
@@ -348,7 +383,7 @@ const save = () => n.store(stringify(data));
 const call = f => new Promise((ok, no) => { const id = ++seq; f(id); calls.set(id, { ok, no }); });
 const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: Object.assign({}, i.sets),
-  bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v),
+  bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
   on(name, fn) {
@@ -575,6 +610,12 @@ mod tests {
         t.load("a", "desk.on('act', e => { if (e.act === 'eat') { const a = []; while (true) a.push(new Array(1000).fill(1)); } desk.sub(e.act); });", "");
         assert!(t.act("a", "eat").contains("\"error\""));
         assert_eq!(t.act("a", "ok"), r#"{"t":"out","id":"a","sub":"ok"}"#);
+        // 断在哪一步都说得出原因：先占住不同的大小，让用满的时刻落在不同的地方
+        for n in 0..24 {
+            t.load("b", &format!("const keep = 'x'.repeat({}); desk.on('act', e => {{ if (e.act === 'chain') {{ const f = () => Promise.resolve().then(f); f(); return; }} desk.sub(e.act); }});", 1000 + n * 37), "");
+            assert!(t.act("b", "chain").contains("32 MB"), "{n}");
+            assert!(t.act("b", "好").contains("好"), "{n}");
+        }
     }
     #[test]
     fn permissions() {
