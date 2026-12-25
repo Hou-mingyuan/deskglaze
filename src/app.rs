@@ -471,6 +471,7 @@ impl App {
         if a.cfg.hide_taskbar {
             if taskbar::spawn_watchdog() { taskbar::hide(); } else { log("守护进程启动失败，保留系统任务栏"); }
         }
+        tray::badges(a.cfg.badges);
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
         a.arrange();
@@ -668,6 +669,7 @@ impl App {
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
+        tray::badges(n.badges);
         if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
         if !n.tray_drag { self.tray_drag_cancel(); }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
@@ -695,6 +697,7 @@ impl App {
         n.save();
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
+        if n.desk_here != old.desk_here { self.wins = self.scan(); }
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -782,9 +785,16 @@ impl App {
         if !self.pending { self.pending = true; self.timer(T_REFRESH, 60); }
     }
 
+    /// 现在的窗口。只显示当前虚拟桌面的窗口时，别的桌面上的不列出；正在闪烁提醒的照样列，系统任务栏也是这样
+    fn scan(&mut self) -> Vec<Win> {
+        let mut v = self.tasks.list();
+        for w in &mut v { w.away &= self.cfg.desk_here && !self.flash.contains(&w.hwnd); }
+        v
+    }
+
     fn refresh(&mut self) {
         self.pending = false;
-        let w = self.tasks.list();
+        let w = self.scan();
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
             let id = f.0 as isize;
@@ -795,7 +805,7 @@ impl App {
             self.flash.remove(&id);
         }
         self.check_full();
-        let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon)).collect::<Vec<_>>();
+        let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon, w.away)).collect::<Vec<_>>();
         let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
         let changed = ids(&w) != ids(&self.wins);
         let badge = changed || badges(&w) != badges(&self.wins);
@@ -833,7 +843,7 @@ impl App {
         }
         self.on_pop(|a| if let Some(Popup { kind: Kind::Preview(k), .. }) = &a.pop {
             let k = k.clone();
-            if !a.wins.iter().any(|w| w.key == k) { a.close_pop(); } else if changed { a.draw_pop(); }
+            if !a.wins.iter().any(|w| w.key == k && !w.away) { a.close_pop(); } else if changed { a.draw_pop(); }
         });
     }
 
@@ -1406,7 +1416,7 @@ impl App {
         self.mask();
         self.wall();
         taskbar::keep_hidden();
-        self.wins = self.tasks.list();
+        self.wins = self.scan();
         self.sync_dock();
         self.arrange();
         self.fit_arm();
@@ -1445,6 +1455,7 @@ impl App {
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
                 self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
+            NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
                 if self.cfg.hide_taskbar { taskbar::hide(); }

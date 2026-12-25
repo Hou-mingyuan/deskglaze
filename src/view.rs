@@ -278,11 +278,11 @@ impl App {
             .filter(|(id, _)| { let (b, d) = c.on_screen(id); c.dock && d || c.bar && b && c.in_zones("tasks") }).map(|v| v.1).collect()
     }
     /// 当前这块屏要不要列出这个窗口
-    pub fn lists(&self, w: &tasks::Win) -> bool { self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers) }
+    pub fn lists(&self, w: &tasks::Win) -> bool { !w.away && (self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers)) }
     /// 当前这块屏上最前面的窗口。只有一块屏时就是前台窗口；没有时为 0
     pub fn front(&self) -> isize {
         if self.rest.is_empty() || self.fg != 0 && mon_of(self.fg) == self.mon { return self.fg; }
-        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool()).unwrap_or(0)
+        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
     }
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有

@@ -11,6 +11,9 @@ pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 /// 假装每块屏都有全屏程序
 pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 假装在别的虚拟桌面上的窗口
+static AWAY: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(vec![]);
+pub fn away(h: HWND) -> bool { AWAY.lock().unwrap().contains(&(h.0 as isize)) }
 
 /// 记录悬停相关事件的先后
 pub fn trace(e: &Ev) {
@@ -55,6 +58,16 @@ fn cpu() -> Duration {
     unsafe { let _ = GetProcessTimes(GetCurrentProcess(), a, b, k, u); }
     let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
     Duration::from_nanos((n(&t[2]) + n(&t[3])) * 100)
+}
+
+/// 转圈的角标，一圈 12 帧：深色圆底，上面一段黄弧
+fn spinner(k: usize) -> isize {
+    let px: Vec<u8> = (0..16 * 16).flat_map(|i| {
+        let (x, y) = ((i % 16) as f32 - 7.5, (i / 16) as f32 - 7.5);
+        let (d, a) = (x.hypot(y), (y.atan2(x) / std::f32::consts::TAU + 1.0 - k as f32 / 12.0).rem_euclid(1.0));
+        if d > 7.8 { [0; 4] } else if (4.0..6.4).contains(&d) && a < 0.7 { [0x26, 0xD0, 0xFF, 0xFF] } else { [0x30, 0x28, 0x20, 0xFF] }
+    }).collect();
+    unsafe { CreateIcon(None, 16, 16, 1, 32, [0u8; 32].as_ptr(), px.as_ptr()) }.map_or(0, |h| h.0 as isize)
 }
 
 fn with(f: impl FnOnce(&mut app::App)) { APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { f(a) }) }
@@ -114,6 +127,35 @@ pub fn run() {
                 let mut f = std::mem::take(&mut *island::FRAMES.lock().unwrap());
                 f.sort_by(f32::total_cmp);
                 if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
+            }
+            // 虚拟桌面：假装切到只有这几个程序的桌面（exe 文件名，逗号分隔；a.exe/1 是只有它的第一个窗口在这里），不写就是都在这里。
+            // 报告每块屏的 Dock 列了什么、顶栏认为最前面的是谁。用 flip:desk_here 切换「只显示当前虚拟桌面的窗口」
+            "vdesk" => {
+                let mut here: Vec<(String, usize)> = v.to_lowercase().split(',').map(|s| s.split_once('/').map_or((s.into(), 99), |(e, n)| (e.into(), n.parse().unwrap_or(99)))).collect();
+                with(|a| *AWAY.lock().unwrap() = a.wins.iter().filter(|w| !v.is_empty() && !here.iter_mut().any(|(e, n)| *n > 0 && w.exe.to_lowercase().ends_with(e.as_str()) && { *n -= 1; true })).map(|w| w.hwnd).collect());
+                emit(Ev::Timer(app::T_REFRESH));
+                let show = |i: &dock::Item| format!("{}×{}", i.name, i.wins.len());
+                with(|a| {
+                    // 隐藏桌面上没有前台窗口，当作都用过
+                    if a.mru.is_empty() { a.mru = a.wins.iter().map(|w| w.hwnd).collect(); }
+                    a.each(|a| {
+                        let apps: Vec<_> = a.dock.items.iter().filter(|i| i.k == dock::K::App).collect();
+                        let bare = apps.iter().filter(|i| a.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), 64).is_none()).count();
+                        say(format!("虚拟桌面 [{v}] 屏 {} 列出 {:?} 不列 {:?} 最前面 {:?} 刚切过来时缺图标 {bare} 个", a.at.map_or(1, |i| i + 2), apps.into_iter().map(show).collect::<Vec<_>>(), a.dock.others.iter().map(show).collect::<Vec<_>>(), a.active().map(|w| a.name_of(w))));
+                    });
+                });
+                pump(700);
+                save(&format!("vdesk-{}", v.replace([',', '/', '.'], "_")));
+            }
+            // 这个程序的窗口闪烁提醒；flash:程序/0 是切到它、不再闪
+            "flash" => {
+                let (e, on) = v.split_once('/').unwrap_or((v, "1"));
+                let mut h = 0;
+                with(|a| h = a.wins.iter().find(|w| w.exe.to_lowercase().ends_with(&e.to_lowercase())).map_or(0, |w| w.hwnd));
+                emit(Ev::Shell(if on == "0" { 4 } else { 0x8006 }, h));
+                pump(300);
+                with(|a| say(format!("闪烁 [{v}] 之后列出 {:?}", a.dock.items.iter().filter(|i| i.k == dock::K::App).map(|i| format!("{}×{}", i.name, i.wins.len())).collect::<Vec<_>>())));
+                save(&format!("flash-{on}"));
             }
             // 图标闪烁记入通知中心：alert:程序路径
             "alert" => {
@@ -245,12 +287,45 @@ pub fn run() {
             // 给所有窗口报告进度，job:状态/百分比，隔一会儿存两张
             "job" => {
                 let (st, p) = v.split_once('/').unwrap_or((v, "0"));
-                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, overlay: false }); } });
+                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, ..Default::default() }); } });
                 emit(Ev::Note(NOTE_TASKS));
                 for n in 0..2 { pump(350); save(&format!("job{st}-{n}")); with(|a| { a.dock.sweep.save(&out.join(format!("job{st}-{n}-sweep.bmp"))); a.bar.sweep.save(&out.join(format!("job{st}-{n}-barsweep.bmp"))); }); }
                 let c = cpu();
                 pump(2000);
                 say(format!("状态 {st}：2 秒里用了 {} ms CPU", (cpu() - c).as_millis()));
+            }
+            // 角标动画：badge:on 画应用给的图，badge:off 只画点；统计 2 秒里整条重画、只补角标各几次。
+            // 自己扮演应用，每 47 毫秒给所有窗口换一帧；加 /live 就不扮演，等真的应用来设（要开 tray_host）
+            "badge" => {
+                let (on, live, name) = (v.starts_with("on"), v.ends_with("/live"), v.replace('/', "-"));
+                with(|a| { let old = a.cfg.clone(); a.cfg.badges = on; a.apply(&old); });
+                pump(600);
+                let mut wins = vec![];
+                with(|a| wins = a.wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
+                let spin: Vec<isize> = (0..12).map(spinner).collect();
+                // 每次设角标，托盘线程取图、界面补画各花了多少微秒
+                let took = std::cell::RefCell::new([vec![], vec![]]);
+                let set = |icon: isize| if !live { for w in &wins {
+                    let t = Instant::now();
+                    let n = tray::heed(*w, 79, icon);
+                    took.borrow_mut()[0].push(t.elapsed().as_micros());
+                    let t = Instant::now();
+                    if let Some(n) = n { emit(Ev::Note(n)); }
+                    took.borrow_mut()[1].push(t.elapsed().as_micros());
+                } };
+                let count = || [0, 1].map(|i| dock::DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+                set(spin[0]);
+                pump(300);
+                count();
+                let mut busy = Duration::ZERO;
+                for n in 0..42 { set(spin[n % 12]); busy += pump(47).1; }
+                let [whole, part] = count();
+                say(format!("角标 {v}：{} 个窗口，2 秒里整条重画 {whole} 次，只补角标 {part} 次，界面循环共 {:.1} ms", wins.len(), busy.as_secs_f32() * 1000.0));
+                if !live { let mid = |i: usize| { let mut v = took.borrow()[i].clone(); v.sort(); (v.get(v.len() / 2).copied(), v.last().copied()) }; say(format!("  微秒（中位, 最慢）：取图 {:?}，补画 {:?}", mid(0), mid(1))); }
+                for n in 0..2 { save(&format!("badge-{name}-{n}")); set(spin[n * 5 + 4]); pump(170); }
+                set(0);
+                pump(200);
+                save(&format!("badge-{name}-none"));
             }
             // hosted 列出 Java / Python 程序；hosted:pin 先把能固定的都固定
             "hosted" => {

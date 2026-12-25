@@ -837,7 +837,7 @@ impl App {
             }
             Kind::Preview(key) => {
                 enum PrevSrc { Shot(f32, f32), LiveDwm, ColdMinDwm }
-                let v: Vec<_> = self.wins.iter().filter(|w| w.key == *key).take(6).collect();
+                let v: Vec<_> = self.wins.iter().filter(|w| w.key == *key && !w.away).take(6).collect();
                 let mut cards = Vec::with_capacity(v.len());
                 for w in &v {
                     let iconic = unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool();
