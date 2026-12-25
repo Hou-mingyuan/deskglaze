@@ -291,8 +291,14 @@ impl Finder {
             let kin = KIN.lock().unwrap().clone();
             if kin != self.kin {
                 let mut v: Vec<HWND> = kin.iter().map(|h| HWND(*h as _)).filter(|h| IsWindow(Some(*h)).as_bool()).collect();
-                MagSetWindowFilterList(self.mag, MW_FILTERMODE_EXCLUDE, v.len() as i32, v.as_mut_ptr()).ok()?;
-                self.kin = kin;
+                let set = |v: &mut Vec<HWND>| MagSetWindowFilterList(self.mag, MW_FILTERMODE_EXCLUDE, v.len() as i32, v.as_mut_ptr()).ok();
+                // 屏多、面板多时名单太长，系统会拒绝；退一步只排除正显示着的，不能让整个液态玻璃停掉
+                if set(&mut v).is_err() {
+                    v.retain(|h| IsWindowVisible(*h).as_bool());
+                    set(&mut v)?;
+                    // 名单里没有隐藏的窗口，它们随时可能显示出来，下次重新设
+                    self.kin = vec![0];
+                } else { self.kin = kin; }
             }
             if self.size != (w, h) {
                 for q in [self.host, self.mag] { let _ = SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
@@ -308,6 +314,14 @@ impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
 struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
+/// 突然取到的黑画面，持续这么久才当真
+const DOUBT: Duration = Duration::from_millis(400);
+/// 画面有一半以上是纯黑。放大镜接口偶尔会把窗口后面的内容取成黑的，直接显示出来就是闪一下
+fn black(px: &[u8]) -> bool {
+    let (mut n, mut k) = (0usize, 0usize);
+    for p in px.chunks_exact(4).step_by(61) { n += 1; k += (p[0] < 4 && p[1] < 4 && p[2] < 4) as usize; }
+    n > 0 && k * 2 >= n
+}
 /// 取景范围：玻璃外扩一圈，给模糊采样留余地；不超出所在的屏 b
 fn reach(q: &Slot, b: &RECT) -> RECT {
     let f = |i: usize, far: bool| q.shapes.iter().map(move |(r, _)| if far { r[i] + r[i + 2] } else { r[i] });
@@ -342,10 +356,13 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         let mut find: Option<Finder> = None;
         let mut seen: HashMap<usize, Seen> = HashMap::new();
         let mut sizes: HashMap<usize, (u32, u32)> = HashMap::new();
+        // 正在怀疑取坏了的玻璃：从何时开始
+        let mut doubt: HashMap<usize, Instant> = HashMap::new();
         let (mut idle, mut drawn) = (Instant::now(), Instant::now() - Duration::from_secs(1));
         loop {
             // 有推迟的取景就按时醒来；取景器是窗口，消息要及时处理，否则会拖住系统广播
             let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if eyes.is_empty() { INFINITE } else { 1000 });
+            let nap = if doubt.is_empty() { nap } else { nap.min(16) };
             MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
@@ -360,6 +377,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 v.iter_mut().for_each(|s| s.dirty = false);
                 sizes.retain(|k, _| v.iter().any(|s| s.id == *k));
                 seen.retain(|k, _| v.iter().any(|s| s.id == *k && s.on));
+                doubt.retain(|k, _| v.iter().any(|s| s.id == *k && s.on));
                 out
             };
             if live.is_empty() {
@@ -427,6 +445,14 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         None => (need, Duration::ZERO),
                     };
                     let ok = fi.take(r)?;
+                    if ok && VIEW.with(|v| black(&v.borrow().2)) && !seen.get(&q.id).is_some_and(|s| black(&s.px)) {
+                        if doubt.entry(q.id).or_insert_with(Instant::now).elapsed() < DOUBT {
+                            // 留着上一帧，马上再取；新面板还没有上一帧，就先不画玻璃
+                            if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(16), true); }
+                            continue;
+                        }
+                    }
+                    if ok { doubt.remove(&q.id); }
                     let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
                     if same {
                         let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
@@ -506,4 +532,17 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
     for y in 0..d.Height as usize { o.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), d.Width as usize * 4)); }
     ctx.Unmap(&t, 0);
     let _ = tx.send((d.Width, d.Height, o));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spots_black_frames() {
+        let fill = |c: u8, n: usize| [c, c, c, 255].repeat(n);
+        assert!(black(&fill(0, 20_000)) && !black(&fill(255, 20_000)) && !black(&[]));
+        // 深色主题不是纯黑；边上露出一点别的内容仍算黑
+        assert!(!black(&fill(18, 20_000)));
+        assert!(black(&[fill(240, 5_000), fill(0, 15_000)].concat()) && !black(&[fill(240, 15_000), fill(0, 5_000)].concat()));
+    }
 }
