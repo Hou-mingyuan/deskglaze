@@ -87,13 +87,15 @@ pub struct Popup {
     pub zoom: bool,
     grab: (i32, i32),
     pub back: At,
+    /// 从设置窗口里打开的：关闭时焦点还给它（App::fg 只记别的应用的窗口）
+    from: isize,
 }
 impl Drop for Popup {
     fn drop(&mut self) { for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, from: 0 }
     }
     #[cfg(feature = "shot")]
     pub fn apps_at(&self, k: usize) -> (f32, f32) { self.hits.iter().filter(|h| matches!(h.1, Act::App(_))).nth(k).map(|h| (h.0.x + h.0.w / 2.0, h.0.y + h.0.h / 2.0)).unwrap_or((-1.0, -1.0)) }
@@ -269,6 +271,9 @@ impl App {
         self.pop_from.clear();
         if matches!(kind, Kind::Settings) { return self.open_prefs(); }
         if !matches!(kind, Kind::Toast(_)) { self.close_others(); }
+        // 从一个面板直接换到另一个时，沿用前一个记下的
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        let from = if self.is_prefs(front) { front } else { self.pop.as_ref().map_or(0, |p| p.from) };
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
@@ -286,7 +291,8 @@ impl App {
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
         let toast = matches!(kind, Kind::Toast(_));
-        let p = Popup::new(kind, surf, at);
+        let mut p = Popup::new(kind, surf, at);
+        p.from = from;
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
         self.draw_pop();
@@ -302,7 +308,7 @@ impl App {
         if matches!(p.kind, Kind::Panel(_)) { self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
-        let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else { self.fg };
+        let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
         if front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
         // 正在处理右键菜单时 sub 里换进来的是面板，不能动
         if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
