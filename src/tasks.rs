@@ -41,6 +41,18 @@ pub fn exe_of(pid: u32) -> Option<String> {
     }
 }
 
+/// 进程的启动时间，查不到返回 0。pid 会被系统重复使用，两者都相同才是同一个进程
+pub fn start_of(pid: u32) -> u64 {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, c, d] = &mut t;
+        let r = GetProcessTimes(h, a, b, c, d);
+        let _ = CloseHandle(h);
+        if r.is_ok() { (t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64 } else { 0 }
+    }
+}
+
 fn process_aumid(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;

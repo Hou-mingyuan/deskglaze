@@ -32,7 +32,7 @@ pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
-    App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 某个程序的托盘图标常驻 / 收起 */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
+    App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), Shift(u8, i32),
     Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 拉高
@@ -360,7 +360,7 @@ impl App {
         }
         if let Some(p) = &self.pop { for (r, a) in &p.hits { o += &format!("pop {} {} {a:?}\n", p.surf.x + ((r.x + r.w / 2.0) * s) as i32, p.surf.y + ((r.y + r.h / 2.0) * s) as i32); } }
         o += &format!("tasks {:?}\n", tray::TASKS.lock().unwrap());
-        for i in tray::ICONS.lock().unwrap().iter() { o += &format!("tray {} hidden={} px={} v={}\n", i.exe, i.hidden, i.px.is_some(), i.version); }
+        for i in tray::ICONS.lock().unwrap().iter() { o += &format!("tray {} seat={} pid={} hwnd={} uid={} cb={:#x} v={} hidden={} px={}\n", i.exe, i.seat.n, i.seat.pid, i.hwnd, i.uid, i.cbmsg, i.version, i.hidden, i.px.is_some()); }
         self.each(|a| {
             let live: Vec<_> = a.dock.items.iter().filter(|i| !i.wins.is_empty()).map(|i| (i.name.clone(), i.wins.len())).collect();
             o += &format!("screen {} {:?} x{} bar={} dock={} full={} work={:?} wins={live:?}\n", a.id, a.screen, a.scale, a.cfg.bar_on(), a.cfg.dock_on(), a.full, crate::view::work_of(a.mon));
@@ -579,10 +579,10 @@ impl App {
                 for (k, &n) in v.iter().enumerate() {
                     let (r, i) = (cell(k), &ic[n]);
                     let on = show.contains(&n);
-                    if r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = i.name(); }
+                    if r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
                     if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { g.image(b, r.inset(10.0), if edit && !on { 0.45 } else { 1.0 }); }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
-                    hits.push((r, if edit { Act::TrayKeep(i.key(), !on) } else { Act::Tray(i.hwnd, i.uid) }));
+                    hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));
                 }
                 let h = 14.0 + v.len().max(1).div_ceil(6) as f32 * 42.0;
                 let w = 18.0 + 6.0 * 42.0;

@@ -110,11 +110,22 @@ pub fn run() {
                 say(format!("代记 {:?} 红点={}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).map(|n| (n.app.clone(), n.title.clone())).collect::<Vec<_>>(), notify::waiting(v)));
             }
             "seen" => { notify::seen(v); pump(600); say(format!("看过之后还剩 {}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).count())); }
-            // 托盘：三个图标，逐个指定常驻 / 收起
+            // 托盘：几个图标，逐个指定常驻 / 收起；trayset:2/weixin.exe 是同一程序开了几份
             "trayset" => {
-                let mk = |k: u32| tray::Icon { hwnd: 1000 + k as isize, uid: k, guid: None, cbmsg: 0, version: 0, tip: format!("图标 {k}"), hidden: false, promoted: k == 1, px: Some((16, (0..256).flat_map(|_| [(k * 70) as u8, 160, 250 - (k * 60) as u8, 255]).collect())), rev: 880000 + k as u64, exe: format!("C:\\x\\t{k}.exe"), rect: RECT::default(), blank: false, blink: None };
+                let (v, one) = v.split_once('/').unwrap_or((v, ""));
+                let mk = |k: u32| tray::Icon {
+                    hwnd: 1000 + k as isize, uid: k, tip: if one.is_empty() { format!("图标 {k}") } else { "微信".into() }, promoted: k == 1, px: Some((16, (0..256).flat_map(|_| [(k * 70) as u8, 160, 250 - (k * 60) as u8, 255]).collect())),
+                    rev: 880000 + k as u64, exe: if one.is_empty() { format!("C:\\x\\t{k}.exe") } else { format!("C:\\x\\{one}") }, seat: tray::Seat { n: if one.is_empty() { 1 } else { k as u8 }, ..Default::default() }, ..Default::default()
+                };
                 *tray::ICONS.lock().unwrap() = (1..=v.parse().unwrap_or(3)).map(mk).collect();
                 with(|a| { a.draw_bar(); say(format!("托盘 直接显示/收起 {:?}", a.cfg.tray_split(&tray::snap(|_| true)))); });
+            }
+            // 托盘：替这些窗口（十六进制句柄，逗号分隔）登记同名图标，看各自坐几号；分几次运行可检查重启后号码是否不变
+            "trayreg" => {
+                if tray::ICONS.lock().unwrap().is_empty() { tray::load_seats(); }
+                for h in v.split(',').filter_map(|h| isize::from_str_radix(h, 16).ok()) { tray::enlist(h, "微信"); }
+                tray::save_seats();
+                with(|a| { a.draw_bar(); let ic = tray::snap(|_| true); say(format!("登记后 {:?} 直接显示/收起 {:?}", ic.iter().map(|i| (tray::label(i, &ic), i.own(), i.seat.pid)).collect::<Vec<_>>(), a.cfg.tray_split(&ic))); });
             }
             "traykeep" => with(|a| {
                 let (k, on) = v.split_once('/').unwrap_or((v, "1"));
@@ -314,7 +325,7 @@ pub fn run() {
                 let id = h.0 as isize;
                 const CB: u32 = WM_APP + 77;
                 let got = || { let mut v = vec![]; let mut m = MSG::default(); while PeekMessageW(&mut m, Some(h), CB, CB, PM_REMOVE).as_bool() { v.push(format!("{:#x}", m.lParam.0)); } v.join(",") };
-                *tray::ICONS.lock().unwrap() = vec![tray::Icon { hwnd: id, uid: 5, guid: None, cbmsg: CB, version: 0, tip: "测试".into(), hidden: false, promoted: true, px: Some((1, vec![255; 4])), rev: 990001, exe: "c:\\t.exe".into(), rect: RECT::default(), blank: false, blink: None }];
+                *tray::ICONS.lock().unwrap() = vec![tray::Icon { hwnd: id, uid: 5, guid: None, cbmsg: CB, version: 0, tip: "测试".into(), hidden: false, promoted: true, px: Some((1, vec![255; 4])), rev: 990001, exe: "c:\\t.exe".into(), ..Default::default() }];
                 with(|a| a.draw_bar());
                 let mut p = None;
                 with(|a| { let r = a.bar.rect(&bar::Hit::Tray(id, 5)); p = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, (r.h / 2.0 * a.scale) as i32, r.w)); });

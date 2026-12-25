@@ -23,7 +23,28 @@ struct Nid32 {
 #[derive(Clone, Copy)]
 struct TrayData { sig: u32, msg: u32, nid: Nid32 }
 
-#[derive(Clone)]
+/// 座位：同一程序开了几份（如两个微信）时，图标的程序、编号、提示文字都一样，只能按先后排号来区分
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Seat {
+    /// 同一程序里的第几个，从 1 起
+    pub n: u8,
+    pub pid: u32,
+    /// 进程的启动时间，和 pid 一起才认得准是哪个进程
+    pub start: u64,
+    /// 新排号的时间；对号入座的没有
+    pub born: Option<Instant>,
+}
+
+/// 排过号、还没重新登记的图标。本程序或 Explorer 重启后，各应用重新登记的先后不定，靠它坐回原位
+#[derive(Clone, Debug, PartialEq)]
+struct Kept { key: String, uid: u32, guid: Option<GUID>, seat: Seat }
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// 座位有变化，等界面线程存盘
+static SEATED: AtomicBool = AtomicBool::new(false);
+/// 这么短的时间里先后登记的，算是同时
+const BURST: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Default)]
 pub struct Icon {
     pub hwnd: isize,
     pub uid: u32,
@@ -43,6 +64,7 @@ pub struct Icon {
     pub blank: bool,
     /// 最近一次「灭」的时间和连续次数
     pub blink: Option<(Instant, u32)>,
+    pub seat: Seat,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -65,7 +87,7 @@ static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect, blank: i.blank, blink: i.blink,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
     }).collect()
 }
 /// 写回绘制后的位置
@@ -133,6 +155,26 @@ fn broadcast() {
     *SELF_CAST.lock().unwrap() = Some(Instant::now());
     unsafe { let _ = SendNotifyMessageW(HWND_BROADCAST, created(), WPARAM(0), LPARAM(0)); }
 }
+/// 位置稳定后再请所有应用登记一次
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// 请所有应用登记图标：马上请一次，让图标尽快出现；等位置稳定了再请一次，补上漏掉的。
+/// 启动和 Explorer 重启后的头一两秒，Explorer 会反复抢回第一位，这期间应用发的消息直接到了它那里：
+/// 漏掉登记就没有图标，漏掉协议版本就弹不出右键菜单
+fn gather(h: HWND) {
+    AGAIN.store(true, Ordering::Relaxed);
+    unsafe { let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0)); }
+    broadcast();
+}
+/// 单独请一个应用重新登记。同一个窗口短时间内只请一次，免得它每次都只来「更新」时没完没了
+fn ask(h: isize) {
+    static LAST: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+    {
+        let mut l = LAST.lock().unwrap();
+        if l.is_some_and(|(w, t)| w == h && t.elapsed() < BURST) { return; }
+        *l = Some((h, Instant::now()));
+    }
+    unsafe { let _ = SendNotifyMessageW(HWND(h as _), created(), WPARAM(0), LPARAM(0)); }
+}
 
 pub fn start(ui: HWND) {
     UI.store(ui.0 as isize, Ordering::Relaxed);
@@ -142,6 +184,7 @@ pub fn start(ui: HWND) {
 
 unsafe fn host() {
     let Some(ex) = crate::taskbar::explorer_tray() else { return };
+    load_seats();
     let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: w!("Shell_TrayWnd"), ..Default::default() });
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(band_proc), hInstance: hi, lpszClassName: w!("DeskGlazeBand"), ..Default::default() });
@@ -159,8 +202,7 @@ unsafe fn host() {
     OWN.store(h.0 as isize, Ordering::SeqCst);
     raise();
     let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_fg), 0, 0, WINEVENT_OUTOFCONTEXT);
-    let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0));
-    broadcast();
+    gather(h);
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
     let _ = UnhookWinEvent(hook);
@@ -217,9 +259,66 @@ fn same_exe(saved: &str, exe: &str) -> bool {
     match saved.strip_prefix('{').and_then(|s| s.split_once('}')) { Some((_, rest)) => rest.len() > 1 && exe.ends_with(rest), None => saved == exe }
 }
 
+impl Kept {
+    fn of(i: &Icon) -> Kept { Kept { key: i.key(), uid: i.uid, guid: i.guid, seat: i.seat } }
+    /// 是不是同一个进程的同一个图标
+    fn fits(&self, i: &Icon) -> bool { self.key == i.key() && (self.uid, self.guid, self.seat.pid, self.seat.start) == (i.uid, i.guid, i.seat.pid, i.seat.start) }
+}
+fn seats_file() -> std::path::PathBuf { crate::config::dir().join("tray.state") }
+/// 每行：程序|图标编号|GUID|pid|启动时间|座位号。只有一个图标的程序不用记
+fn seats_text(v: &[Kept]) -> String {
+    v.iter().filter(|k| k.seat.n > 1 || v.iter().filter(|x| x.key == k.key).count() > 1)
+        .map(|k| format!("{}|{}|{}|{}|{}|{}\n", k.key, k.uid, k.guid.map_or(0, |g| g.to_u128()), k.seat.pid, k.seat.start, k.seat.n)).collect()
+}
+fn seats_from(s: &str) -> Vec<Kept> {
+    s.lines().filter_map(|l| {
+        let mut p = l.split('|');
+        let key = p.next()?.to_string();
+        let mut num = || p.next()?.trim().parse::<u128>().ok();
+        let (uid, guid, pid, start, n) = (num()? as u32, num()?, num()? as u32, num()? as u64, num()? as u8);
+        (n > 0).then(|| Kept { key, uid, guid: (guid != 0).then(|| GUID::from_u128(guid)), seat: Seat { n, pid, start, born: None } })
+    }).collect()
+}
+/// 读回上次的座位，在应用重新登记之前
+pub fn load_seats() { *KEPT.lock().unwrap() = seats_from(&std::fs::read_to_string(seats_file()).unwrap_or_default()); }
+/// 座位有变化就存盘。写文件可能会卡，不能放在托盘线程，由界面线程调用
+pub fn save_seats() {
+    if !SEATED.swap(false, Ordering::Relaxed) { return; }
+    let mut v: Vec<Kept> = ICONS.lock().unwrap().iter().map(Kept::of).collect();
+    v.extend(KEPT.lock().unwrap().iter().cloned());
+    let (t, f) = (seats_text(&v), seats_file());
+    if std::fs::read_to_string(&f).unwrap_or_default() != t { let _ = std::fs::write(f, t); }
+}
+/// 新图标入座，返回它在列表里的位置。认得的坐回原位，不认得的补最小的空号，已经坐下的不动；
+/// 只有几乎同时登记的几个例外：它们到来的先后是偶然的，按程序启动的先后排
+fn sit(l: &mut Vec<Icon>, mut x: Icon, kept: &mut Vec<Kept>, now: Instant) -> usize {
+    let key = x.key();
+    if let Some(k) = kept.iter().position(|k| k.fits(&x)) { x.seat.n = kept.remove(k).seat.n; } else {
+        let used: Vec<u8> = l.iter().filter(|i| i.key() == key).map(|i| i.seat.n).chain(kept.iter().filter(|k| k.key == key).map(|k| k.seat.n)).collect();
+        let free = (1..u8::MAX).find(|n| !used.contains(n)).unwrap_or(u8::MAX);
+        x.seat.born = Some(now);
+        let mut late: Vec<&mut Icon> = l.iter_mut().filter(|i| i.key() == key && i.seat.start > x.seat.start && i.seat.born.is_some_and(|t| now.duration_since(t) < BURST)).collect();
+        late.sort_by_key(|i| i.seat.start);
+        let mut n: Vec<u8> = late.iter().map(|i| i.seat.n).chain([free]).collect();
+        n.sort();
+        x.seat.n = n[0];
+        for (i, n) in late.into_iter().zip(&n[1..]) { i.seat.n = *n; }
+    }
+    // 同一程序的几个按座位号排先后，谁重启过都不会颠倒
+    let at = l.iter().position(|i| i.key() == key && i.seat.n > x.seat.n).unwrap_or(l.len());
+    l.insert(at, x);
+    at
+}
+/// 这个程序是不是有几个图标
+pub fn twin(i: &Icon, all: &[Icon]) -> bool { let k = i.key(); all.iter().filter(|x| crate::bar::shown(x) && x.key() == k).count() > 1 }
+/// 显示用的名字；同一程序有几个图标时带上编号，好分清是哪一个
+pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { format!("{}（{}）", i.name(), i.seat.n) } else { i.name() } }
+
 impl Icon {
     /// 记住主人的选择用：程序文件名；读不到程序路径时用图标编号
     pub fn key(&self) -> String { match self.exe.rsplit('\\').next() { Some(n) if !n.is_empty() => n.to_lowercase(), _ => format!("#{}", self.uid) } }
+    /// 单独指定这一个图标用的键。文件名里不会有冒号，不会和别的程序混淆
+    pub fn own(&self) -> String { format!("{}:{}", self.key(), self.seat.n) }
     pub fn name(&self) -> String {
         let t = self.tip.lines().next().unwrap_or("").trim();
         if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { "未命名图标".into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
@@ -264,17 +363,24 @@ fn record(d: &TrayData) -> bool {
     let same = move |i: &Icon| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid };
     // 查进程和注册表较慢，不能占着锁
     let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(same);
-    let (exe, top) = if fresh {
-        let exe = crate::tasks::exe_of(crate::taskbar::pid_of(HWND(hwnd as _))).unwrap_or_default();
-        let top = promoted(&exe, uid);
-        (exe, top)
-    } else { Default::default() };
+    let mut new = Icon { hwnd, uid, guid, ..Default::default() };
+    if fresh {
+        let pid = crate::taskbar::pid_of(HWND(hwnd as _));
+        new.exe = crate::tasks::exe_of(pid).unwrap_or_default();
+        new.promoted = promoted(&new.exe, uid);
+        (new.seat.pid, new.seat.start) = (pid, crate::tasks::start_of(pid));
+        // 已经退出的程序不再占座
+        KEPT.lock().unwrap().retain(|k| k.seat.start != 0 && crate::tasks::start_of(k.seat.pid) == k.seat.start);
+    }
+    let live = |i: &Icon| unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool();
     let mut l = ICONS.lock().unwrap();
     match d.msg {
         0 | 1 => {
             let k = l.iter().position(same).unwrap_or_else(|| {
-                l.push(Icon { hwnd, uid, guid, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: top, px: None, rev: 0, exe, rect: RECT::default(), blank: false, blink: None });
-                l.len() - 1
+                // 没打招呼就退出的先清掉，座位才空得出来
+                l.retain(live);
+                SEATED.store(true, Ordering::Relaxed);
+                sit(&mut l, new, &mut KEPT.lock().unwrap(), Instant::now())
             });
             let i = &mut l[k];
             i.hwnd = hwnd;
@@ -300,10 +406,22 @@ fn record(d: &TrayData) -> bool {
         4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
         _ => return false,
     }
-    l.retain(|i| unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool());
+    l.retain(live);
+    drop(l);
+    // 没登记过却来「更新」：它登记时我们没收到，图标画得出来，点击却不知道发给谁
+    if fresh && d.msg == 1 { ask(hwnd); }
     // 重新登记时 Explorer 里已经有这个图标，会回答「失败」；照搬的话应用就不再声明协议版本，
     // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键
     matches!(d.msg, 0 | 4)
+}
+
+/// 自检用：替某个窗口登记图标，和真的收到它的消息一样处理
+#[cfg(feature = "shot")]
+pub fn enlist(hwnd: isize, tip: &str) {
+    let mut d: TrayData = unsafe { std::mem::zeroed() };
+    (d.nid.hwnd, d.nid.flags, d.nid.hicon) = (hwnd as u32, 2 | 4, unsafe { LoadIconW(None, IDI_APPLICATION) }.map_or(0, |i| i.0 as isize as u32));
+    for (a, b) in d.nid.tip.iter_mut().zip(tip.encode_utf16()) { *a = b; }
+    record(&d);
 }
 
 unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -380,7 +498,10 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let b = BOOST.load(Ordering::Relaxed);
             if b > 0 {
                 BOOST.store(b - 1, Ordering::Relaxed);
-                if b == 1 { SetTimer(Some(h), 1, 2500, None); }
+                if b == 1 {
+                    SetTimer(Some(h), 1, 2500, None);
+                    if AGAIN.swap(false, Ordering::Relaxed) { broadcast(); }
+                }
             }
             LRESULT(0)
         }
@@ -394,10 +515,11 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         _ if m == created() => {
             let mine = SELF_CAST.lock().unwrap().is_some_and(|t| t.elapsed().as_millis() < 3000);
             if !mine {
-                // Explorer 重启了：重新占位并重新收集
-                ICONS.lock().unwrap().clear();
+                // Explorer 重启了：重新占位并重新收集，座位给它们留着
+                let old = std::mem::take(&mut *ICONS.lock().unwrap());
+                KEPT.lock().unwrap().extend(old.iter().map(Kept::of));
                 raise();
-                broadcast();
+                gather(h);
                 tell_ui(crate::NOTE_EXPLORER);
             }
             LRESULT(0)
@@ -522,6 +644,38 @@ mod tests {
         ICONS.lock().unwrap().retain(|i| i.uid != 77);
     }
     #[test]
+    fn missed_add() {
+        let _one = ONE.lock().unwrap();
+        // 应用登记时 Explorer 恰好占着第一位，我们只收到后来的「更新」：图标画得出来，点击却不知道发给谁
+        fn send(h: HWND, msg: u32, flags: u32) {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.msg, d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.cbmsg) = (msg, h.0 as isize as u32, 78, flags, if flags & 1 != 0 { 0x8385 } else { 0 });
+            d.nid.hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize as u32;
+            record(&d);
+        }
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        // 和微信一样：听说任务栏重建了就重新登记
+        unsafe extern "system" fn app(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == created() { ASKED.fetch_add(1, Ordering::SeqCst); send(h, 0, 3); }
+            DefWindowProcW(h, m, w, l)
+        }
+        let h = unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app), hInstance: hi, lpszClassName: w!("DeskGlazeTestApp"), ..Default::default() });
+            CreateWindowExW(Default::default(), w!("DeskGlazeTestApp"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi), None)
+        }.unwrap();
+        let now = || (ICONS.lock().unwrap().iter().find(|i| i.uid == 78).map(|i| i.cbmsg), ASKED.load(Ordering::SeqCst));
+        send(h, 1, 2);
+        assert_eq!(now(), (Some(0x8385), 1));
+        // 补齐之后不再问；短时间里又只来「更新」的，也不反复打扰
+        send(h, 1, 2);
+        send(h, 2, 0);
+        send(h, 1, 2);
+        assert_eq!(now(), (Some(0), 1));
+        unsafe { let _ = DestroyWindow(h); }
+        ICONS.lock().unwrap().retain(|i| i.uid != 78);
+    }
+    #[test]
     fn clicks() {
         // 旧协议的应用（如微信）靠 RBUTTONUP 弹菜单，按下时绝不能提前收到
         assert!(!msgs(1, Phase::Down, 0).contains(&WM_RBUTTONUP));
@@ -553,13 +707,69 @@ mod tests {
     #[test]
     fn cached_icon_stays_shown() {
         let _one = ONE.lock().unwrap();
-        let icon = |uid, rev, px| Icon { hwnd: 1, uid, guid: None, cbmsg: 0, version: 0, tip: String::new(), hidden: false, promoted: false,
-            px, rev, exe: "c:\\a.exe".into(), rect: RECT::default(), blank: false, blink: None };
+        let icon = |uid, rev, px| Icon { hwnd: 1, uid, px, rev, exe: "c:\\a.exe".into(), ..Default::default() };
         *ICONS.lock().unwrap() = vec![icon(1, 7, Some((1, vec![0; 4]))), icon(2, 0, None)];
         // 位图已缓存时快照不带像素，图标仍要显示；从没收到过图像的不显示
         let v = snap(|_| true);
         assert!(v[0].px.is_none() && crate::bar::shown(&v[0]));
         assert!(!crate::bar::shown(&v[1]));
+    }
+    /// 开着的几个微信，除了进程没有任何区别
+    fn wx(pid: u32, start: u64) -> Icon { Icon { hwnd: pid as isize, rev: 1, tip: "微信".into(), exe: "D:\\Weixin\\Weixin.exe".into(), seat: Seat { pid, start, ..Default::default() }, ..Default::default() } }
+    fn seats(l: &[Icon]) -> Vec<(u32, u8)> { l.iter().map(|i| (i.seat.pid, i.seat.n)).collect() }
+    #[test]
+    fn seating() {
+        let (t, mut l, mut k) = (Instant::now(), vec![], vec![]);
+        // 本程序刚启动，后开的微信先来登记：仍按启动先后排
+        for x in [wx(20, 200), wx(30, 300), wx(10, 100)] { sit(&mut l, x, &mut k, t); }
+        assert_eq!(seats(&l), [(10, 1), (20, 2), (30, 3)]);
+        // 第一个重启：补回 1 号，另外两个不动
+        let t = t + Duration::from_secs(60);
+        l.remove(0);
+        sit(&mut l, wx(40, 400), &mut k, t);
+        assert_eq!(seats(&l), [(40, 1), (20, 2), (30, 3)]);
+        // 早就开着、很晚才登记的，不能把坐好的挤走
+        sit(&mut l, wx(5, 50), &mut k, t + BURST);
+        assert_eq!(seats(&l), [(40, 1), (20, 2), (30, 3), (5, 4)]);
+        // 别的程序各排各的
+        let at = sit(&mut l, Icon { exe: "c:\\qq.exe".into(), ..wx(50, 500) }, &mut k, t);
+        assert_eq!((at, l[at].seat.n), (4, 1));
+    }
+    #[test]
+    fn seats_survive_restart() {
+        let (t, mut l, mut k) = (Instant::now(), vec![], vec![]);
+        for x in [wx(40, 400), Icon { exe: "c:\\qq.exe".into(), ..wx(50, 500) }] { sit(&mut l, x, &mut k, t); }
+        sit(&mut l, Icon { guid: Some(GUID::from_u128(7)), ..wx(60, 600) }, &mut k, t);
+        // 40 号进程比 20 号晚启动，却坐在 1 号：第一个微信重启过
+        sit(&mut l, wx(20, 200), &mut k, t + BURST);
+        assert_eq!(seats(&l), [(40, 1), (50, 1), (60, 2), (20, 3)]);
+        let text = seats_text(&l.iter().map(Kept::of).collect::<Vec<_>>());
+        assert_eq!(text, "weixin.exe|0|0|40|400|1\nweixin.exe|0|7|60|600|2\nweixin.exe|0|0|20|200|3\n");
+        // 存下再读回，不管谁先登记都坐回原位；座位有人占着时，新来的往后排
+        let (mut k, mut l) = (seats_from(&text), vec![]);
+        assert_eq!(k.len(), 3);
+        for x in [wx(70, 700), wx(20, 200), Icon { guid: Some(GUID::from_u128(7)), ..wx(60, 600) }, wx(40, 400)] { sit(&mut l, x, &mut k, t); }
+        assert_eq!(seats(&l), [(40, 1), (60, 2), (20, 3), (70, 4)]);
+        assert!(k.is_empty() && seats_from("坏的\nweixin.exe|0|0|1|2\na|0|0|1|2|0\n").is_empty());
+    }
+    #[test]
+    fn one_out_one_in() {
+        let (t, mut l, mut k) = (Instant::now(), vec![], vec![]);
+        sit(&mut l, wx(10, 100), &mut k, t);
+        // 只有一个时记程序名，名字也不带编号
+        let mut c = crate::config::Config::default();
+        assert_eq!((label(&l[0], &l), c.tray_key(&l[0], &l)), ("微信".into(), "weixin.exe".into()));
+        sit(&mut l, wx(20, 200), &mut k, t);
+        // 以前按程序收起的：两个都收起
+        c.trays = vec![("weixin.exe".into(), false)];
+        assert_eq!(c.tray_split(&l), (vec![], vec![0, 1]));
+        // 单独把第一个放出来，第二个不受影响
+        assert_eq!((label(&l[0], &l), label(&l[1], &l)), ("微信（1）".into(), "微信（2）".into()));
+        c.trays.push((c.tray_key(&l[0], &l), true));
+        assert_eq!((c.tray_split(&l), c.trays[1].0.as_str()), ((vec![0], vec![1]), "weixin.exe:1"));
+        // 第二个退出后再改第一个，改的仍是它自己的那条
+        l.pop();
+        assert_eq!(c.tray_key(&l[0], &l), "weixin.exe:1");
     }
     #[test]
     fn saved_path() {

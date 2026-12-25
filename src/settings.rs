@@ -590,19 +590,16 @@ impl App {
         let (show, rest) = self.cfg.tray_split(&ic);
         let mut all = [show.clone(), rest].concat();
         all.sort();
-        let mut done: Vec<String> = vec![];
-        for n in all {
+        for &n in &all {
             let i = &ic[n];
-            // 同一个程序的几个图标一起管
-            if done.contains(&i.key()) { continue; }
-            done.push(i.key());
             let y = r.y;
-            r.switch(&format!("        {}", i.name()), "", show.contains(&n), Act::TrayKeep(i.key(), !show.contains(&n)));
+            r.switch(&format!("        {}", tray::label(i, &ic)), "", show.contains(&n), Act::TrayKeep(self.cfg.tray_key(i, &ic), !show.contains(&n)));
             if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { r.g.image(b, R::new(Rows::X, y + 10.0, 18.0, 18.0), 1.0); }
         }
         r.slide("自动显示的上限", "tray_max", px);
         if !self.cfg.trays.is_empty() { let fg = r.g.fg(); r.btns(vec![("全部恢复自动", fg, Act::TrayAuto)]); }
         r.note("打开的常驻顶栏，关掉的收进「更多」；没动过的按上限自动安排");
+        if all.iter().any(|&n| tray::twin(&ic[n], &ic)) { r.note("括号里是同一程序的第几个图标，可以分开设置；程序重启后补回原来的号"); }
     }
 
     fn tab_panel(&self, r: &mut Rows) {
