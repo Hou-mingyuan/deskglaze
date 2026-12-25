@@ -463,11 +463,10 @@ impl Config {
     }
     /// 第一次见到的控制中心插件直接显示，排在同形状的最后；主人关掉过的（在 ctl_order 里）不动
     pub fn adopt(&mut self, ids: &[String]) {
-        for i in ids.iter().filter_map(|id| own(id)) {
-            if shape(i).is_none() || self.control.contains(&i) || self.ctl_order.contains(&i) { continue; }
-            self.ctl_flip(i);
-            self.ctl_keep();
-        }
+        // 先挑出来再加：加的时候会把现有的全部记进 ctl_order，边挑边加后面的就成了「关掉过的」
+        let new: Vec<u8> = ids.iter().filter_map(|id| own(id)).filter(|i| shape(*i).is_some() && !self.control.contains(i) && !self.ctl_order.contains(i)).collect();
+        for i in new { self.ctl_flip(i); }
+        if !ids.is_empty() { self.ctl_keep(); }
     }
     /// 换上主题插件的外观，v 是现在启用的全部（同一项以先写的为准）；先恢复原样再换，可以反复调用
     pub fn dress(&mut self, v: Vec<Look>) {
@@ -885,6 +884,14 @@ mod tests {
         own_as("测试三", "三", 0, Some(0));
         let i = own("测试三").unwrap();
         // 第一次见到就显示，排在同形状后面；关掉以后不再自己出来
+        // 一次来几个也都要出现
+        own_as("测试四", "四", 0, Some(2));
+        own_as("测试五", "五", 0, Some(1));
+        let mut d = c.clone();
+        d.adopt(&["测试三".into(), "测试四".into(), "测试五".into()]);
+        assert_eq!(d.control.iter().map(|i| ctl_id(*i)).collect::<Vec<_>>(), ["wifi", "@测试三", "media", "@测试五", "@测试四"]);
+        own_as("测试四", "四", 0, None);
+        own_as("测试五", "五", 0, None);
         c.adopt(&["测试三".into()]);
         assert_eq!(c.control.iter().map(|i| ctl_id(*i)).collect::<Vec<_>>(), ["wifi", "@测试三", "media"]);
         c.ctl_flip(i);
