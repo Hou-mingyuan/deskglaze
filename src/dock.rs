@@ -807,6 +807,7 @@ impl App {
         }
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
         self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
+        if i.is_some() && self.pop.is_some() { self.take_front(); }
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
@@ -865,7 +866,7 @@ impl App {
         let it = self.dock.items[i].clone();
         match self.cfg.middle {
             _ if it.k != K::App => {}
-            0 => self.start_app(&it),
+            0 => { self.step_out(); self.start_app(&it); }
             1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { self.win_close(*h) },
             _ => {}
         }
@@ -935,6 +936,7 @@ impl App {
                 self.pop_from = it.key;
             }
             K::App => {
+                self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))

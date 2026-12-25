@@ -1677,6 +1677,7 @@ impl App {
             Act::CloseWin(h) => { self.win_close(*h); return; }
             _ => {}
         }
+        if matches!(a, Act::Launch(..) | Act::App(_) | Act::Activate(_)) { self.step_out(); }
         // 设置是独立窗口，执行其他操作时不关闭
         if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop(); }
         match a {

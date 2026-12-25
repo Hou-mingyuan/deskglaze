@@ -567,6 +567,7 @@ impl App {
         // 插件只有左键能拖，右键照旧按下就出菜单
         if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
             if matches!(h, Hit::Task(_) | Hit::Win(_)) {
+                if self.pop.is_some() { self.take_front(); }
                 self.untimer(crate::app::T_HOVER);
                 self.dock.armed = false;
                 self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
@@ -667,6 +668,7 @@ impl App {
             self.dock.hover_mute = Some((self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             if let (Hit::Win(w), 0 | 3) = (&h, btn) {
                 let w = *w;
+                self.step_out();
                 self.close_pop();
                 if w == self.fg && !unsafe { IsIconic(tasks::hw(w)) }.as_bool() { if self.cfg.click_min { self.win_min(w); } } else { self.win_show(w); }
                 return;
