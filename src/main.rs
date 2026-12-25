@@ -29,6 +29,7 @@ mod monitor;
 mod panel;
 mod notify;
 mod pinyin;
+mod live;
 mod plugin;
 mod popup;
 mod settings;

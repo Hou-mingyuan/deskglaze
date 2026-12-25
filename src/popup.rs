@@ -35,7 +35,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -370,11 +370,11 @@ impl App {
         for l in p.menu() {
             let t = shorten(&l.text, 60);
             let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == l.open);
-            v.push(if l.sep { sep() } else if let Some(c) = media { mi(&t, Act::Media(c as u8)) } else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)) } else if l.refresh { mi(&t, Act::PlugRun(p.id.clone())) } else { Mi { kind: 3, on: false, ..mi(&t, Act::None) } });
+            v.push(if l.sep { sep() } else if let Some(c) = media { mi(&t, Act::Media(c as u8)) } else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)) } else if !l.act.is_empty() { mi(&t, Act::PlugAct(p.id.clone(), l.act)) } else if l.refresh { mi(&t, Act::PlugRun(p.id.clone())) } else { Mi { kind: 3, on: false, ..mi(&t, Act::None) } });
         }
         v.push(sep());
         if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
-        if !p.run.is_empty() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
+        if p.alive() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
         v.push(mi(t!("menu.plugin.off"), Act::Plug(p.id.clone())));
         v
     }
@@ -470,7 +470,7 @@ impl App {
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
-        if matches!(p.kind, Kind::Panel(_)) { self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }
+        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
@@ -1731,6 +1731,7 @@ impl App {
         // 设置是独立窗口，执行其他操作时不关闭
         if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop(); }
         match a {
+            Act::Launch(t, x) if t.starts_with(':') => self.command(&t, &x),
             Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
             Act::App(t) => { self.leave = self.sub.is_some(); crate::launcher::record(&t); tasks::launch(&t, "") }
             Act::NoteDel(i) => notify::send(notify::Cmd::Remove(i)),
@@ -1769,6 +1770,7 @@ impl App {
                 self.sync_dock();
             }
             Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: t, ..Default::default() }); self.cfg.save(); self.sync_dock(); }
+            Act::PlugAct(id, x) => self.plugins.act(self.ctl, &id, &x, ""),
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }
             Act::AppsView(i) => {
                 self.cfg.apps_view = i;

@@ -26,23 +26,34 @@ fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contain
 pub fn el(s: &str) -> Option<El> {
     let s = s.trim();
     let (k, r) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
-    let tag = match k {
+    read(tag(k)?, r)
+}
+pub fn tag(k: &str) -> Option<Tag> {
+    Some(match k {
         "title" => Tag::Title, "big" => Tag::Big, "text" => Tag::Text, "row" => Tag::Row, "bar" => Tag::Bar, "chart" => Tag::Chart, "button" => Tag::Button,
         "cell" => Tag::Cell, "image" => Tag::Image, "input" => Tag::Input, "line" => Tag::Line, "gap" => Tag::Gap, _ => return None,
-    };
-    read(tag, r)
+    })
 }
 /// 灵动岛的活动「文字 | icon=E916 level=active value=40」，写法和面板元素一样
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
+/// 只有文字、没有选项的元素
+pub fn blank(tag: Tag, r: &str) -> El {
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default() }
+}
 fn read(tag: Tag, r: &str) -> Option<El> {
-    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default() };
+    let mut e = blank(tag, r);
     let plain = e.clone();
     // 只认最后一个竖线：写在前面的外部文字不会被当成选项
     let Some((t, o)) = r.rsplit_once('|') else { return Some(e) };
     let Some(v) = crate::plugin::opts(o).filter(|v| !v.is_empty()) else { return Some(e) };
     e.text = clean(t, 300);
-    for (k, v) in v {
-        match k.as_str() {
+    // 写错的选项原样显示出来，方便作者发现
+    for (k, v) in v { if !opt(&mut e, &k, v) { return Some(plain); } }
+    Some(e)
+}
+/// 设置一个选项；不认识的返回 false
+pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
+        match k {
             "right" => e.right = clean(v, 60),
             "sub" => e.sub = clean(v, 80),
             "value" => e.value = clean(v, 24),
@@ -59,16 +70,14 @@ fn read(tag: Tag, r: &str) -> Option<El> {
             "dim" => e.dim = true,
             "bold" => e.bold = true,
             "fit" => e.fit = true,
-            "level" if tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
+            "level" if e.tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
             "cols" => e.cols = v.parse::<usize>().unwrap_or(0).min(8),
             "data" => e.data = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).filter(|x| x.is_finite()).take(60).collect(),
             "labels" => e.labels = v.split(',').map(|x| clean(x, 12)).take(60).collect(),
-            // 写错的选项原样显示出来，方便作者发现
-            _ => return Some(plain),
+            _ => return false,
         }
-    }
-    Some(e)
+        true
 }
 /// 一段文字 → 元素；不认识的行跳过，以后新增的元素不影响旧版本
 pub fn parse<'a>(l: impl Iterator<Item = &'a str>) -> Vec<El> { l.filter_map(el).take(MAX).collect() }

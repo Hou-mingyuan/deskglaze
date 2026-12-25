@@ -18,16 +18,16 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
-const MENU: usize = 30;
-/// 提供给脚本的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}
-const API: &str = "3";
+pub const MENU: usize = 30;
+/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act
+const API: &str = "4";
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 每个插件十分钟内最多弹几条提醒
 const SAYS: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
+pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place { #[default] Bar, Dock, Island }
@@ -106,6 +106,7 @@ pub fn line(s: &str) -> Line {
             "color" => l.color = hex(v),
             "open" => l.open = v.into(),
             "args" => l.args = v.into(),
+            "act" => l.act = v.chars().filter(|c| !c.is_control()).take(100).collect(),
             "refresh" => l.refresh = true,
             "value" => l.value = v.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8),
             _ => return plain(),
@@ -217,6 +218,9 @@ pub struct Plugin {
     pub cover: bool,
     online: bool,
     pub run: String,
+    /// JS 插件的入口文件，见 live.rs
+    pub js: String,
+    pub perms: Vec<String>,
     /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
     pub panel: String,
     pub width: f32,
@@ -306,6 +310,8 @@ impl Plugin {
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
                 "run" => p.run = v.into(),
+                "js" => p.js = v.into(),
+                "permissions" => p.perms = v.split(',').map(|x| x.trim().to_string()).filter(|x| matches!(x.as_str(), "net" | "run" | "window" | "media")).collect(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
                 "ui" => if p.ui_t.len() < crate::panel::MAX { p.ui_t.extend(crate::panel::el(v)) },
@@ -323,11 +329,30 @@ impl Plugin {
         }
         // 0 = 只运行一次；脚本最快 5 秒一次
         if p.every > 0 { p.every = p.every.clamp(if p.run.is_empty() { 1 } else { 5 }, 86400); }
+        // 两种都写了听 JS 的：以前的版本不认识 js=，会用 run=
+        if !p.js.is_empty() { p.run.clear(); }
         p.src = src;
         p
     }
+    /// 设置现在的值：改过的，或者默认值
+    fn vals(&self, sets: &[(String, String, String)]) -> Vec<(String, String)> {
+        self.fields.iter().map(|f| (f.key.clone(), sets.iter().find(|s| s.0 == self.id && s.1 == f.key).map_or(&f.def, |s| &s.2).clone())).collect()
+    }
+    fn load_msg(&self, sets: &[(String, String, String)]) -> String {
+        use crate::live::{object, quote};
+        let v = self.vals(sets);
+        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"perms\":[{}],\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
+            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","))
+    }
+    /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
+    fn keep(&mut self, o: &mut Plugin) {
+        macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
+        same!(on bar sub menu ui raw raw_ui until isle raw_isle isle_until popped said say_icon err fails next);
+    }
+    /// 有没有自己的程序：定时运行的脚本，或者 JS
+    pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
-    pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
+    pub fn music(&self) -> bool { self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
@@ -383,6 +408,48 @@ impl Plugin {
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
         (self.wake > 0).then(|| self.wake.saturating_mul(1000).saturating_sub(now).max(gap))
+    }
+    /// 换上顶栏内容；含 {left:…} 的留着原文
+    fn put_bar(&mut self, mut b: Line, now: u64) {
+        self.raw = if b.text.contains("{left:") { b.text.clone() } else { String::new() };
+        if b.icon == 0 && !b.text.is_empty() { b.icon = self.icon; }
+        (self.bar, self.until) = (b, 0);
+        self.count(now);
+    }
+    fn put_ui(&mut self, u: Vec<El>, now: u64) {
+        self.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains("{left:"))) { u.clone() } else { vec![] };
+        self.ui = u;
+        self.count_ui(now);
+    }
+    /// 上岛或下岛，返回要不要弹一下；isle 是有没有启用灵动岛
+    fn put_isle(&mut self, live: Option<El>, isle: bool, now: u64) -> bool {
+        let live = live.filter(|_| self.joins());
+        (self.isle, self.isle_until) = (live.as_ref().and_then(|e| show(e, self.icon, |t| t.into())), 0);
+        self.raw_isle = live.clone().filter(|e| [&e.text, &e.sub, &e.value].iter().any(|t| t.contains("{left:")));
+        self.count_isle(now);
+        // 要紧的弹一下：内容没变不重复，和 notify 合在一起限次数
+        match live.filter(|e| e.level == Level::Urgent) {
+            Some(e) => if isle && self.isle_ok && self.isle.is_some() && e.text != self.popped && may_say(&mut self.said, Instant::now()) { self.popped = e.text; return true; },
+            None => self.popped.clear(),
+        }
+        false
+    }
+    /// 一条提醒；十分钟内弹得太多就不弹
+    fn note(&mut self, title: String, body: String, icon: u32) -> Option<crate::notify::Note> {
+        if title.is_empty() || !may_say(&mut self.said, Instant::now()) { return None; }
+        self.say_icon = if icon != 0 { icon } else { self.icon };
+        Some(crate::notify::Note { id: crate::notify::PLUG, app: t!("plugin.from", self.name), aumid: self.id.clone(), title: title.chars().take(80).collect(), body, time: 0 })
+    }
+    /// 换上 JS 插件给的界面，返回灵动岛要不要弹
+    fn put(&mut self, o: crate::live::Out, isle: bool) -> bool {
+        let now = unix();
+        let ok = |t: &str| crate::live::may_open(&self.perms, t);
+        let (menu, ui) = (o.menu.map(|v| v.into_iter().map(|l| if ok(&l.open) { l } else { Line { open: String::new(), ..l } }).collect()), o.ui.map(|v| v.into_iter().map(|e| if ok(&e.open) { e } else { El { open: String::new(), ..e } }).collect()));
+        if let Some(b) = o.bar { self.put_bar(b, now); }
+        if let Some(s) = o.sub { self.sub = s; }
+        if let Some(m) = menu { self.menu = m; }
+        if let Some(u) = ui { self.put_ui(u, now); }
+        o.isle.is_some_and(|i| self.put_isle(i, isle, now))
     }
     fn next_act(&mut self, ui: isize) {
         if self.busy { return; }
@@ -520,25 +587,37 @@ pub fn private_bytes() -> usize {
 // ---------- 运行 ----------
 
 struct Task { id: String, cmd: String, dir: PathBuf, secs: u32, mb: u32, act: String, text: String }
-struct Queue { q: VecDeque<Task>, running: bool }
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), running: false });
+/// running：几个线程在跑；slow：其中几个在跑定时的任务
+struct Queue { q: VecDeque<Task>, running: usize, slow: usize }
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), running: 0, slow: 0 });
+/// 同时最多跑几个脚本。定时的最多占两个，留一个给主人点的：别的插件再慢，点了也马上有反应
+const LANES: usize = 3;
+impl Queue {
+    fn take(&mut self) -> Option<Task> {
+        let i = self.q.iter().position(|t| !t.act.is_empty() || self.slow + 1 < LANES)?;
+        let t = self.q.remove(i)?;
+        self.slow += t.act.is_empty() as usize;
+        Some(t)
+    }
+}
 static DONE: Mutex<Vec<(String, Result<String, String>)>> = Mutex::new(Vec::new());
 
-/// 排队；没有工作线程时临时开一个，做完即退出
+/// 排队；线程按需临时开，没活就退出。同一个插件不会同时跑两份（见 Plugin::busy）
 fn enqueue(t: Task, ui: isize) {
     let mut q = QUEUE.lock().unwrap();
     // 主人正等着结果的排在前面
     if t.act.is_empty() { q.q.push_back(t) } else { q.q.push_front(t) }
-    if q.running { return; }
-    q.running = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || loop {
-        let t = { let mut q = QUEUE.lock().unwrap(); match q.q.pop_front() { Some(t) => t, None => { q.running = false; return; } } };
+    if q.running >= LANES { return; }
+    q.running += std::thread::Builder::new().stack_size(256 * 1024).spawn(move || loop {
+        let t = { let mut q = QUEUE.lock().unwrap(); match q.take() { Some(t) => t, None => { q.running -= 1; return; } } };
         let d = data_dir(&t.id);
         let _ = std::fs::create_dir_all(&d);
         // 动作和输入的文字放在环境变量里，不拼进命令行
         let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_LANG", crate::lang::code()), ("DESKGLAZE_API", API), ("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
+        if t.act.is_empty() { QUEUE.lock().unwrap().slow -= 1; }
         DONE.lock().unwrap().push((t.id, r));
         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); }
-    }).is_ok();
+    }).is_ok() as usize;
 }
 
 struct Own(HANDLE);
@@ -653,7 +732,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -686,6 +765,13 @@ impl Host {
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
+            if self.live.has(&p.id) {
+                n.keep(p);
+                let v = n.vals(sets);
+                self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
+                *p = n;
+                continue;
+            }
             (n.on, n.busy) = (p.on, p.busy);
             n.reset();
             *p = n;
@@ -713,17 +799,34 @@ impl Host {
     /// (需要媒体信息, 需要歌词, 允许联网查歌词)
     pub fn media_needs(&self) -> (bool, bool, bool) {
         let v = || self.list.iter().filter(|p| p.on && p.music());
-        (v().next().is_some(), v().any(|p| p.text.contains("{lyric}") || p.place == Place::Island), v().any(|p| p.online))
+        let js = self.list.iter().any(|p| p.on && !p.js.is_empty() && p.perms.iter().any(|x| x == "media"));
+        (js || v().next().is_some(), v().any(|p| p.text.contains("{lyric}") || p.place == Place::Island), v().any(|p| p.online))
     }
     /// 换歌、暂停、拖动进度时立即更新相关插件
     pub fn media_changed(&mut self) {
         for p in self.list.iter_mut().filter(|p| p.on && p.music()) { p.next = Some(Instant::now()); }
+        if !self.list.iter().any(|p| self.live.has(&p.id)) { return; }
+        let (t, a) = crate::media::get(|n| (n.title.clone(), n.artist.clone())).unwrap_or_default();
+        self.tell("media", Some("media"), &format!("{{\"title\":{},\"artist\":{},\"playing\":{}}}", crate::live::quote(&t), crate::live::quote(&a), crate::media::playing()));
     }
+    /// 把一件事告诉所有 JS 插件；要权限的只告诉有权限的
+    fn tell(&mut self, name: &str, perm: Option<&str>, data: &str) {
+        for p in self.list.iter().filter(|p| p.on && perm.is_none_or(|x| p.perms.iter().any(|y| y == x))) { self.live.event(&p.id, name, data); }
+    }
+    pub fn theme(&mut self, dark: bool) {
+        if std::mem::replace(&mut self.live.dark, dark) != dark { self.tell("theme", None, &format!("{{\"dark\":{dark}}}")); }
+    }
+    /// 有没有插件想知道当前窗口；没有就不去查标题
+    pub fn wants_window(&self) -> bool { self.list.iter().any(|p| p.on && p.perms.iter().any(|x| x == "window") && self.live.has(&p.id)) }
+    pub fn window(&mut self, title: &str, exe: &str) { self.tell("window", Some("window"), &crate::live::object([("title", title), ("exe", exe)])); }
+    /// 面板关上了
+    pub fn hide(&mut self, id: &str) { self.live.event(id, "hide", "{}"); }
     pub fn refresh(&mut self, id: &str) {
         if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on) { p.fails = 0; p.next = Some(Instant::now()); }
     }
     /// 面板打开了：内容超过一分钟没更新就重新运行
     pub fn show(&mut self, id: &str) {
+        self.live.event(id, "show", "{}");
         if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty() && !p.busy) {
             if p.ran.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { p.fails = 0; p.next = Some(Instant::now()); }
         }
@@ -742,6 +845,7 @@ impl Host {
     }
     /// 面板里点了按钮或按了回车：带着动作重新运行脚本
     pub fn act(&mut self, ui: HWND, id: &str, act: &str, text: &str) {
+        if self.live.has(id) { return self.live.event(id, "act", &crate::live::object([("act", act), ("text", text)])); }
         let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty()) else { return };
         p.fails = 0;
         if p.acts.len() < 8 { p.acts.push_back((act.into(), text.chars().filter(|c| !c.is_control()).take(200).collect())); }
@@ -753,11 +857,22 @@ impl Host {
         let (due, now) = (Instant::now() + Duration::from_millis(250), unix());
         let mut changed = [false; 3];
         let isle = self.isle().is_some();
+        let keep: Vec<&str> = self.list.iter().filter(|p| p.on && !p.js.is_empty() && p.wanted(bar, isle)).map(|p| p.id.as_str()).collect();
+        self.live.keep(&keep);
         // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常
         for p in self.list.iter_mut().filter(|p| p.on && p.wanted(bar, isle)) {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
             let timed = p.next.is_some_and(|t| t <= due);
+            // JS 插件自己管时间，这里只负责载入：启用、刷新、文件变了、子进程重启之后
+            if !p.js.is_empty() {
+                if !timed && self.live.has(&p.id) { continue; }
+                // 停用过再启用的还没安排；失败停下的等主人刷新
+                if p.fails >= 3 || !timed && p.next.is_some() { continue; }
+                p.next = None;
+                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets)) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
+                continue;
+            }
             if !timed && !wake { continue; }
             // 上一次还没结束：稍后再来，不丢掉这次刷新
             if p.busy { p.next = Some(Instant::now() + Duration::from_secs(1)); continue; }
@@ -840,32 +955,17 @@ impl Host {
             changed = true;
             match r {
                 Ok(s) => {
-                    let (mut b, m, u, say, wake, live) = parse_out(&s);
-                    let has = |t: &str| t.contains("{left:");
-                    p.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| has(t))) { u.clone() } else { vec![] };
-                    p.raw = if has(&b.text) { b.text.clone() } else { String::new() };
-                    (p.ui, p.ran) = (u, Some(Instant::now()));
-                    if b.icon == 0 && !b.text.is_empty() { b.icon = p.icon; }
-                    // 每次都以这次的输出为准：没写 wake 就是不用再唤醒
-                    (p.bar, p.menu, p.fails, p.wake, p.until) = (b, m, 0, wake, 0);
+                    let (b, m, u, say, wake, live) = parse_out(&s);
+                    // 每次都以这次的输出为准：没写 wake 就是不用再唤醒，没写 island 就是下岛
+                    (p.menu, p.fails, p.wake, p.ran) = (m, 0, wake, Some(Instant::now()));
                     let now = unix();
-                    p.count(now);
-                    p.count_ui(now);
-                    // 没写 island 就是下岛
-                    let live = live.filter(|_| p.joins());
-                    (p.isle, p.isle_until) = (live.as_ref().and_then(|e| show(e, p.icon, |t| t.into())), 0);
-                    p.raw_isle = live.clone().filter(|e| [&e.text, &e.sub, &e.value].iter().any(|t| has(t)));
-                    p.count_isle(now);
-                    // 要紧的弹一下：内容没变不重复，和 notify 合在一起限次数
-                    match live.filter(|e| e.level == Level::Urgent) {
-                        Some(e) => if isle && p.isle_ok && p.isle.is_some() && e.text != p.popped && may_say(&mut p.said, Instant::now()) { p.popped = e.text; self.pops.push(p.id.clone()); },
-                        None => p.popped.clear(),
-                    }
+                    p.put_bar(b, now);
+                    p.put_ui(u, now);
+                    if p.put_isle(live, isle, now) { self.pops.push(p.id.clone()); }
                     p.err.clear();
-                    if let Some(e) = say.filter(|_| may_say(&mut p.said, Instant::now())) {
-                        p.say_icon = if e.icon != 0 { e.icon } else { p.icon };
+                    if let Some(n) = say.and_then(|e| p.note(e.text, e.sub, e.icon)) {
                         self.says.retain(|n| n.aumid != p.id);
-                        self.says.push(crate::notify::Note { id: crate::notify::PLUG, app: t!("plugin.from", p.name), aumid: p.id.clone(), title: e.text.chars().take(80).collect(), body: e.sub, time: 0 });
+                        self.says.push(n);
                     }
                 }
                 Err(e) => {
@@ -874,6 +974,24 @@ impl Host {
                 }
             }
             p.next_act(ui.0 as isize);
+        }
+        use crate::live::What;
+        for m in self.live.take() {
+            let Some(p) = self.list.iter_mut().find(|p| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
+            changed = true;
+            match m.what {
+                What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
+                What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
+                What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
+                What::Log(..) => {}
+                What::Err(e) => {
+                    crate::config::log(&format!("插件 {}: {e}", p.id));
+                    p.err = e;
+                    if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
+                }
+                // 重新载入；反复出问题时 Link 会拒绝启动
+                What::Dead => p.next = Some(Instant::now()),
+            }
         }
         changed
     }
@@ -937,6 +1055,31 @@ mod tests {
         let (.., say, wake, _) = parse_out("a\n===\nnotify \nwake 明天\nwake");
         assert!(say.is_none() && wake == 0);
         assert_eq!(parse_out(&format!("a\n===\n{}wake 7", "text a\n".repeat(300))).4, 7);
+    }
+    /// 慢的定时任务占不满，主人点的总有位置
+    #[test]
+    fn lanes() {
+        let t = |id: &str, act: &str| Task { id: id.into(), cmd: String::new(), dir: PathBuf::new(), secs: 1, mb: 16, act: act.into(), text: String::new() };
+        let mut q = Queue { q: [t("a", ""), t("b", ""), t("c", ""), t("d", "点")].into(), running: 0, slow: 0 };
+        let ids: Vec<String> = std::iter::from_fn(|| q.take()).map(|t| t.id).collect();
+        assert_eq!((ids.join(","), q.q.len()), ("a,b,d".into(), 1));
+        q.slow -= 1;
+        assert_eq!(q.take().unwrap().id, "c");
+    }
+    #[test]
+    fn js_out() {
+        let out = |s: &str| match crate::live::parse(s).unwrap().what { crate::live::What::Out(o) => *o, _ => panic!() };
+        let mut p = Plugin { on: true, ..Plugin::parse("j", PathBuf::new(), "name=甲\nicon=E916\njs=main.js\nrun=old.exe\nisland=1\npermissions=net, 没有\nset=n | 数 | text 5".into(), &[]) };
+        assert!(p.run.is_empty() && p.alive() && p.perms == ["net"]);
+        assert!(p.load_msg(&[("j".into(), "n".into(), "a\"b".into())]).contains(r#""sets":{"n":"a\"b"}"#));
+        assert!(p.put(out(r#"{"t":"out","id":"j","bar":{"text":"{left:5}"},"ui":[{"tag":"row","text":"a","open":"calc.exe"},{"tag":"row","text":"b","open":":settings"}],"island":{"text":"到点","level":"urgent"}}"#), true));
+        // 没有 run 权限：打开程序的那一行点了没反应
+        assert_eq!((p.bar.text.as_str(), p.bar.icon, p.els()[0].open.as_str(), p.els()[1].open.as_str(), p.on_isle()), ("00:00", 0xE916, "", ":settings", Some(Level::Urgent)));
+        // 只改一部分，别的不动；改设置后也接着用
+        p.put(out(r#"{"t":"out","id":"j","island":null}"#), true);
+        let mut n = Plugin::parse("j", PathBuf::new(), "name=乙\njs=main.js".into(), &[]);
+        n.keep(&mut p);
+        assert!(n.on_isle().is_none() && n.els().len() == 2 && n.bar.text == "00:00" && n.name == "乙" && n.on);
     }
     #[test]
     fn says() {

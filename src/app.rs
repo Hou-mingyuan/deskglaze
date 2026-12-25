@@ -560,14 +560,27 @@ impl App {
     }
     fn hotkey(&mut self, i: usize) {
         let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
-        match h.target.as_str() {
+        self.command(&h.target, &h.args);
+    }
+    /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
+    pub fn command(&mut self, target: &str, args: &str) {
+        match target {
             ":apps" => self.open_by_code(3),
             ":settings" => self.open_by_code(4),
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
             ":autohide" => self.flip("autohide"),
+            ":notes" => self.open_notes(),
+            ":calendar" => self.open_by_code(2),
+            ":tasks" => tasks::keys(&[VK_LWIN, VK_TAB]),
+            ":desktop" => tasks::keys(&[VK_LWIN, VK_D]),
+            ":lock" => sys::lock(),
+            ":dnd" => self.flip("dnd"),
+            ":dark" => sys::set_dark(!sys::dark()),
+            ":prev" | ":playpause" | ":next" => { let c = match target { ":prev" => 0, ":next" => 2, _ => 1 }; self.bg(move || sys::media_cmd(c)); }
             t if t.starts_with(":plugin:") => self.open_plugin(&t[":plugin:".len()..]),
-            t => tasks::launch(t, &h.args),
+            t if t.starts_with(':') => log(&format!("没有这个命令: {t}")),
+            t => tasks::launch(t, args),
         }
     }
 
@@ -576,6 +589,7 @@ impl App {
         if self.away() { return self.home(|a| a.plug_tick()); }
         if self.all_full() { return self.untimer(T_PLUG); }
         let bar = self.shows("plugins");
+        self.plugins.theme(self.g.dark);
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
@@ -814,7 +828,10 @@ impl App {
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
             let id = f.0 as isize;
-            if self.fg != id { self.fg = id; }
+            if self.fg != id {
+                self.fg = id;
+                if self.plugins.wants_window() { self.plugins.window(&tasks::title_of(f), &tasks::exe_of(taskbar::pid_of(f)).unwrap_or_default()); }
+            }
             self.mru.retain(|h| *h != id);
             self.mru.insert(0, id);
             self.mru.truncate(64);
@@ -1324,6 +1341,7 @@ impl App {
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, self.ctl);
+                self.plugins.theme(self.g.dark);
                 self.redraw_all();
             }
             Ev::Power => {
@@ -1546,6 +1564,7 @@ impl App {
                     self.draw_prefs();
                     self.plug_tick();
                     self.next_toast();
+                    for (t, a) in std::mem::take(&mut self.plugins.opens) { self.command(&t, &a); }
                 }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
