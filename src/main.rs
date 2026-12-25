@@ -213,11 +213,11 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
         }
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
-        // 不阻止关机；先还原任务栏设置
+        // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
-        WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(); } }
+        WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(false); } }
         WM_CLOSE => {
-            shutdown_clean();
+            shutdown_clean(true);
             // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
             if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }
             desk::restore();
@@ -230,7 +230,10 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     LRESULT(0)
 }
 
-fn shutdown_clean() {
+fn shutdown_clean(keep_shots: bool) {
+    if !cfg!(feature = "shot") {
+        if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
+    }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     drop(a);
@@ -312,7 +315,7 @@ fn main() {
         if !migrate::run() { return; }
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));
-            shutdown_clean();
+            shutdown_clean(false);
         }
     }
 }
@@ -343,7 +346,7 @@ unsafe fn run() -> windows::core::Result<()> {
     SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     emit(Ev::Dirty);
     #[cfg(feature = "shot")]
-    { shot::run(); shutdown_clean(); return Ok(()); }
+    { shot::run(); shutdown_clean(false); return Ok(()); }
 
     #[allow(unreachable_code)]
     let mut m = MSG::default();
