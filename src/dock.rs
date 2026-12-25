@@ -334,6 +334,21 @@ pub fn unread(t: &str) -> Option<String> {
     (!n.is_empty() && n.len() < 5 && n != "0" && (rest.starts_with(')') || rest.starts_with('）'))).then(|| if plus || n.len() > 2 { "99+".into() } else { n })
 }
 
+/// `ITaskbarList3::SetOverlayIcon` 叠加图标是否应视为未读红点：
+/// 主流桌面浏览器会用叠加图标贴多账号/配置文件头像而非未读通知（已安装的 Chromium PWA 含 `._crx_` 除外）
+pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
+    const BROWSERS: &[&str] = &[
+        "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "opera.exe",
+        "chromium.exe", "arc.exe", "zen.exe", "floorp.exe", "waterfox.exe", "librewolf.exe",
+        "centbrowser.exe", "360chrome.exe", "360chromex.exe", "360se.exe", "qqbrowser.exe",
+        "sogouexplorer.exe", "quark.exe", "ucbrowser.exe", "thorium.exe", "helium.exe",
+        "yandex.exe",
+    ];
+    if !BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b)) { return true; }
+    aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+}
+
 impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
@@ -642,9 +657,18 @@ impl App {
                     if p.state == 1 && apart { runs.push(R::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, 3.0)); }
                     else { g.fill(R::new(b.x + 1.0 + (b.w - 2.0) * at, b.y + 1.0, (b.w - 2.0) * f, 3.0), 1.5, col); }
                 }
-                // 角标：标题未读数 > 应用设置的叠加图标 / 请求注意
+                // 角标：标题未读数 > 应用设置的叠加图标（排除浏览器多账号头像） / 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
-                let dot = it.wins.iter().any(|h| flash.contains(h) || tk.get(h).is_some_and(|t| t.overlay)) || crate::notify::waiting(&it.exe);
+                let dot = it.wins.iter().any(|h| {
+                    flash.contains(h)
+                        || tk.get(h).is_some_and(|t| {
+                            t.overlay && {
+                                let (exe, aumid) = wins.iter().find(|w| w.hwnd == *h)
+                                    .map_or((it.exe.as_str(), it.aumid.as_str()), |w| (w.exe.as_str(), w.aumid.as_str()));
+                                overlay_is_badge(exe, aumid)
+                            }
+                        })
+                }) || crate::notify::waiting(&it.exe);
                 if n.is_some() || dot {
                     let bh = (r.h * 0.34).clamp(13.0, 22.0);
                     let t = n.unwrap_or_default();
@@ -1134,6 +1158,21 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn overlay_badge_skips_browser_profiles() {
+        // 浏览器普通窗口的 SetOverlayIcon 是账号/配置文件头像，不误画成未读红点
+        assert!(!overlay_is_badge(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome"));
+        assert!(!overlay_is_badge(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "MSEdge.UserData.Profile1"));
+        assert!(!overlay_is_badge(r"C:\Program Files\Mozilla Firefox\firefox.exe", ""));
+        assert!(!overlay_is_badge("Brave.EXE", ""));
+        // 通过浏览器安装的 PWA（AUMID 含 ._crx_）仍保留 setAppBadge 红点
+        assert!(overlay_is_badge(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome._crx_hnpfjngllnobngcgfapefoaidbinmjnm"));
+        assert!(overlay_is_badge(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "MSEdge._CRX_abcdef"));
+        // 聊天/办公等常规应用继续保留叠加角标红点
+        assert!(overlay_is_badge(r"C:\Users\demo\AppData\Local\Discord\Discord.exe", ""));
+        assert!(overlay_is_badge(r"C:\Program Files\Tencent\WeChat\WeChat.exe", ""));
+        assert!(overlay_is_badge("", ""));
     }
     #[test]
     fn dock_click_tray_and_double_click_guard() {
