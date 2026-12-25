@@ -36,7 +36,27 @@ unsafe impl<T> Send for Free<T> {}
 struct Core { dev: Free<ID3D11Device>, wake: isize, gen: usize, ui: isize }
 /// 一块玻璃：窗口位置（屏幕物理像素）、窗口内的圆角矩形、模糊强度
 #[derive(Clone)]
-struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool }
+struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, first_frame: FirstFrame }
+
+/// 只有要求等待首帧的面板才延后切换画刷。尺寸改变时交换链要重新分配。
+#[derive(Clone, Copy, Default)]
+struct FirstFrame {
+    notify: Option<usize>,
+    pending: bool,
+    /// 只等第一帧。能拖动大小的面板若每次都等，会在模糊与折射之间来回闪
+    once: bool,
+}
+
+impl FirstFrame {
+    fn resize(&mut self) { self.pending = self.notify.is_some(); }
+
+    // 正在取景时布局可能又变了，这次提交不能解除新布局的等待。
+    fn presented(&mut self, dirty: bool) -> Option<usize> {
+        if dirty || !self.pending { return None; }
+        self.pending = false;
+        if self.once { self.notify.take() } else { self.notify }
+    }
+}
 
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
@@ -107,7 +127,7 @@ impl Pane {
         };
         let chain = chain.map_err(|e| log(&format!("液态玻璃画布: {e}"))).ok()?;
         let id = NEXT.fetch_add(1, Relaxed);
-        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false });
+        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, first_frame: FirstFrame::default() });
         Some(Pane { id, chain })
     }
     fn edit(&self, f: impl FnOnce(&mut Slot) -> bool) {
@@ -115,11 +135,34 @@ impl Pane {
         if hit { wake(); }
     }
     pub fn place(&self, x: i32, y: i32, w: i32, h: i32) {
-        self.edit(|s| { let d = (s.x, s.y, s.w, s.h) != (x, y, w, h); (s.x, s.y, s.w, s.h) = (x, y, w, h); d });
+        self.edit(|s| {
+            let changed = (s.x, s.y, s.w, s.h) != (x, y, w, h);
+            if (s.w, s.h) != (w, h) {
+                s.first_frame.resize();
+                // place 和 shapes 分两次更新。等新裁剪区域到达再按新尺寸取景。
+                if s.first_frame.pending { s.shapes.clear(); }
+            }
+            (s.x, s.y, s.w, s.h) = (x, y, w, h);
+            changed
+        });
     }
-    /// 圆角矩形用窗口内的物理像素表示；blur 0..1
-    pub fn shapes(&self, v: Vec<([f32; 4], f32)>, blur: f32) {
-        self.edit(|s| { let d = s.shapes != v || s.blur != blur; s.shapes = v; s.blur = blur; d });
+    /// 窗口尺寸变化前登记。消息只负责唤醒，是否可以用画刷由各自的 Slot 决定。
+    pub fn notify_on_present(&self, note: usize, once: bool) {
+        if let Some(s) = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == self.id) {
+            (s.first_frame.notify, s.first_frame.once) = (Some(note), once);
+        }
+    }
+    /// 圆角矩形用窗口内的物理像素表示；blur 0..1。返回是否可以切到折射画刷。
+    pub fn shapes(&self, v: Vec<([f32; 4], f32)>, blur: f32) -> bool {
+        let mut ready = false;
+        self.edit(|s| {
+            ready = !s.first_frame.pending;
+            let changed = s.shapes != v || s.blur != blur;
+            s.shapes = v;
+            s.blur = blur;
+            changed
+        });
+        ready
     }
     pub fn show(&self, on: bool) { self.edit(|s| { let d = s.on != on; s.on = on; d }); }
     /// 自检：读回玻璃的像素（宽, 高, BGRA）
@@ -359,10 +402,14 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         // 正在怀疑取坏了的玻璃：从何时开始
         let mut doubt: HashMap<usize, Instant> = HashMap::new();
         let (mut idle, mut drawn) = (Instant::now(), Instant::now() - Duration::from_secs(1));
+        let mut retry_first_frame = false;
         loop {
             // 有推迟的取景就按时醒来；取景器是窗口，消息要及时处理，否则会拖住系统广播
             let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if eyes.is_empty() { INFINITE } else { 1000 });
             let nap = if doubt.is_empty() { nap } else { nap.min(16) };
+            // 首次取景失败时还没有 Seen 来安排重试。静止桌面可能一直没有新帧。
+            let nap = if retry_first_frame { nap.min(120) } else { nap };
+            retry_first_frame = false;
             MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
@@ -453,6 +500,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         }
                     }
                     if ok { doubt.remove(&q.id); }
+                    if !ok && q.first_frame.pending { retry_first_frame = true; }
                     let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
                     if same {
                         let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
@@ -473,8 +521,15 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             for (q, m) in live.iter().zip(&at) {
                 let e = &eyes[m];
                 let Some(sc) = &e.screen else { continue };
-                let (back, ox, oy) = match seen.get(&q.id) { Some(s) => (&s.back, s.r.left, s.r.top), None if fake => (sc, e.r.left, e.r.top), None => continue };
-                if !q.dirty && sizes.contains_key(&q.id) && !fresh.contains(&q.id) && !(fake && !e.diff.is_empty() && sc.touched(&e.diff, q, (e.r.left, e.r.top))) { continue; }
+                let (back, ox, oy) = match seen.get(&q.id) {
+                    Some(s) if !q.first_frame.pending || within(&reach(q, &e.r), &s.r) => (&s.back, s.r.left, s.r.top),
+                    None if fake => (sc, e.r.left, e.r.top),
+                    _ => continue,
+                };
+                if !q.first_frame.pending && !q.dirty && sizes.contains_key(&q.id) && !fresh.contains(&q.id)
+                    && !(fake && !e.diff.is_empty() && sc.touched(&e.diff, q, (e.r.left, e.r.top))) {
+                    continue;
+                }
                 let size = (q.w as u32, q.h as u32);
                 let chain = &q.chain.0;
                 if sizes.get(&q.id) != Some(&size) {
@@ -507,6 +562,13 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 grab(dev, &ctx, &buf, q.id);
                 ctx.OMSetRenderTargets(None, None);
                 chain.Present(0, DXGI_PRESENT(0)).ok()?;
+                if q.first_frame.pending {
+                    let note = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == q.id && s.on)
+                        .and_then(|s| s.first_frame.presented(s.dirty));
+                    if let (Some(note), Some(c)) = (note, CORE.lock().unwrap().as_ref().filter(|c| c.gen == gen)) {
+                        let _ = PostMessageW(Some(HWND(c.ui as _)), crate::WM_NOTE, WPARAM(note), LPARAM(0));
+                    }
+                }
                 DREW.fetch_add(1, Relaxed);
             }
             drawn = Instant::now();
@@ -537,6 +599,29 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_frame_waits_for_current_layout_and_notifies_once() {
+        let mut frame = FirstFrame::default();
+        frame.resize();
+        assert!(!frame.pending);
+        frame.notify = Some(crate::NOTE_INFO);
+        frame.resize();
+        assert_eq!(frame.presented(true), None);
+        assert!(frame.pending);
+        assert_eq!(frame.presented(false), Some(crate::NOTE_INFO));
+        assert!(!frame.pending);
+        assert_eq!(frame.presented(false), None);
+        frame.resize();
+        assert!(frame.pending);
+    }
+    #[test]
+    fn once_waits_for_the_first_frame_only() {
+        let mut frame = FirstFrame { notify: Some(crate::NOTE_GLASS), once: true, ..Default::default() };
+        frame.resize();
+        assert_eq!(frame.presented(false), Some(crate::NOTE_GLASS));
+        frame.resize();
+        assert!(!frame.pending);
+    }
     #[test]
     fn spots_black_frames() {
         let fill = |c: u8, n: usize| [c, c, c, 255].repeat(n);

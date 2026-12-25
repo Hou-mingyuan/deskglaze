@@ -293,6 +293,8 @@ impl App {
         let toast = matches!(kind, Kind::Toast(_));
         let mut p = Popup::new(kind, surf, at);
         p.from = from;
+        // 玻璃的第一帧画好前先用系统模糊，画好后收到通知再换上。控制中心的高度会随设备信息改变，每次都等
+        if matches!(p.kind, Kind::Control) { p.surf.defer_lens(crate::NOTE_INFO, false); } else { p.surf.defer_lens(crate::NOTE_GLASS, true); }
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
         self.draw_pop();
