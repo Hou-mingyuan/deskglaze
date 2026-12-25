@@ -65,7 +65,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | ⏹️ 退出并恢复任务栏 | 顶栏最左侧图标 → 退出并恢复系统任务栏 |
 | 🛟 **应急恢复** | 双击 `恢复系统任务栏.cmd`（与 exe 放在同一文件夹），或运行 `deskglaze.exe --restore` |
 | 🛡️ 控制管理员窗口 | 默认开启，首次启动会弹出一次 UAC；点「否」则自动关闭，之后可在 设置 → 系统 中重新打开 |
-| 🔁 开机自启 | 设置中打开「登录时自动启动」（默认关闭） |
+| 🔁 开机自启 | 设置中打开「登录时自动启动」（默认关闭）；用计划任务实现，不必排在其他自启软件后面 |
 
 到 [Releases](https://github.com/perfree/deskglaze/releases/latest) 下载 `DeskGlaze-…-x64.zip`（ARM 处理器的电脑选 `arm64`），**整个解压**后运行。程序没有代码签名，首次运行时 Windows 可能会提醒，点「更多信息 → 仍要运行」。也可以[自行构建](#-构建)。
 

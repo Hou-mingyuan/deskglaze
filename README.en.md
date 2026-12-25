@@ -68,7 +68,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | ⏹️ Quit and restore the taskbar | Leftmost top bar icon → Quit and restore the taskbar |
 | 🛟 **Emergency restore** | Double-click `恢复系统任务栏.cmd` (keep it next to the exe), or run `deskglaze.exe --restore` |
 | 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → System |
-| 🔁 Start at login | Turn on “Start when I sign in” in Settings → System (off by default) |
+| 🔁 Start at login | Turn on “Start when I sign in” in Settings → System (off by default); uses a scheduled task, so it does not queue behind other startup apps |
 
 Download `DeskGlaze-…-x64.zip` (`arm64` for PCs with an ARM processor) from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
 

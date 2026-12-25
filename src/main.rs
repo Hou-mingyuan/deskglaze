@@ -5,6 +5,7 @@
 mod lang;
 mod admin;
 mod app;
+mod autostart;
 mod bar;
 mod beat;
 mod center;
@@ -316,6 +317,7 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));

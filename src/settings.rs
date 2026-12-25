@@ -1217,7 +1217,7 @@ impl App {
             let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
         }
-        r.switch(t!("set.autostart"), "", sys::autostart(), Act::Toggle("autostart"));
+        r.switch(t!("set.autostart"), "", crate::autostart::on(), Act::Toggle("autostart"));
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();
@@ -1747,7 +1747,7 @@ impl App {
         let old = self.cfg.clone();
         match k {
             "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }
-            "autostart" => sys::set_autostart(!sys::autostart()),
+            "autostart" => crate::autostart::set(!crate::autostart::on()),
             "user" => self.cfg.flip_user(),
             "clock_lunar" => { let v = !self.cfg.clock_lunar(); self.cfg.set_clock_lunar(v); }
             "secs" => { let v = !self.cfg.secs(); self.cfg.set_secs(v); }
