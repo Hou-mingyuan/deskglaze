@@ -124,12 +124,44 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
 struct Piece { w: f32, hit: Hit, d: D }
 enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
 
+/// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
+/// 托盘、时钟等留在原位，不拆散
+fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
+    let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
+    let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
+    let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
+    if sum(r) > half {
+        // 菜单可以让位，算空间时不计
+        let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
+        let mut i = 0;
+        while i < r.len() && sum(r) > half {
+            if plug(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
+        }
+    } else {
+        for i in (0..l.len()).rev() {
+            if sum(l) <= half { break; }
+            if plug(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
+        }
+    }
+    while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
+    for v in [l, r] {
+        const MIN: f32 = 72.0;
+        let (over, slack) = (sum(v) - half, v.iter().filter(|p| plug(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
+        if over <= 0.0 || slack <= 0.0 { continue; }
+        // 多压半个像素，免得舍入后仍差一点
+        let k = ((over + 0.5) / slack).min(1.0);
+        for p in v.iter_mut().filter(|p| plug(p)) { p.w -= (p.w - MIN).max(0.0) * k; }
+    }
+}
+
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
-fn arrange(w: [&[f32]; 3], x0: f32, x1: f32) -> [(f32, usize, usize); 3] {
+/// isle：中间是给灵动岛留的空位，岛不会动，所以空位必须在正中，右侧不能越过它
+fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize); 3] {
     let total = x1 - x0;
     // 右侧放不下时从最左边的块开始舍弃
+    let most = if isle { (total - w[1].iter().sum::<f32>()).max(0.0) / 2.0 } else { total * 0.75 };
     let (mut rs, mut rw) = (w[2].len(), 0.0);
-    while rs > 0 && rw + w[2][rs - 1] <= total * 0.75 { rs -= 1; rw += w[2][rs]; }
+    while rs > 0 && rw + w[2][rs - 1] <= most { rs -= 1; rw += w[2][rs]; }
     let r0 = x1 - rw;
     let (mut ce, mut cw) = (0, 0.0);
     while ce < w[1].len() && cw + w[1][ce] <= r0 - x0 { cw += w[1][ce]; ce += 1; }
@@ -160,7 +192,7 @@ impl App {
                 if v.is_empty() { return vec![text("编辑".into(), false, 260.0, Hit::Edit), text("窗口".into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.list.iter().enumerate().filter(|p| p.1.visible() && p.1.place == plugin::Place::Bar).map(|(i, p)| {
+            "plugins" => self.plugins.lineup(&c.plugins).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
                 let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
                 let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
@@ -267,19 +299,21 @@ impl App {
             }
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| self.pieces(crate::config::MODS[*m as usize].0, &tray)).collect());
+        let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
         let gap = self.island_gap();
         if gap > 0.0 {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
+            let [l, _, r] = &mut zones;
+            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0);
         }
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
         let away = self.away();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
-        let pad = 8.0 + rad * 0.3;
-        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad);
+        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
@@ -957,17 +991,41 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{arrange, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, balance, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
-        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0);
+        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, false);
         assert_eq!(p, [(0.0, 0, 2), (450.0, 0, 1), (900.0, 0, 2)]);
         // 左侧太长：截断，不与中间重叠
-        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0)[0].2, 2);
+        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, false)[0].2, 2);
         // 右侧太长：舍弃最左边的块
-        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0)[2], (300.0, 1, 3));
+        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, false)[2], (300.0, 1, 3));
+        // 有灵动岛：空位始终在正中，右侧放不下的舍弃，左侧也不越过
+        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, true), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+    }
+    #[test]
+    fn beside_island() {
+        let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
+        let run = |mut l: Vec<Piece>, mut r: Vec<Piece>| {
+            balance(&mut l, &mut r, 400.0);
+            [l, r].map(|v| v.into_iter().map(|p| (p.w.round() as i32, p.hit)).collect::<Vec<_>>())
+        };
+        // 放得下：原样
+        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(100.0, Hit::Plug(0)), p(80.0, Hit::Clock)]) == [vec![(50, Hit::Logo)], vec![(100, Hit::Plug(0)), (80, Hit::Clock)]]);
+        // 右侧放不下：只挪插件，够了就停；托盘和时钟不动
+        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(200.0, Hit::More), p(80.0, Hit::Clock), p(100.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))])
+            == [vec![(50, Hit::Logo), (100, Hit::Plug(0))], vec![(200, Hit::More), (80, Hit::Clock), (100, Hit::Plug(1))]]);
+        // 左侧菜单太长：给挪过来的插件让位
+        assert!(run(vec![p(50.0, Hit::Logo), p(150.0, Hit::Native(0)), p(150.0, Hit::Native(1))], vec![p(100.0, Hit::Plug(0)), p(350.0, Hit::Clock)])
+            == [vec![(50, Hit::Logo), (150, Hit::Native(0)), (100, Hit::Plug(0))], vec![(350, Hit::Clock)]]);
+        // 插件放在左侧时反过来挪
+        assert!(run(vec![p(350.0, Hit::App), p(100.0, Hit::Plug(0))], vec![p(100.0, Hit::Clock)]) == [vec![(350, Hit::App)], vec![(100, Hit::Plug(0)), (100, Hit::Clock)]]);
+        // 两边都满：压短文字，一个也不少
+        let v = run(vec![p(350.0, Hit::App)], vec![p(200.0, Hit::Clock), p(200.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))]);
+        assert_eq!((v[0].len(), v[1].len()), (1, 3));
+        assert!(v[1].iter().map(|p| p.0).sum::<i32>() <= 400);
     }
     #[test]
     fn menu_text() {

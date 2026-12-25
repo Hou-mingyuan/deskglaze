@@ -512,6 +512,12 @@ impl Host {
         }
     }
     pub fn at(&self, w: Place) -> impl Iterator<Item = &Plugin> { self.list.iter().filter(move |p| p.on && p.place == w) }
+    /// 顶栏插件的先后：启用的按配置里的顺序，其余按标识排在后面
+    pub fn lineup(&self, order: &[String]) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].place == Place::Bar).collect();
+        v.sort_by_key(|i| order.iter().position(|o| *o == self.list[*i].id).unwrap_or(usize::MAX));
+        v
+    }
     /// (需要媒体信息, 需要歌词, 允许联网查歌词)
     pub fn media_needs(&self) -> (bool, bool, bool) {
         let v = || self.list.iter().filter(|p| p.on && p.music());
@@ -625,6 +631,12 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lineup() {
+        let p = |id: &str, place| Plugin { id: id.into(), place, ..Default::default() };
+        let h = Host { list: vec![p("a", Place::Bar), p("b", Place::Bar), p("c", Place::Dock), p("d", Place::Bar)], ..Default::default() };
+        assert_eq!(h.lineup(&["d".into(), "c".into(), "b".into()]), [3, 1, 0]);
+    }
     #[test]
     fn lines() {
         let l = line("打开 | open=\"C:\\a b\\c.exe\" args=\"-x 1\" color=#FF0000");

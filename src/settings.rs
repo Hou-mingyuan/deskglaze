@@ -104,12 +104,14 @@ impl Rows<'_> {
         self.y += 20.0;
     }
     fn label(&self, t: &str) { self.g.text(t, R::new(Self::X, self.y, Self::L - Self::X, 38.0), 13.0, false, Al::L, self.g.fg()); }
-    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) {
+    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) { self.switch_in(t, sub, W - 150.0, v, a) }
+    /// sw：说明文字的宽度，右边还有按钮时窄一些
+    fn switch_in(&mut self, t: &str, sub: &str, sw: f32, v: bool, a: Act) {
         self.row();
         let g = self.g;
         let h = if sub.is_empty() { 38.0 } else { 50.0 };
         g.text(t, R::new(Self::X, self.y + if sub.is_empty() { 0.0 } else { 7.0 }, W - 160.0, if sub.is_empty() { h } else { 20.0 }), 13.0, false, Al::L, g.fg());
-        if !sub.is_empty() { g.text(sub, R::new(Self::X, self.y + 26.0, W - 150.0, 16.0), 11.0, false, Al::L, g.fg2()); }
+        if !sub.is_empty() { g.text(sub, R::new(Self::X, self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
         let b = R::new(Self::R - 40.0, self.y + h / 2.0 - 10.5, 40.0, 21.0);
         let k = self.go(t, "开关", v as u8 as f32);
         g.fill(b, 10.5, mix(g.track(), g.accent, k));
@@ -608,7 +610,7 @@ impl App {
         }
         r.head("时间");
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let base = self.cfg.clock.replace(":ss", "");
+        let base = self.cfg.clock.replace(":ss", "").replace(" {lunar}", "");
         let cw = (W - 36.0 - 16.0) / 3.0;
         for (i, f) in CLOCKS.into_iter().enumerate() {
             let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 8.0), r.y + (i / 3) as f32 * 36.0, cw, 30.0);
@@ -617,6 +619,8 @@ impl App {
         }
         r.y += 78.0;
         r.switch("显示秒", "每秒重绘一次顶栏，关闭更省电", self.cfg.secs(), Act::Toggle("secs"));
+        r.switch("时间旁显示农历", "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
+        r.switch("日历里显示农历", "点顶栏时间打开的日历：每天下面写农历和节日", self.cfg.lunar, Act::Toggle("lunar"));
         r.note("想把顶栏分成几块胶囊，见「风格 → 边缘」");
         r.note("想要别的格式：在配置文件里改 clock=，例如 yyyy/MM/dd ddd HH:mm");
         r.head("图标");
@@ -763,18 +767,27 @@ impl App {
         let g = r.g;
         r.y += 4.0;
         r.btns(vec![("在线安装", g.accent, Act::PlugPage(crate::store::PAGE.into())), ("打开插件文件夹", g.fg(), Act::PlugDir), ("重新载入", g.fg(), Act::PlugReload)]);
-        for (w, t) in [(plugin::Place::Bar, "顶栏"), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, "灵动岛")] {
-            let v: Vec<_> = self.plugins.list.iter().filter(|p| p.place == w).collect();
+        for (w, t) in [(plugin::Place::Bar, "顶栏（箭头调整先后）"), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, "灵动岛")] {
+            let v: Vec<_> = if w == plugin::Place::Bar { self.plugins.lineup(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).collect() } else { self.plugins.list.iter().filter(|p| p.place == w).collect() };
+            let on = v.iter().filter(|p| p.on).count();
             if v.is_empty() { continue; }
             r.head(t);
-            for p in v {
+            for (n, p) in v.into_iter().enumerate() {
                 let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { format!("{} · 运行 {}", p.desc, p.run) };
                 let q = R::new(Rows::R - 78.0, r.y + 11.0, 28.0, 28.0);
-                r.switch(&p.name, if sub.is_empty() { "无说明" } else { &sub }, p.on, Act::Plug(p.id.clone()));
+                r.switch_in(&p.name, if sub.is_empty() { "无说明" } else { &sub }, if w == plugin::Place::Bar && p.on { W - 204.0 } else { W - 150.0 }, p.on, Act::Plug(p.id.clone()));
                 if !p.fields.is_empty() {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
+                }
+                if w != plugin::Place::Bar || !p.on { continue; }
+                for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
+                    if if d < 0 { n == 0 } else { n + 1 >= on } { continue; }
+                    let q = R { x: q.x - 60.0 + k as f32 * 28.0, ..q };
+                    if r.over(q) { g.fill(q, 14.0, g.hover()); }
+                    g.glyph(c, q, 10.0, g.fg2());
+                    r.hit(q, Act::PlugShift(p.id.clone(), d));
                 }
             }
         }
@@ -1050,6 +1063,7 @@ impl App {
             "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }
             "autostart" => sys::set_autostart(!sys::autostart()),
             "user" => self.cfg.flip_user(),
+            "clock_lunar" => { let v = !self.cfg.clock_lunar(); self.cfg.set_clock_lunar(v); }
             "secs" => { let v = !self.cfg.secs(); self.cfg.set_secs(v); }
             _ => if let Some(b) = self.cfg.flag(k) { *b ^= true },
         }
@@ -1139,13 +1153,17 @@ impl App {
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
             }
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
-            Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }
+            Act::ClockFmt(f) => { let (s, l) = (self.cfg.secs(), self.cfg.clock_lunar()); self.cfg.clock = f.into(); self.cfg.set_secs(s); self.cfg.set_clock_lunar(l); }
             Act::AppsKey(k) => {
                 self.cfg.hotkeys.retain(|h| h.target != ":apps");
                 if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
             }
             Act::Place(m, z) => self.cfg.place(m, z),
             Act::Shift(m, d) => self.cfg.shift(m, d),
+            Act::PlugShift(id, d) => {
+                let row: Vec<String> = self.plugins.list.iter().filter(|p| p.place == plugin::Place::Bar).map(|p| p.id.clone()).collect();
+                self.cfg.plug_shift(&id, d, &row);
+            }
             Act::Plug(id) => { if old.plugins.contains(&id) { self.cfg.plugins.retain(|p| *p != id) } else { self.cfg.plugins.push(id) } }
             _ => return,
         }

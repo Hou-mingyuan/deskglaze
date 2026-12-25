@@ -600,12 +600,15 @@ impl App {
         }
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
-        let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0);
         let top = self.cfg.bar_on() && !self.cfg.low();
         let y = if notch { 0.0 } else if top { self.cfg.bar_gap + (self.cfg.bar_h - compact.map(|_| hh).unwrap_or(28.0)) / 2.0 } else { 6.0 };
+        // 悬浮的胶囊：窗口仍从屏幕上沿开始，上面那条空隙也归岛管
+        let off = if notch { 0 } else { (y * s).round() as i32 - (2.0 * s) as i32 };
+        let lead = off.max(0) as f32 / s;
+        let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0 + lead);
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
-        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + if notch { 0 } else { (y * s).round() as i32 - (2.0 * s) as i32 }, pw, ph);
-        let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 }, i.cur.0, i.cur.1);
+        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph);
+        let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 + lead }, i.cur.0, i.cur.1);
         // 展开了多少：0 收起，1 完全展开
         let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };
         let rad = if notch { (r.h * 0.42).min(13.0 + 15.0 * p) } else { (r.h / 2.0).min(30.0) };
@@ -677,6 +680,9 @@ impl App {
         i.surf.draw(g, |g| {
             let rad = if capsule { r.h / 2.0 } else { rad };
             let notch = notch && !capsule;
+            // 鼠标顶到屏幕上沿时落在岛上方的空隙里：全透明的地方鼠标会穿过去，铺一层看不出来的底接住
+            let catch = |q: R| if q.y > 0.0 { g.fill(R::new(q.x, 0.0, q.w, q.y + q.h / 2.0), 0.0, rgba(if lit { 0 } else { 0xFFFFFF }, 0.01)) };
+            catch(shape);
             let Some(path) = (if notch { g.notch(shape, neck, rad, false) } else { g.round(shape, rad) }) else { return };
             if let Some(o) = if notch { g.notch(shape, neck, rad, true) } else { Some(path.clone()) } {
                 // 投影随展开加深
@@ -689,10 +695,11 @@ impl App {
                 let hh = if notch { hh - 6.0 } else if capsule { r.h } else { hh };
                 for (k, a) in rest.iter().enumerate() {
                     let q = R::new(r.x + r.w + if notch { 12.0 } else { 6.0 } + k as f32 * (hh + 6.0), if notch { 3.0 } else { r.y }, hh, hh);
+                    catch(q);
                     g.fill(q, hh / 2.0, base);
                     if !soft { g.stroke(q.inset(0.5), hh / 2.0 - 0.5, rgba(0xFFFFFF, 0.12), 1.0); }
                     badge(g, *a, q.inset(hh * 0.2));
-                    hits.push((q, Do::Page(*a)));
+                    hits.push((R::new(q.x, 0.0, q.w, q.y + q.h), Do::Page(*a)));
                 }
             }
             let fade = show < 1.0 || i.moving();

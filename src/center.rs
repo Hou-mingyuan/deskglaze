@@ -188,7 +188,9 @@ impl App {
         let mut y = M + 16.0;
         // 今天
         g.text(&crate::config::fmt_time("M月d日", &t), R::new(x0, y, 200.0, 30.0), 22.0, true, Al::L, g.fg());
-        g.text(&format!("{}年 {}", t.wYear, WEEK[t.wDayOfWeek as usize % 7]), R::new(x0, y + 30.0, 200.0, 18.0), 12.0, false, Al::L, g.fg2());
+        let lunar = self.cfg.lunar;
+        let sub = if lunar { crate::config::fmt_time(" · {lunar}", &t) } else { String::new() };
+        g.text(&format!("{}年 {}{sub}", t.wYear, WEEK[t.wDayOfWeek as usize % 7]), R::new(x0, y + 30.0, 200.0, 18.0), 12.0, false, Al::L, g.fg2());
         g.text(&crate::config::fmt_time("HH:mm", &t), R::new(M + w - 138.0, y, 120.0, 30.0), 22.0, false, Al::R, g.fg2());
         y += 58.0;
         g.fill(R::new(x0, y, w - 36.0, 1.0), 0.0, g.line());
@@ -214,16 +216,23 @@ impl App {
         let n = days(yr, mo);
         let prev = { let k = k - 1; days(k.div_euclid(12), k.rem_euclid(12) + 1) };
         // 固定六行，翻月时面板高度不跳动
+        let rh = if lunar { 40.0 } else { 30.0 };
         for c in 0..42 {
             let d = c - first + 1;
-            let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * 30.0, cw, 28.0);
+            let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * rh, cw, rh - 2.0);
             let today = p.month == 0 && d == t.wDay as i32;
-            if today { g.circle(r.x + cw / 2.0, r.y + 14.0, 14.0, rgba(0xFF3B30, 1.0)); }
+            if today { g.circle(r.x + cw / 2.0, r.y + r.h / 2.0, r.h / 2.0, rgba(0xFF3B30, 1.0)); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if today { rgba(0xFFFFFF, 1.0) } else if c % 7 >= 5 { g.fg2() } else { g.fg() }) };
-            g.text(&s.to_string(), r, 13.0, today, Al::C, col);
+            if !lunar { g.text(&s.to_string(), r, 13.0, today, Al::C, col); continue; }
+            g.text(&s.to_string(), R::new(r.x, r.y + 3.0, r.w, 18.0), 13.0, today, Al::C, col);
+            // 前后两个月的格子按各自的年月换算
+            let k = k + if d < 1 { -1 } else if d > n { 1 } else { 0 };
+            let (t, fest) = crate::lunar::cell(k.div_euclid(12), k.rem_euclid(12) + 1, s);
+            let c = if today { col } else if fest { C { a: col.a, ..g.accent } } else { C { a: col.a * 0.6, ..col } };
+            g.text(&t, R::new(r.x, r.y + 20.0, r.w, 13.0), 9.5, false, Al::C, c);
         }
-        (w, y + 188.0 - M, 0.0)
+        (w, y + 6.0 * rh + 8.0 - M, 0.0)
     }
 }
 

@@ -71,7 +71,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -349,6 +349,12 @@ impl Config {
             }
         }
     }
+    /// 启用的插件在 row 里前移 / 后移一位；row 是同在顶栏的插件，中间隔着的别处插件不动
+    pub fn plug_shift(&mut self, id: &str, d: i32, row: &[String]) {
+        let v: Vec<usize> = (0..self.plugins.len()).filter(|i| row.contains(&self.plugins[*i])).collect();
+        let Some(k) = v.iter().position(|i| self.plugins[*i] == id) else { return };
+        if let Some(j) = usize::try_from(k as i32 + d).ok().and_then(|j| v.get(j)) { self.plugins.swap(v[k], *j); }
+    }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
     pub fn set_image(&mut self, k: &str, file: &str) {
@@ -364,6 +370,13 @@ impl Config {
     } }
     pub fn ctl_on(&self, id: &str) -> bool { self.control.iter().any(|i| CTLS[*i as usize].0 == id) }
     pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); }
+    /// 时间里带不带农历：跟在日期后面（两个空格之前），没有日期就放最后
+    pub fn clock_lunar(&self) -> bool { self.clock.contains("{lunar}") }
+    pub fn set_clock_lunar(&mut self, on: bool) {
+        self.clock = self.clock.replace(" {lunar}", "").replace("{lunar}", "");
+        if !on { return; }
+        self.clock = if self.clock.contains("  ") { self.clock.replacen("  ", " {lunar}  ", 1) } else { format!("{} {{lunar}}", self.clock) };
+    }
     pub fn secs(&self) -> bool { self.clock.contains("ss") }
     pub fn set_secs(&mut self, on: bool) {
         self.clock = self.clock.replace(":ss", "");
@@ -398,7 +411,7 @@ impl Config {
     }
 }
 
-/// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午)，其余字符原样输出
+/// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午) {lunar}(农历)，其余字符原样输出
 pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
     let mut o = String::new();
     let mut it = f.chars().peekable();
@@ -415,6 +428,7 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
         };
         if n >= 2 { o += &format!("{v:02}"); } else { o += &v.to_string(); }
     }
+    if o.contains("{lunar}") { o = o.replace("{lunar}", &crate::lunar::of(t.wYear as i32, t.wMonth as i32, t.wDay as i32).map(|l| l.text()).unwrap_or_default()); }
     o
 }
 
@@ -456,6 +470,24 @@ mod tests {
         assert!(c.secs());
         c.set_secs(false);
         assert_eq!(c.clock, CLOCK);
+        c.set_clock_lunar(true);
+        c.set_secs(true);
+        assert_eq!(c.clock, "M月d日 ddd {lunar}  HH:mm:ss");
+        c.set_secs(false);
+        c.set_clock_lunar(false);
+        assert_eq!(c.clock, CLOCK);
+    }
+    #[test]
+    fn plugin_order() {
+        let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c");
+        let row = ["a".to_string(), "b".into(), "c".into(), "off".into()];
+        c.plug_shift("b", -1, &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        c.plug_shift("b", -1, &row);
+        c.plug_shift("c", 1, &row);
+        c.plug_shift("off", 1, &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        assert_eq!(Config::parse(&c.text()).plugins, c.plugins);
     }
     #[test]
     fn control_upgrade() {
@@ -472,5 +504,6 @@ mod tests {
         let t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 5, wDayOfWeek: 6, wHour: 0, wMinute: 7, wSecond: 9, wMilliseconds: 0 };
         assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
         assert_eq!(fmt_time("M月d日 tth:mm", &t), "12月5日 上午12:07");
+        assert_eq!(fmt_time("ddd {lunar}  HH:mm", &t), "周六 十月廿七  00:07");
     }
 }
