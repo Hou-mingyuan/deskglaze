@@ -740,6 +740,7 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
         // 2 = PW_RENDERFULLCONTENT，这个 crate 版本没有导出这个常量
         let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
         if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
+        let _ = GdiFlush();
         let raw = if ok && !bits.is_null() { Some(std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec()) } else { None };
         SelectObject(mem, old);
         let _ = DeleteObject(hb.into());
@@ -861,6 +862,27 @@ mod tests {
             assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
             // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
             if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
+        }
+    }
+
+    #[test]
+    fn minimized_window_still_has_a_dwm_thumbnail() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeMinimizedThumbFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze minimized thumb fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let dest = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("deskglaze thumb dest"), WS_POPUP, 0, 0, 32, 32, None, None, None, None).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(hwnd).as_bool());
+            let thumb = DwmRegisterThumbnail(dest, hwnd);
+            let size = thumb.as_ref().ok().and_then(|t| DwmQueryThumbnailSourceSize(*t).ok());
+            if let Ok(t) = thumb { let _ = DwmUnregisterThumbnail(t); }
+            let _ = DestroyWindow(dest);
+            let _ = DestroyWindow(hwnd);
+            let sz = size.expect("minimized window should still provide a DWM thumbnail");
+            assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
     }
 }

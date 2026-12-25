@@ -695,7 +695,11 @@ impl App {
                             let k = (t.w / pw).min(t.h / ph);
                             let (tw, th) = (pw * k, ph * k);
                             g.image_round(&b, R::new(t.x + (t.w - tw) / 2.0, t.y + (t.h - th) / 2.0, tw, th), 7.0);
-                        } else { g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2); }
+                        } else {
+                            // 启动前就最小化、还没有最后一帧时，改用 DWM 缩略图；绑不上再显示原来的提示
+                            g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2);
+                            thumbs.push((w.hwnd, t));
+                        }
                     } else { thumbs.push((w.hwnd, t)); }
                 }
                 (10.0 + v.len().max(1) as f32 * (cw + 6.0), ch + 16.0, 0.0)
