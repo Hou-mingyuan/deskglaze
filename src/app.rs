@@ -285,6 +285,8 @@ pub struct App {
     pub tray_at: Option<Instant>,
     /// 从溢出面板右键托盘图标后，盯着它的右键菜单何时关闭
     pub tray_menu: Option<crate::popup::TrayMenu>,
+    /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
+    pub pending_launch: Option<(String, isize, Instant)>,
     /// 正在按住或拖动的托盘图标
     pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
@@ -407,7 +409,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
@@ -719,12 +721,25 @@ impl App {
         let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
         let changed = ids(&w) != ids(&self.wins);
         let badge = changed || badges(&w) != badges(&self.wins);
+        let mut focus_new = None;
+        if let Some((key, fg0, t)) = self.pending_launch.as_ref() {
+            let ms = t.elapsed().as_millis();
+            if let Some(nw) = w.iter().find(|nw| nw.key == *key && !self.wins.iter().any(|ow| ow.hwnd == nw.hwnd)) {
+                if crate::dock::should_focus_launched(key, ms, *fg0, self.fg, &nw.key, nw.hwnd) {
+                    focus_new = Some(nw.hwnd);
+                }
+                self.pending_launch = None;
+            } else if ms >= crate::dock::LAUNCH_FOCUS_MS || self.fg != *fg0 {
+                self.pending_launch = None;
+            }
+        }
         self.wins = w;
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
         if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) { notify::seen(&w.exe); }
         self.flash.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
-        if changed || self.dock.items.is_empty() { self.sync_dock(); }
+        if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
+        if let Some(h) = focus_new { tasks::activate(h); }
         // 只在看得见的内容变化时重绘（有些应用的标题每秒变很多次）
         let mut names = String::new();
         self.each(|a| names += &(a.active().map(|w| a.name_of(w)).unwrap_or_default() + "\n"));
@@ -1211,7 +1226,7 @@ impl App {
                 self.dirty_docks();
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
-                self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
+                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
             NOTE_TASKS => { self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_EXPLORER => {
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位

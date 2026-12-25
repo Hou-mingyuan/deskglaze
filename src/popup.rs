@@ -213,7 +213,10 @@ impl App {
                 };
                 push(t!("menu.recent"), rec);
                 push(t!("menu.tasks"), tk);
-                v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, l(&it.target)));
+                let open = if it.wins.is_empty() {
+                    it.tray.then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::Tray(h, u)).unwrap_or_else(|| l(&it.target))
+                } else { l(&it.target) };
+                v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                 v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
                 v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
                 if !it.icon.is_empty() { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }

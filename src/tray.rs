@@ -59,6 +59,7 @@ pub struct Icon {
     /// 图像版本号，0 表示还没有收到过图像
     pub rev: u64,
     pub exe: String,
+    pub aumid: String,
     pub rect: RECT,
     /// 图像被应用清空了（闪烁时的「灭」）
     pub blank: bool,
@@ -87,8 +88,34 @@ static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
     }).collect()
+}
+/// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
+pub fn matches_key(key: &str, exe: &str, aumid: &str) -> bool {
+    if key.is_empty() || key.contains('|') { return false; }
+    (!exe.is_empty() && exe.eq_ignore_ascii_case(key))
+        || (aumid.contains('!') && aumid.eq_ignore_ascii_case(key))
+}
+fn active_icon(i: &Icon, alive: bool) -> bool {
+    alive
+        && !i.exe.is_empty()
+        && i.rev != 0
+        && (!i.hidden || i.blink.is_some_and(|(t, _)| t.elapsed().as_secs() < 5))
+        && !i.exe.to_ascii_lowercase().ends_with("\\explorer.exe")
+}
+fn active(i: &Icon) -> bool {
+    active_icon(i, unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool())
+}
+/// 当前存活的托盘图标 (exe, aumid)，供 Dock 同步缩进托盘的应用状态
+pub fn live_entries() -> Vec<(String, String)> {
+    ICONS.lock().unwrap().iter().filter(|i| active(i)).map(|i| (i.exe.clone(), i.aumid.clone())).collect()
+}
+/// 查找可单击唤醒的托盘图标 (hwnd, uid)；缺少回调消息的图标不返回，让调用方退回正常启动
+pub fn target_for(key: &str) -> Option<(isize, u32)> {
+    ICONS.lock().unwrap().iter()
+        .find(|i| active(i) && i.cbmsg != 0 && matches_key(key, &i.exe, &i.aumid))
+        .map(|i| (i.hwnd, i.uid))
 }
 /// 写回绘制后的位置
 pub fn set_rects(v: &[Icon]) {
@@ -374,6 +401,7 @@ fn record(d: &TrayData) -> bool {
     if fresh {
         let pid = crate::taskbar::pid_of(HWND(hwnd as _));
         new.exe = crate::tasks::exe_of(pid).unwrap_or_default();
+        new.aumid = crate::tasks::process_aumid(pid).unwrap_or_default();
         new.promoted = promoted(&new.exe, uid);
         (new.seat.pid, new.seat.start) = (pid, crate::tasks::start_of(pid));
         // 已经退出的程序不再占座
@@ -788,5 +816,25 @@ mod tests {
     fn saved_path() {
         assert!(same_exe("{6d809377-6af0-444b-8957-a3773f02200e}\\a\\b.exe", "c:\\program files\\a\\b.exe"));
         assert!(!same_exe("c:\\x\\b.exe", "c:\\y\\b.exe"));
+    }
+    #[test]
+    fn dock_tray_matching() {
+        // Win32 桌面应用按完整 exe 路径大小写不敏感匹配
+        assert!(matches_key("d:\\apps\\tencent\\weixin\\weixin.exe", "D:\\apps\\Tencent\\Weixin\\Weixin.exe", ""));
+        assert!(!matches_key("d:\\apps\\tencent\\qq\\qq.exe", "D:\\apps\\Tencent\\Weixin\\Weixin.exe", ""));
+        // 打包应用按 AUMID 匹配，浏览器 PWA（含 |）不能误匹配浏览器主托盘
+        assert!(matches_key("vendor.app_123!app", "C:\\Program Files\\WindowsApps\\app.exe", "Vendor.App_123!App"));
+        assert!(!matches_key("c:\\chrome.exe|_crx_abc", "C:\\chrome.exe", ""));
+        assert!(!matches_key("", "C:\\a.exe", ""));
+
+        let base = Icon { rev: 1, exe: "D:\\apps\\Tencent\\QQ\\QQ.exe".into(), ..Default::default() };
+        assert!(active_icon(&base, true));
+        assert!(!active_icon(&base, false));
+        // 永久隐藏或未收到图像或 explorer 不算活跃托盘应用
+        assert!(!active_icon(&Icon { hidden: true, ..base.clone() }, true));
+        assert!(!active_icon(&Icon { rev: 0, ..base.clone() }, true));
+        assert!(!active_icon(&Icon { exe: "C:\\Windows\\explorer.exe".into(), ..base.clone() }, true));
+        // 闪烁期间短暂隐藏仍视为活跃
+        assert!(active_icon(&Icon { hidden: true, blink: Some((Instant::now(), 1)), ..base }, true));
     }
 }

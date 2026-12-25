@@ -53,7 +53,7 @@ pub fn start_of(pid: u32) -> u64 {
     }
 }
 
-fn process_aumid(pid: u32) -> Option<String> {
+pub fn process_aumid(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut b = [0u16; 256];
@@ -525,6 +525,8 @@ fn env_path(s: &str) -> String {
 }
 
 pub fn launch(target: &str, args: &str) {
+    // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     // runas: 前缀表示以管理员身份运行，由系统弹出确认
     let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
     let (t, a) = (env_path(target), args.to_string());
