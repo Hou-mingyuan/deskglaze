@@ -21,6 +21,14 @@ const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
 /// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act
 const API: &str = "4";
+/// 插件要的能力版本比这个程序的高
+pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
+/// 权限声明「net, run」；不认识的略过
+pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if ["net", "run", "window", "media"].contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
+/// 权限的白话说法
+pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| match p.as_str() { "net" => t!("perm.net"), "run" => t!("perm.run"), "media" => t!("perm.media"), _ => t!("perm.window") }).collect::<Vec<_>>().join(" · ") }
+/// 版本号只留能显示的一小段
+pub fn ver(s: &str) -> String { s.trim().trim_start_matches('v').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).take(16).collect() }
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 每个插件十分钟内最多弹几条提醒
@@ -207,6 +215,13 @@ pub struct Plugin {
     pub opts: Vec<(String, String)>,
     pub name: String,
     pub desc: String,
+    pub version: String,
+    /// 至少需要的能力版本，没写是 0
+    pub api: u32,
+    /// 声明的权限：net、run、window
+    pub perms: Vec<String>,
+    /// 常驻脚本的文件名
+    pub js: String,
     pub icon: u32,
     text: String,
     sub_t: String,
@@ -218,9 +233,6 @@ pub struct Plugin {
     pub cover: bool,
     online: bool,
     pub run: String,
-    /// JS 插件的入口文件，见 live.rs
-    pub js: String,
-    pub perms: Vec<String>,
     /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
     pub panel: String,
     pub width: f32,
@@ -296,6 +308,11 @@ impl Plugin {
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
+                "version" => p.version = ver(v),
+                "api" => p.api = n,
+                "permissions" => p.perms = perms(v),
+                // 只能是插件文件夹里的文件
+                "js" => if v.ends_with(".js") && !v.starts_with('.') && !v.contains(['/', '\\', ':']) { p.js = v.into() },
                 "icon" => p.icon = hex(v).unwrap_or(0),
                 "text" => p.text = v.into(),
                 "sub" => p.sub_t = v.into(),
@@ -310,8 +327,6 @@ impl Plugin {
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
                 "run" => p.run = v.into(),
-                "js" => p.js = v.into(),
-                "permissions" => p.perms = v.split(',').map(|x| x.trim().to_string()).filter(|x| matches!(x.as_str(), "net" | "run" | "window" | "media")).collect(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
                 "ui" => if p.ui_t.len() < crate::panel::MAX { p.ui_t.extend(crate::panel::el(v)) },
@@ -355,6 +370,8 @@ impl Plugin {
     pub fn music(&self) -> bool { self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
+    /// 这个程序太旧，满足不了它
+    pub fn too_new(&self) -> bool { above(self.api) }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
@@ -857,13 +874,15 @@ impl Host {
         let (due, now) = (Instant::now() + Duration::from_millis(250), unix());
         let mut changed = [false; 3];
         let isle = self.isle().is_some();
-        let keep: Vec<&str> = self.list.iter().filter(|p| p.on && !p.js.is_empty() && p.wanted(bar, isle)).map(|p| p.id.as_str()).collect();
+        let keep: Vec<&str> = self.list.iter().filter(|p| p.on && !p.js.is_empty() && !p.too_new() && p.wanted(bar, isle)).map(|p| p.id.as_str()).collect();
         self.live.keep(&keep);
         // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常
         for p in self.list.iter_mut().filter(|p| p.on && p.wanted(bar, isle)) {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
             let timed = p.next.is_some_and(|t| t <= due);
+            // 程序太旧：说明原因，不去运行它
+            if p.too_new() { p.next = None; p.err = t!("set.plugins.old").into(); continue; }
             // JS 插件自己管时间，这里只负责载入：启用、刷新、文件变了、子进程重启之后
             if !p.js.is_empty() {
                 if !timed && self.live.has(&p.id) { continue; }
@@ -983,9 +1002,10 @@ impl Host {
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
-                What::Log(..) => {}
+                What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
+                    crate::plog::add(&p.id, "error", &e);
                     p.err = e;
                     if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
@@ -1196,6 +1216,15 @@ mod tests {
     fn manifest() {
         let p = Plugin::parse("x", "C:\\p".into(), "\u{feff}name=名\nrun=a.exe\nevery=1\nmemory=9999\nmenu=目录 | open=\"{dir}\\z\"\n#text=no".into(), &[]);
         assert_eq!((p.name.as_str(), p.every, p.memory, p.menu()[0].open.as_str()), ("名", 5, 512, "C:\\p\\z"));
+    }
+    #[test]
+    fn meta() {
+        let p = |s: &str| Plugin::parse("x", PathBuf::new(), s.into(), &[]);
+        let a = p("version= v1.2.0\napi=3\npermissions=net, 坏的 ,window,net\njs=main.js");
+        assert_eq!((a.version.as_str(), a.api, a.perms.join(","), a.js.as_str(), a.too_new()), ("1.2.0", 3, "net,window".into(), "main.js", false));
+        assert!(p("api=9999").too_new() && !p("name=旧的").too_new());
+        // 只能是自己文件夹里的脚本
+        for s in ["..\\a.js", "a/b.js", "C:a.js", ".js", "a.exe"] { assert_eq!(p(&format!("js={s}")).js, "", "{s}"); }
     }
     #[test]
     fn fields() {

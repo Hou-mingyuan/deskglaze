@@ -17,6 +17,7 @@ mod fx;
 mod gfx;
 mod glide;
 mod helper;
+mod hot;
 mod island;
 mod jump;
 mod launcher;
@@ -30,6 +31,7 @@ mod panel;
 mod notify;
 mod pinyin;
 mod live;
+mod plog;
 mod plugin;
 mod popup;
 mod settings;
@@ -100,6 +102,8 @@ pub const NOTE_NICS: usize = 26;
 /// 角标的动画换了一帧
 pub const NOTE_BADGE: usize = 27;
 pub const NOTE_UPDATE: usize = 40;
+/// 插件文件变了，见 hot.rs
+pub const NOTE_HOT: usize = 41;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
