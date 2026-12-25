@@ -174,7 +174,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
         }
-        WM_SETCURSOR => { SetCursor(LoadCursorW(None, IDC_ARROW).ok()); return LRESULT(1); }
+        WM_SETCURSOR => { SetCursor(LoadCursorW(None, settings::cursor(id)).ok()); return LRESULT(1); }
         WM_DROPFILES => {
             let d = HDROP(wp.0 as _);
             let mut p = POINT::default();

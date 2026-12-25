@@ -184,6 +184,8 @@ pub struct Config {
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 设置窗口的大小，没调过是 0
+    pub win: (f32, f32),
     pub first_run: bool,
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
@@ -219,7 +221,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -297,6 +299,7 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
                     let mut p = v.splitn(4, '|').map(|s| s.to_string());
@@ -337,6 +340,7 @@ impl Config {
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);

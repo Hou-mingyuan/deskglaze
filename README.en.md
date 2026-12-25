@@ -58,7 +58,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 - 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → Plugins → Get plugins); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app); apps that send no system notifications, such as WeChat and Feishu, still get a "new message" alert when their icon blinks. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - 🌍 **Languages**: English and Simplified Chinese; follows Windows by default, or pick one in Settings → System → Language. To add or adjust a translation, see `lang/en.ini`; a file with the same name in `%APPDATA%\DeskGlaze\lang\` overrides single lines
-- ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
+- ⚙️ **Settings window**: resize it from any edge, minimize or maximize it; the search box at the top left (`Ctrl+F`) finds any setting and jumps to it; each plugin gets its own settings page
 
 ## 🚀 Usage
 
@@ -100,7 +100,7 @@ Click the leftmost top bar icon and open DeskGlaze settings, or right-click an e
 - **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; the order of top bar plugins is set under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
-- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel. Choose Win under Settings → System → Hotkeys (`hotkey=win|:apps`) to open the app panel instead of the Start menu by tapping the Win key; Win+D and other combinations still work
+- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel. Choose Win under Settings → Hotkeys (`hotkey=win|:apps`) to open the app panel instead of the Start menu by tapping the Win key; Win+D and other combinations still work
 
 Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 

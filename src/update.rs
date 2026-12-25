@@ -570,7 +570,7 @@ impl App {
     pub fn update_open(&mut self, id: u32) {
         self.close_pop();
         self.open_prefs();
-        self.in_prefs(|a| a.setting(Act::Tab(crate::settings::SYS)));
+        self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }
     /// 自检：返回 (是否还在忙, 状态)；fake 换成一个假的新版本，值是有没有校验值

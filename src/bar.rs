@@ -597,7 +597,7 @@ impl App {
         if btn == 1 && h == Hit::More {
             let mut m = vec![mi(t!("bar.tray.drag"), Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
             if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi(t!("bar.tray.reset"), Act::TrayAuto)); }
-            m.push(mi(t!("bar.tray.settings"), Act::Goto(3)));
+            m.push(mi(t!("bar.tray.settings"), Act::Goto(crate::settings::TRAY)));
             return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w + 60.0));
         }
         if btn == 1 && h == Hit::Control {
