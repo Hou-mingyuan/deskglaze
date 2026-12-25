@@ -24,6 +24,13 @@ pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等自己画弹窗）闪烁图标时，我们代记的一条；aumid 里放程序路径
 static LOCAL: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
+/// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
+pub const PLUG: u32 = u32::MAX - 2;
+impl Note {
+    pub fn plug(&self) -> Option<&str> { (self.id == PLUG).then_some(&self.aumid) }
+    /// 点了之后做什么
+    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
+}
 /// 每个程序只留最新一条
 pub fn local(app: &str, exe: &str) {
     static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);

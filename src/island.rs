@@ -516,7 +516,7 @@ impl App {
     pub fn isle_note(&mut self, n: &notify::Note) -> bool {
         if self.island.is_none() || !self.feat("note") { return false; }
         let body = n.body.lines().next().unwrap_or("").to_string();
-        self.island_flash(Flash::Msg(0xEA8F, 0x0A84FF, t!("island.note", n.app, n.title), if body.is_empty() { t!("island.note.open").into() } else { body }, Some(Act::NoteOpen(n.id, n.aumid.clone()))));
+        self.island_flash(Flash::Msg(self.note_icon(n), 0x0A84FF, t!("island.note", n.app, n.title), if body.is_empty() { t!("island.note.open").into() } else { body }, Some(n.act())));
         true
     }
 

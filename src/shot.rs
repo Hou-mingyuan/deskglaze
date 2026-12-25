@@ -7,8 +7,14 @@ use std::time::{Duration, Instant};
 /// 真正显示窗口（只在验证系统合成效果时短暂打开）
 pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 插件定时器、面板定时器各响了几次
+static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// 假装每块屏都有全屏程序
+pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 记录悬停相关事件的先后
 pub fn trace(e: &Ev) {
+    if let Ev::Timer(t @ (app::T_PLUG | app::T_PANEL)) = e { TICKS[(*t == app::T_PANEL) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
     if matches!(e, Ev::Move(..) | Ev::Leave(_) | Ev::Timer(app::T_HOVER | app::T_LEAVE) | Ev::FullScreen) { config::log(&format!("{:?} {e:?}", START.elapsed())); }
 }
@@ -65,7 +71,8 @@ pub fn run() {
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
-        if let Some(p) = &a.sub { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
+        // 横幅和右键菜单不会同时出现，存在同一层
+        if let Some(p) = a.sub.as_ref().or(a.toast.as_ref()) { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
     });
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
@@ -242,6 +249,42 @@ pub fn run() {
             "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
             "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
+            // 插件的倒计时、唤醒、提醒：盯着 v 毫秒，记下变化和定时器次数
+            "plugrun" => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let t = Instant::now();
+                for k in &TICKS { k.store(0, Relaxed); }
+                let (mut was, c0) = (String::new(), cpu());
+                while t.elapsed() < Duration::from_millis(v.parse().unwrap_or(3000)) {
+                    pump(40);
+                    let mut s = String::new();
+                    with(|a| {
+                        for p in a.plugins.list.iter().filter(|p| p.on) { s += &format!("{}=「{}」{} ", p.id, p.bar.text, p.err); }
+                        if let Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) = &a.toast { s += &format!("横幅[{} | {} | {}]", n.app, n.title, n.body); }
+                        if let Some(island::Flash::Msg(_, _, t, b, _)) = a.island.as_ref().and_then(|i| i.flash.as_ref()).map(|f| &f.0) { s += &format!("岛[{t} | {b}]"); }
+                    });
+                    if s != was { say(format!("  {:>5} ms {s}", t.elapsed().as_millis())); was = s; }
+                }
+                say(format!("盯了 {} ms：插件定时器 {} 次，面板定时器 {} 次，处理器 {:?}", t.elapsed().as_millis(), TICKS[0].load(Relaxed), TICKS[1].load(Relaxed), cpu() - c0));
+            }
+            "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
+            "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
+            "tuck" => { with(|a| { a.bar.tucked = v == "1"; a.draw_bar(); a.plug_tick(); }); pump(50); }
+            "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
+            "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
+            // 应用通知排队，再看插件的提醒会不会影响它们
+            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
+            // 真实点击横幅：0 正文 1 关闭
+            "toastclick" => {
+                let mut p = None;
+                with(|a| if let Some(w) = &mut a.toast { w.mouse = (popup::M + 50.0, popup::M + 30.0); });
+                with(|a| { a.draw_toast(); if let Some(w) = &a.toast { let (x, y) = if v == "1" { (322.0, 16.0) } else { (100.0, 40.0) }; p = Some((w.surf.hwnd.0 as isize, ((popup::M + x) * a.scale) as i32, ((popup::M + y) * a.scale) as i32)); } });
+                let Some((h, x, y)) = p else { say("没有横幅".into()); continue };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                pump(100);
+                with(|a| say(format!("点横幅后: 横幅={} 面板={:?}", a.toast.is_some(), a.panel_id())));
+            }
+            "isleclick" => { with(|a| a.isle_do(island::Do::Go)); pump(100); with(|a| say(format!("点岛后: 面板={:?}", a.panel_id()))); }
             // 音乐条停在好看的高度
             "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
             // 在线更新：0 检查 1 下载，等到结束；假的新版本（1 有校验值）和它的横幅；点横幅

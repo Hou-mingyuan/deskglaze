@@ -503,7 +503,7 @@ impl App {
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
     /// 插件不在顶栏显示时锚在屏幕中间上方
-    fn open_plugin(&mut self, id: &str) {
+    pub fn open_plugin(&mut self, id: &str) {
         let Some(i) = self.plugins.list.iter().position(|p| p.id == id && p.on) else {
             return log(&format!("快捷键指向的插件不存在或未启用: {id}"));
         };
@@ -534,10 +534,19 @@ impl App {
         if self.all_full() { return self.untimer(T_PLUG); }
         let bar = self.shows("plugins");
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
-        if i { self.island_update(); }
-        if b { self.draw_bars(); }
-        if d { self.dirty_docks(); }
-        match self.plugins.wait(bar) { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+        let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
+        let c = self.plugins.count(seen);
+        if i || c[2] { self.island_update(); }
+        if b || c[0] { self.draw_bars(); }
+        if d || c[1] { self.dirty_docks(); }
+        match self.plugins.wait(bar, seen) { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+    }
+
+    /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
+    fn plug_seen(&mut self) -> [bool; 3] {
+        let mut s = [false, false, !self.full && self.island.as_ref().is_some_and(|i| i.visible())];
+        self.each(|a| if !a.full { s[0] |= a.cfg.bar_on() && !a.bar.tucked; s[1] |= a.cfg.dock_on() && !a.dock.hidden(); });
+        s
     }
 
     /// 启用的插件变了：按需开关媒体监听、灵动岛
@@ -852,7 +861,7 @@ impl App {
             let was = self.bar.tucked;
             self.each(|a| if std::mem::take(&mut a.bar.tucked) { a.draw_bar(); });
             // 顶栏重新显示时会跑到最上面，把灵动岛放回它上面，否则岛收不到鼠标
-            if was { self.eq = None; self.isle_top(); }
+            if was { self.eq = None; self.isle_top(); self.plug_tick(); }
         }
     }
     /// 自动隐藏顶栏：这块屏上有窗口最大化时收起，都还原、最小化或关闭后显示。
@@ -867,6 +876,7 @@ impl App {
         if on { self.bar.hover = None; }
         self.draw_bar();
         if !self.away() { self.eq = None; self.isle_top(); }
+        self.plug_tick();
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
     pub fn fit(&mut self) {
@@ -937,7 +947,8 @@ impl App {
         self.plug_tick();
         if self.full != was {
             self.island_draw();
-            if !self.full { self.isle_top(); }
+            // 全屏时留着的插件提醒现在弹
+            if !self.full { self.isle_top(); self.next_toast(); }
             self.anim();
         }
     }
@@ -986,7 +997,7 @@ impl App {
         for i in std::iter::once(None).chain((0..self.rest.len()).map(Some)) {
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.dirty && !d.moving(&self.cfg) { continue; }
-            self.at_view(i, |a| { a.dock.step(&a.cfg.o); a.draw_dock(); });
+            self.at_view(i, |a| { let was = a.dock.hidden(); a.dock.step(&a.cfg.o); if was != a.dock.hidden() { a.plug_tick(); } a.draw_dock(); });
         }
     }
 
@@ -1081,6 +1092,8 @@ impl App {
                     self.st.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); self.each(|a| a.check_reserve());
                     // 每分钟看一眼：内存又涨上去了就还一次
                     if heavy() { self.timer(T_TRIM, 3000); }
+                    // 主人改了系统时间：插件约的时间重新算
+                    self.plug_tick();
                     if self.cfg.show_bin { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
@@ -1164,6 +1177,8 @@ impl App {
             }
             Ev::Power => {
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
+                // 睡醒了：睡着时到点的马上补上
+                self.plug_tick();
                 self.draw_bars();
                 if let (Some(a), Some(b)) = (old, self.st.battery) { if a.1 != b.1 { self.island_flash(crate::island::Flash::Power(b.0, b.1)); } }
             }
@@ -1332,7 +1347,7 @@ impl App {
                 // 图标陆续到达，攒一批再重绘整个面板
                 if apps && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
-                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.draw_pop(); }); }
+                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_), .. })) { a.draw_pop(); }); }
             }
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); }); self.icons.apps_fill(); }
             // 显卡出错等：退回系统模糊
@@ -1361,6 +1376,8 @@ impl App {
                     self.island_update();
                     self.dirty_docks();
                     self.draw_prefs();
+                    self.plug_tick();
+                    self.next_toast();
                 }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问

@@ -19,6 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
 const MENU: usize = 30;
+/// 提供给脚本的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}
+const API: &str = "2";
+/// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
+const WAKE_GAP: Duration = Duration::from_secs(5);
+/// 每个插件十分钟内最多弹几条提醒
+const SAYS: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
@@ -104,18 +110,62 @@ pub fn opts(mut p: &str) -> Option<Vec<(String, &str)>> {
 }
 pub fn hex(s: &str) -> Option<u32> { u32::from_str_radix(s.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) }
 
-/// 输出 → (顶栏内容, 菜单, 面板)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板
-fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>) {
+/// Unix 时间，毫秒
+fn unix() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+/// 到下一个整秒的毫秒数，多等一点保证已经过了
+fn to_second(now: u64) -> u64 { 1005 - now % 1000 }
+/// 代入 {left:截止}（剩余时间）和 {left:截止:总秒数}（剩余百分比），返回文字和最晚的截止时刻。
+/// 脚本输出里只认这一种，其他花括号原样保留
+fn left(s: &str, now: u64) -> (String, u64) {
+    let (mut o, mut r, mut last) = (String::new(), s, 0);
+    while let Some(i) = r.find("{left:") {
+        o += &r[..i];
+        r = &r[i..];
+        let v = r.find('}').and_then(|e| {
+            let (end, all) = match r[6..e].split_once(':') { Some((a, b)) => (a, Some(b.parse::<u64>().ok().filter(|b| *b > 0)?)), None => (&r[6..e], None) };
+            Some((e, end.parse::<u64>().ok()?, all))
+        });
+        let Some((e, end, all)) = v else { o.push('{'); r = &r[1..]; continue };
+        let n = end.saturating_sub(now);
+        o += &match all {
+            Some(all) => format!("{:.1}", (n as f64 * 100.0 / all as f64).min(100.0)),
+            None if n >= 3600 => format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
+            None => format!("{:02}:{:02}", n / 60, n % 60),
+        };
+        last = last.max(end);
+        r = &r[e + 1..];
+    }
+    (o + r, last)
+}
+/// 十分钟内还没弹够就记一次并放行
+fn may_say(v: &mut Vec<Instant>, now: Instant) -> bool {
+    v.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(600));
+    let ok = v.len() < SAYS;
+    if ok { v.push(now); }
+    ok
+}
+
+/// 输出 → (顶栏内容, 菜单, 面板, 提醒, 下次唤醒)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板，
+/// 其中 notify、wake 两种行不显示，写了多行时以最后一行为准
+fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64) {
     let mut it = s.lines();
     let head: Vec<&str> = it.by_ref().take_while(|l| l.trim() != "===").collect();
-    let ui = crate::panel::parse(it);
+    let (mut say, mut wake, mut rest) = (None, 0, vec![]);
+    for l in it {
+        match l.trim().split_once(char::is_whitespace) {
+            Some(("notify", t)) => say = crate::panel::el(&format!("title {t}")).filter(|e| !e.text.is_empty()),
+            Some(("wake", t)) => wake = t.trim().parse().unwrap_or(0),
+            _ => rest.push(l),
+        }
+    }
+    let ui = crate::panel::parse(rest.into_iter());
     let (mut bar, mut menu, mut below) = (None, vec![], false);
     for l in head.into_iter().map(line) {
         if below { if menu.len() < MENU && (l.sep || !l.text.is_empty()) { menu.push(l); } }
         else if l.sep { below = true; }
         else if bar.is_none() && (!l.text.is_empty() || l.icon != 0) { bar = Some(l); }
     }
-    (bar.unwrap_or_default(), menu, ui)
+    (bar.unwrap_or_default(), menu, ui, say, wake)
 }
 
 #[derive(Clone, Default)]
@@ -161,6 +211,18 @@ pub struct Plugin {
     pub bar: Line,
     menu: Vec<Line>,
     next: Option<Instant>,
+    /// 含 {left:…} 的原文；没有倒计时就是空的。bar、ui 里放的是算好的
+    raw: String,
+    raw_ui: Vec<El>,
+    /// 顶栏文字里的倒计时到什么时候
+    until: u64,
+    /// 脚本要求的下次运行时刻（Unix 秒），0 没有；上次因此运行的时间；这次是不是因此运行的
+    wake: u64,
+    woke: Option<Instant>,
+    waking: bool,
+    /// 提醒的图标，以及最近弹过的时间
+    pub say_icon: u32,
+    said: Vec<Instant>,
     busy: bool,
     warm: bool,
     fails: u32,
@@ -230,14 +292,46 @@ impl Plugin {
     /// 正在等脚本返回面板内容
     pub fn waiting(&self) -> bool { self.acting || !self.acts.is_empty() || self.busy && self.els().is_empty() }
     fn task(&self, act: &str, text: &str) -> Task { Task { id: self.id.clone(), cmd: self.run.clone(), dir: self.dir.clone(), secs: self.timeout, mb: self.memory, act: act.into(), text: text.into() } }
+    /// 重算顶栏文字里的剩余时间，返回是否变了
+    fn count(&mut self, now: u64) -> bool {
+        if self.raw.is_empty() { return false; }
+        let (t, end) = left(&self.raw, now / 1000);
+        self.until = end;
+        let changed = t != self.bar.text;
+        self.bar.text = t;
+        changed
+    }
+    /// 重算脚本面板里的剩余时间，返回是否还有没到期的
+    fn count_ui(&mut self, now: u64) -> bool {
+        if self.raw_ui.is_empty() { return false; }
+        let (now, mut end) = (now / 1000, 0);
+        let mut f = |s: &str| { let (t, e) = left(s, now); end = end.max(e); t };
+        self.ui = self.raw_ui.iter().map(|e| El { text: f(&e.text), right: f(&e.right), sub: f(&e.sub), value: f(&e.value), ..e.clone() }).collect();
+        end > now
+    }
+    /// 离 wake 还有多少毫秒
+    fn due(&self, now: u64) -> Option<u64> {
+        let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
+        (self.wake > 0).then(|| self.wake.saturating_mul(1000).saturating_sub(now).max(gap))
+    }
     fn next_act(&mut self, ui: isize) {
         if self.busy { return; }
         let Some((a, t)) = self.acts.pop_front() else { return };
         (self.busy, self.acting) = (true, true);
         enqueue(self.task(&a, &t), ui);
     }
+    fn failed(&mut self, e: String, waking: bool) {
+        self.fails += 1;
+        self.err = e;
+        // 连续失败三次就停下，避免坏插件反复消耗资源；约好的那次没跑成，隔几秒再试
+        if self.fails >= 3 { (self.next, self.wake) = (None, 0); self.err = t!("plugin.err.paused", self.err); } else if waking { self.wake = 1; }
+        if !self.visible() { self.raw.clear(); self.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
+    }
     fn reset(&mut self) {
         self.ui.clear();
+        self.raw_ui.clear();
+        self.raw.clear();
+        (self.until, self.wake) = (0, 0);
         self.acts.clear();
         self.ran = None;
         self.bar = Line::default();
@@ -364,7 +458,7 @@ fn enqueue(t: Task, ui: isize) {
         let d = data_dir(&t.id);
         let _ = std::fs::create_dir_all(&d);
         // 动作和输入的文字放在环境变量里，不拼进命令行
-        let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_LANG", crate::lang::code()), ("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
+        let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_LANG", crate::lang::code()), ("DESKGLAZE_API", API), ("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
         DONE.lock().unwrap().push((t.id, r));
         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); }
     }).is_ok();
@@ -482,7 +576,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)> }
+pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note> }
 
 impl Host {
     /// 扫描插件目录。清单没变的保留运行状态；force 时全部重新运行
@@ -542,14 +636,16 @@ impl Host {
             if p.ran.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { p.fails = 0; p.next = Some(Instant::now()); }
         }
     }
-    /// 算出 ui= 里的变量，返回是否需要每秒更新
-    pub fn view(&mut self, id: &str) -> bool {
-        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { return false };
-        if !p.ui.is_empty() || p.ui_t.is_empty() { return false; }
+    /// 算出面板里的变量，返回多少毫秒后要再算一次
+    pub fn view(&mut self, id: &str) -> Option<u32> {
+        let p = self.list.iter_mut().find(|p| p.id == id)?;
+        let now = unix();
+        if !p.ui.is_empty() { return p.count_ui(now).then(|| to_second(now) as u32); }
+        if p.ui_t.is_empty() { return None; }
         let (d, s) = (p.dir.to_string_lossy().to_string(), &mut self.s);
         // 先解析再代入：歌名之类的外部文字不会变成选项
         p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text), right: s.expand(&e.right), sub: s.expand(&e.sub), value: s.expand(&e.value), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
-        p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{')))
+        p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{'))).then_some(1000)
     }
     /// 面板里点了按钮或按了回车：带着动作重新运行脚本
     pub fn act(&mut self, ui: HWND, id: &str, act: &str, text: &str) {
@@ -561,18 +657,23 @@ impl Host {
     /// 执行到期的插件，返回 [顶栏, Dock, 灵动岛] 的内容是否变化
     pub fn tick(&mut self, ui: HWND, saver: bool, bar: bool) -> [bool; 3] {
         // 相近的到期时间合并处理，减少唤醒
-        let due = Instant::now() + Duration::from_millis(250);
+        let (due, now) = (Instant::now() + Duration::from_millis(250), unix());
         let mut changed = [false; 3];
         // 顶栏没放「插件」模块时，顶栏类插件不运行
         for p in self.list.iter_mut().filter(|p| p.on && (bar || p.place != Place::Bar)) {
-            if p.next.is_none_or(|t| t > due) { continue; }
+            // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
+            let wake = !p.busy && p.due(now) == Some(0);
+            let timed = p.next.is_some_and(|t| t <= due);
+            if !timed && !wake { continue; }
             // 上一次还没结束：稍后再来，不丢掉这次刷新
             if p.busy { p.next = Some(Instant::now() + Duration::from_secs(1)); continue; }
             // 省电模式下降低频率；速率类变量第一次没有数据，一秒后补一次
             let mut every = p.every * if saver { 4 } else { 1 };
             if !p.warm && p.run.is_empty() && p.every > 0 { every = 1; }
-            p.warm = true;
-            p.next = (every > 0).then(|| Instant::now() + Duration::from_secs(every as u64));
+            if timed {
+                p.warm = true;
+                p.next = (every > 0).then(|| Instant::now() + Duration::from_secs(every as u64));
+            }
             if p.run.is_empty() {
                 let music = p.music();
                 let (mut b, mut sub) = (Line::default(), String::new());
@@ -594,38 +695,69 @@ impl Host {
                 }
                 if b != p.bar || sub != p.sub { (p.bar, p.sub) = (b, sub); changed[p.place as usize] = true; }
             } else {
-                p.busy = true;
-                enqueue(p.task("", ""), ui.0 as isize);
+                (p.busy, p.waking) = (true, wake);
+                if wake { (p.wake, p.woke) = (0, Some(Instant::now())); }
+                enqueue(p.task(if wake { "wake" } else { "" }, ""), ui.0 as isize);
             }
         }
         changed
     }
-    /// 距离下次到期的毫秒数
-    pub fn wait(&self, bar: bool) -> Option<u32> {
-        self.list.iter().filter(|p| p.on && (bar || p.place != Place::Bar)).filter_map(|p| p.next).min().map(|t| t.saturating_duration_since(Instant::now()).as_millis().clamp(20, 86_400_000) as u32)
+    /// 有没有插件在显示倒计时
+    pub fn counting(&self) -> bool { self.list.iter().any(|p| p.on && !p.raw.is_empty()) }
+    /// 更新看得见的倒计时；seen 和返回值都是 [顶栏, Dock, 灵动岛]
+    pub fn count(&mut self, seen: [bool; 3]) -> [bool; 3] {
+        let (now, mut changed) = (unix(), [false; 3]);
+        for p in self.list.iter_mut().filter(|p| p.on && seen[p.place as usize]) { changed[p.place as usize] |= p.count(now); }
+        changed
     }
+    /// 距离下次到期的毫秒数：定时运行、脚本约的时间、看得见的倒计时走下一秒
+    pub fn wait(&self, bar: bool, seen: [bool; 3]) -> Option<u32> {
+        let now = unix();
+        self.list.iter().filter(|p| p.on && (bar || p.place != Place::Bar)).flat_map(|p| [
+            p.next.map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64),
+            // 运行完会重新安排
+            p.due(now).filter(|_| !p.busy),
+            (seen[p.place as usize] && p.until > now / 1000).then(|| to_second(now)),
+        ]).flatten().min().map(|t| t.clamp(20, 86_400_000) as u32)
+    }
+    /// 取一条等着弹的提醒；停用了的插件的作废
+    pub fn say(&mut self) -> Option<crate::notify::Note> {
+        let list = &self.list;
+        self.says.retain(|n| list.iter().any(|p| p.on && p.id == n.aumid));
+        (!self.says.is_empty()).then(|| self.says.remove(0))
+    }
+    pub fn hush(&mut self) { self.says.clear(); }
     pub fn drain(&mut self, ui: HWND) -> bool {
         let mut changed = false;
         for (id, r) in DONE.lock().unwrap().drain(..) {
             let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { continue };
             (p.busy, p.acting) = (false, false);
+            let waking = std::mem::take(&mut p.waking);
             if !p.on { continue; }
             changed = true;
             match r {
                 Ok(s) => {
-                    let (mut b, m, u) = parse_out(&s);
+                    let (mut b, m, u, say, wake) = parse_out(&s);
+                    let has = |t: &str| t.contains("{left:");
+                    p.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| has(t))) { u.clone() } else { vec![] };
+                    p.raw = if has(&b.text) { b.text.clone() } else { String::new() };
                     (p.ui, p.ran) = (u, Some(Instant::now()));
                     if b.icon == 0 && !b.text.is_empty() { b.icon = p.icon; }
-                    (p.bar, p.menu, p.fails) = (b, m, 0);
+                    // 每次都以这次的输出为准：没写 wake 就是不用再唤醒
+                    (p.bar, p.menu, p.fails, p.wake, p.until) = (b, m, 0, wake, 0);
+                    let now = unix();
+                    p.count(now);
+                    p.count_ui(now);
                     p.err.clear();
+                    if let Some(e) = say.filter(|_| may_say(&mut p.said, Instant::now())) {
+                        p.say_icon = if e.icon != 0 { e.icon } else { p.icon };
+                        self.says.retain(|n| n.aumid != p.id);
+                        self.says.push(crate::notify::Note { id: crate::notify::PLUG, app: t!("plugin.from", p.name), aumid: p.id.clone(), title: e.text.chars().take(80).collect(), body: e.sub, time: 0 });
+                    }
                 }
                 Err(e) => {
-                    p.fails += 1;
-                    p.err = e;
-                    // 连续失败三次就停下，避免坏插件反复消耗资源
-                    if p.fails >= 3 { p.next = None; p.err = t!("plugin.err.paused", p.err); }
+                    p.failed(e, waking);
                     crate::config::log(&format!("插件 {id}: {}", p.err));
-                    if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
             }
             p.next_act(ui.0 as isize);
@@ -651,9 +783,89 @@ mod tests {
         assert_eq!(line("a |").text, "a |");
         assert!(line(" x | refresh").refresh && line("---").sep);
         assert_eq!(line("| icon=E9D9").icon, 0xE9D9);
-        let (b, m, u) = parse_out("\n主 | color=00FF00\n忽略\n---\n甲\n---\n乙 | open=x\n===\ntitle 面板\n---\nrow 丙 | act=a\n");
+        let (b, m, u, ..) = parse_out("\n主 | color=00FF00\n忽略\n---\n甲\n---\n乙 | open=x\n===\ntitle 面板\n---\nrow 丙 | act=a\n");
         assert_eq!((b.text.as_str(), m.len(), m[2].open.as_str(), u.len(), u[1].act.as_str()), ("主", 3, "x", 2, "a"));
         assert!(parse_out("a\n---\nb").2.is_empty());
+    }
+    #[test]
+    fn countdown() {
+        let t = |s: &str, now| left(s, now).0;
+        assert_eq!((t("剩 {left:1500} 分", 0), t("{left:5}", 0), t("{left:3600}", 0), t("{left:90061}", 0)), ("剩 25:00 分".into(), "00:05".into(), "1:00:00".into(), "25:01:01".into()));
+        // 到点、过了都是 00:00
+        assert_eq!((left("{left:100}", 100), t("{left:100}", 999)), (("00:00".into(), 100), "00:00".into()));
+        assert_eq!((t("{left:100:200}", 50), t("{left:100:200}", 100), t("{left:900:200}", 0)), ("25.0".into(), "0.0".into(), "100.0".into()));
+        assert_eq!(left("{left:9}/{left:20}", 0), ("00:09/00:20".into(), 20));
+        // 其他变量、写错的都原样留着
+        for s in ["{cpu} {title}", "{left:}", "{left:x}", "{left:-5}", "{left:5:0}", "{left:5", "{left:{left:x}", "}{"] { assert_eq!(left(s, 0), (s.to_string(), 0)); }
+        assert_eq!(t("{left:{left:60}", 0), "{left:01:00");
+        assert_eq!((to_second(5000), to_second(5999)), (1005, 6));
+    }
+    #[test]
+    fn extras() {
+        let (b, _, u, say, wake) = parse_out("notify 顶栏\n===\nnotify 甲\ntext a\nwake 5\nnotify 专注 | 完成 | sub=\"休息 5 分钟\" icon=E916\nwake 1766650000\n");
+        assert_eq!((b.text.as_str(), u.len(), wake), ("notify 顶栏", 1, 1766650000));
+        let e = say.unwrap();
+        assert_eq!((e.text.as_str(), e.sub.as_str(), e.icon), ("专注 | 完成", "休息 5 分钟", 0xE916));
+        // 写错的不算；元素再多也不会漏掉后面的
+        let (.., say, wake) = parse_out("a\n===\nnotify \nwake 明天\nwake");
+        assert!(say.is_none() && wake == 0);
+        assert_eq!(parse_out(&format!("a\n===\n{}wake 7", "text a\n".repeat(300))).4, 7);
+    }
+    #[test]
+    fn says() {
+        let (t, mut v) = (Instant::now(), vec![]);
+        assert_eq!((0..9).filter(|i| may_say(&mut v, t + Duration::from_secs(*i))).count(), SAYS);
+        assert!(!may_say(&mut v, t + Duration::from_secs(599)) && may_say(&mut v, t + Duration::from_secs(601)));
+    }
+    /// 不真的运行：把结果塞进 DONE 再取出来
+    fn feed(h: &mut Host, s: &str) {
+        DONE.lock().unwrap().push((h.list[0].id.clone(), Ok(s.into())));
+        h.list[0].busy = true;
+        assert!(h.drain(HWND::default()));
+    }
+    #[test]
+    fn wakes() {
+        // DONE 是共用的，这几步放在一个测试里
+        let mut h = Host::default();
+        h.list.push(Plugin { on: true, ..Plugin::parse("wakes", "C:\\p".into(), "name=甲\nrun=no-such-program-x\nicon=E916".into(), &[]) });
+        let (none, all) = ([false; 3], [true; 3]);
+        assert_eq!(h.wait(true, all), None);
+        // 倒计时看得见才每秒醒；不改动别的变量
+        let end = unix() / 1000 + 100;
+        feed(&mut h, &format!("{{left:{end}}} {{cpu}}\n===\nbar a | value={{left:{end}:200}}\nwake {end}"));
+        assert!(h.list[0].bar.text.starts_with("01:") && h.list[0].bar.text.ends_with(" {cpu}"), "{}", h.list[0].bar.text);
+        assert!(h.list[0].els()[0].value.parse::<f32>().is_ok_and(|v| (49.0..=50.0).contains(&v)));
+        assert!(h.counting() && h.wait(true, all).unwrap() <= 1005 && h.view("wakes").unwrap() <= 1005);
+        assert!((98_000..=100_000).contains(&h.wait(true, none).unwrap()) && h.wait(false, all).is_none());
+        // 没到时间不运行；每次输出都会换掉上次约的
+        assert_eq!((h.tick(HWND::default(), false, true), h.list[0].busy), ([false; 3], false));
+        feed(&mut h, &format!("{{left:{}}}\n===\ntext a", end - 200));
+        assert_eq!((h.list[0].bar.text.clone(), h.wait(true, all), h.view("wakes")), ("00:00".into(), None, None));
+        // 过去的时间：先立即补一次，之后至少隔 5 秒。忙的时候不催
+        feed(&mut h, "a\n===\nwake 5");
+        assert_eq!(h.wait(true, all), Some(20));
+        h.list[0].busy = true;
+        assert_eq!(h.wait(true, all), None);
+        h.list[0].busy = false;
+        (h.list[0].wake, h.list[0].woke) = (0, Some(Instant::now()));
+        feed(&mut h, "a\n===\nwake 5");
+        assert!((4000..=5000).contains(&h.wait(true, all).unwrap()));
+        h.tick(HWND::default(), false, true);
+        assert!(!h.list[0].busy);
+        // 约好的那次失败了会再试，连续三次停下
+        for n in 1..=3 {
+            h.list[0].failed("坏".into(), true);
+            assert_eq!(h.wait(true, all).is_some(), n < 3);
+        }
+        // 提醒：只留最新一条，标明来自插件；停用后作废，约的时间也取消
+        feed(&mut h, "a\n===\nnotify 甲");
+        feed(&mut h, "a\n===\nnotify 乙\nwake 99999999999");
+        let n = h.say().unwrap();
+        assert!(n.title == "乙" && n.app.contains('甲') && n.plug() == Some("wakes") && h.say().is_none() && h.list[0].say_icon == 0xE916);
+        feed(&mut h, "a\n===\nnotify 丙\nwake 99999999999");
+        assert_eq!(h.wait(true, all), Some(86_400_000));
+        h.sync(&[], false);
+        assert!(h.say().is_none() && h.wait(true, all).is_none());
     }
     #[test]
     fn manifest() {
@@ -682,7 +894,7 @@ mod tests {
     fn panel_vars() {
         let mut h = Host::default();
         h.list.push(Plugin::parse("x", "C:\\p".into(), "panel=custom\nwidth=9999\nui=title 占用 | right={self}\nui=row 目录 | open=\"{dir}\\a\"".into(), &[]));
-        assert!(h.view("x") && !h.view("没有"));
+        assert_eq!((h.view("x"), h.view("没有")), (Some(1000), None));
         let p = &h.list[0];
         assert!(p.els()[0].right.parse::<u32>().is_ok(), "{:?}", p.els());
         assert_eq!((p.els()[1].open.as_str(), p.width), ("C:\\p\\a", 520.0));

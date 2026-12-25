@@ -154,6 +154,8 @@ impl Dock {
     /// 静止时底板宽度：内容宽度与「最小宽度」设置取大者
     fn rest(base: f32, c: &Opts, sw: f32) -> f32 { (base + 2.0 * PAD).max(sw * c.dock_w / 100.0).min(sw) }
 
+    /// 自动隐藏，已经完全收起
+    pub fn hidden(&self) -> bool { self.hide > 0.98 }
     pub fn moving(&self, c: &Opts) -> bool {
         self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty()
     }

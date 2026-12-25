@@ -262,6 +262,8 @@ impl App {
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有
     pub fn full_now(&self) -> isize {
+        #[cfg(feature = "shot")]
+        if crate::shot::FULL.load(std::sync::atomic::Ordering::Relaxed) { return 1; }
         let f = unsafe { GetForegroundWindow() };
         let h = f.0 as isize;
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };

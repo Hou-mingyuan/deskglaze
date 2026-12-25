@@ -40,7 +40,7 @@ pub enum Act {
     Win(u8), WinMove, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
-    /** 面板里的动作 */ Ui(String), /** 顶栏插件前移 / 后移 */ PlugShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
+    /** 面板里的动作 */ Ui(String), /** 点了插件的提醒 */ PlugOpen(String), /** 顶栏插件前移 / 后移 */ PlugShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
 
@@ -423,14 +423,22 @@ impl App {
     pub fn next_toast(&mut self) {
         if self.away() { return self.home(|a| a.next_toast()); }
         if self.toast.is_some() || self.island.as_ref().is_some_and(|i| i.flash.is_some()) && self.feat_note() { return; }
+        // 插件的提醒单独排队，与「用 Dock 样式显示通知」无关。勿扰时不弹；全屏时留着，退出后再弹
+        if self.cfg.dnd { self.plugins.hush(); }
+        if let Some(n) = (!self.full).then(|| self.plugins.say()).flatten() { return self.show_note(n); }
         let n = { let mut f = notify::FRESH.lock().unwrap(); if f.is_empty() { None } else { Some(f.remove(0)) } };
         let Some(n) = n else { return };
         if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { return self.next_toast(); }
         if !self.cfg.own_toasts || self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
+        self.show_note(n);
+    }
+    fn show_note(&mut self, n: Note) {
         if self.isle_note(&n) { return; }
         self.open(Kind::Toast(n), At::Corner(self.cfg.toast_pos));
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
+    /// 没有应用图标时画的符号
+    pub fn note_icon(&self, n: &Note) -> u32 { n.plug().and_then(|id| self.plugins.list.iter().find(|p| p.id == id)).map(|p| p.say_icon).filter(|c| *c != 0).unwrap_or(0xEA8F) }
     pub fn draw_toast(&mut self) {
         if self.away() { return self.home(|a| a.draw_toast()); }
         let Some(mut p) = self.toast.take() else { return };
@@ -706,19 +714,19 @@ impl App {
             }
             Kind::Toast(n) => {
                 let r = R::new(M, M, 340.0, 74.0);
-                hits.push((r, Act::NoteOpen(n.id, n.aumid.clone())));
+                hits.push((r, n.act()));
                 let q = R::new(M + 14.0, M + 17.0, 40.0, 40.0);
                 let t = notify::target(&n.aumid);
-                match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                match (self.icons.note(n.id), if n.aumid.is_empty() || n.plug().is_some() { None } else { self.icons.get(&t, &t, 0, 64) }) {
                     (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
                     (_, Some(b)) => g.image(&b, q, 1.0),
-                    _ => { g.fill(q, 10.0, g.accent); g.glyph(0xEA8F, q, 19.0, white); }
+                    _ => { g.fill(q, 10.0, g.accent); g.glyph(self.note_icon(n), q, 19.0, white); }
                 }
                 g.text(&n.app, R::new(M + 66.0, M + 9.0, 230.0, 16.0), 11.0, false, Al::L, fg2);
                 g.text(&n.title, R::new(M + 66.0, M + 25.0, 258.0, 20.0), 13.0, true, Al::L, fg);
                 g.text(&n.body.replace(['\n', '\r'], " "), R::new(M + 66.0, M + 44.0, 258.0, 20.0), 12.5, false, Al::L, fg);
                 let c = R::new(M + 312.0, M + 6.0, 20.0, 20.0);
-                if r.has(mx, my) { g.glyph(0xE711, c, 9.0, fg2); hits.push((c, Act::NoteDel(n.id))); }
+                if r.has(mx, my) { g.glyph(0xE711, c, 9.0, fg2); hits.push((c, if n.plug().is_some() { Act::None } else { Act::NoteDel(n.id) })); }
                 (340.0, 74.0, 0.0)
             }
         }
@@ -988,7 +996,12 @@ impl App {
         let a = p.hit().map(|i| p.hits[i].1.clone());
         if p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k)) if Some(k) == p.focus.as_ref()) { self.commit(); }
         let Some(a) = a else { return };
-        if toast { self.toast = None; self.untimer(T_TOAST); }
+        if toast {
+            let own = matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.plug().is_some());
+            self.toast = None;
+            // 应用的通知移除后会接着弹下一条，插件的没有这一步
+            if own { self.timer(T_TOAST, 300); } else { self.untimer(T_TOAST); }
+        }
         match (b, a) {
             (0, a) => self.run(a),
             (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
@@ -1145,6 +1158,12 @@ impl App {
             Act::NoteDel(i) if *i >= crate::update::NOTE_SEE => return,
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
+            // 没有面板的插件只收起提醒；面板已经开着就不动
+            Act::PlugOpen(id) => {
+                let id = id.clone();
+                if self.plugins.list.iter().any(|p| p.id == id && !p.panel.is_empty()) && self.on_pop(|a| a.panel_id()).as_ref() != Some(&id) { self.open_plugin(&id); }
+                return;
+            }
             Act::Mute => { if let (Some(x), Some((_, m))) = (&self.audio, self.st.vol) { x.mute(!m); } return; }
             Act::Wifi | Act::Bt => {
                 let wifi = matches!(a, Act::Wifi);
