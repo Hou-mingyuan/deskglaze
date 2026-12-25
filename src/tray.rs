@@ -66,6 +66,8 @@ pub struct Icon {
     /// 最近一次「灭」的时间和连续次数
     pub blink: Option<(Instant, u32)>,
     pub seat: Seat,
+    /// 登记的时间；对账时补上的占位图标没有
+    pub since: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -142,7 +144,7 @@ static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat, since: i.since,
     }).collect()
 }
 /// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
@@ -235,6 +237,8 @@ fn raise() {
     unsafe {
         if FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() != o {
             let _ = SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP);
+            // 第一位被占走过：这期间应用发的消息我们没看到，稍后和 Explorer 对一遍
+            audit_soon(1200);
         }
     }
 }
@@ -493,6 +497,7 @@ fn record(d: &TrayData) -> bool {
         new.aumid = crate::tasks::process_aumid(pid).unwrap_or_default();
         new.promoted = promoted(&new.exe, uid);
         (new.seat.pid, new.seat.start) = (pid, crate::tasks::start_of(pid));
+        new.since = Some(Instant::now());
         // 已经退出的程序不再占座
         KEPT.lock().unwrap().retain(|k| k.seat.start != 0 && crate::tasks::start_of(k.seat.pid) == k.seat.start);
     }
@@ -605,8 +610,9 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let (what, hw, uid) = (u(4), u(16) as i32 as isize, u(20));
                 let id = GUID { data1: u(24), data2: u(28) as u16, data3: (u(28) >> 16) as u16, data4: b[32..40].try_into().unwrap() };
                 let same = |i: &&Icon| if id != GUID::zeroed() { i.guid == Some(id) } else { i.hwnd == hw && i.uid == uid };
-                let r = ICONS.lock().unwrap().iter().find(|i| i.rect.right > 0 && same(i)).map(|i| i.rect);
-                if let Some(r) = r { return LRESULT(corner(r, what)); }
+                let known = ICONS.lock().unwrap().iter().find(same).map(|i| ((i.hwnd, i.uid), i.rect));
+                // 我们不认得的图标才问 Explorer：它答的是藏起来的任务栏上的位置，在屏幕外面
+                if let Some(r) = known.and_then(|(k, r)| place(spot(k), r, *MORE.lock().unwrap())) { return LRESULT(corner(r, what)); }
             }
             let r = forward(crate::taskbar::explorer_tray(), m, w, l);
             // 转发时任务栏可能弹了出来，而等它回话期间听不到事件。应用收到回复就会接着发下一条，先回到第一位再答复
@@ -625,6 +631,19 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             SetTimer(Some(h), 1, 60, None);
             LRESULT(0)
         }
+        WM_AUDIT => { SetTimer(Some(h), 2, w.0 as u32, None); LRESULT(0) }
+        WM_TIMER if w.0 == 2 => {
+            let wait = AUDIT_NEXT.lock().unwrap().map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis() as u32);
+            if wait > 0 { SetTimer(Some(h), 2, wait, None); return LRESULT(0); }
+            let _ = KillTimer(Some(h), 2);
+            AUDIT_DUE.store(false, Ordering::SeqCst);
+            if !AUDITING.swap(true, Ordering::SeqCst) {
+                // 要查进程、读注册表、逐个问 Explorer，不能占着托盘线程
+                let ok = std::thread::Builder::new().stack_size(512 * 1024).spawn(|| { audit(); AUDITING.store(false, Ordering::SeqCst); }).is_ok();
+                if !ok { AUDITING.store(false, Ordering::SeqCst); }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             raise();
             let b = BOOST.load(Ordering::Relaxed);
@@ -632,6 +651,8 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 BOOST.store(b - 1, Ordering::Relaxed);
                 if b == 1 && AGAIN.swap(false, Ordering::Relaxed) {
                     let v = line_up(&top_windows(), std::process::id(), &ICONS.lock().unwrap());
+                    // 都请过之后再对账：不理会「任务栏重建」的应用请多少遍也不来，只能照 Explorer 那份补上
+                    audit_soon(3000 + 60 * v.len() as u32);
                     *LINE.lock().unwrap() = v;
                 }
             } else {
@@ -687,6 +708,218 @@ unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     if hit { tell_ui(crate::NOTE_TASKS); }
     let ex = crate::taskbar::explorer_tray().map(|t| HWND(GetPropW(t, w!("TaskbandHWND")).0)).filter(|b| !b.0.is_null() && b.0 != h.0);
     forward(ex, m, w, l)
+}
+
+/// 「更多」面板里各图标的位置：(面板窗口, [(图标, 相对面板左上角的像素矩形)])。面板关着时窗口不可见，自然不作数
+pub static SPOTS: Mutex<(isize, Vec<((isize, u32), RECT)>)> = Mutex::new((0, Vec::new()));
+/// 「更多」按钮在屏幕上的位置；没有收起来的图标时为空
+pub static MORE: Mutex<Option<RECT>> = Mutex::new(None);
+/// 图标此刻在「更多」面板里的屏幕位置
+fn spot(k: (isize, u32)) -> Option<RECT> {
+    let (pop, r) = { let s = SPOTS.lock().unwrap(); (s.0, s.1.iter().find(|x| x.0 == k)?.1) };
+    let (h, mut w) = (HWND(pop as _), RECT::default());
+    unsafe { if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut w).is_err() { return None; } }
+    Some(RECT { left: w.left + r.left, top: w.top + r.top, right: w.left + r.right, bottom: w.top + r.bottom })
+}
+/// 应用问图标在哪：面板开着就答面板里的位置，其次是顶栏上的，收起来的答「更多」按钮
+fn place(spot: Option<RECT>, bar: RECT, more: Option<RECT>) -> Option<RECT> {
+    spot.or((bar.right > 0).then_some(bar)).or(more)
+}
+
+// ---------- 和 Explorer 对账 ----------
+// 第一位偶尔会被 Explorer 占走几十毫秒（有窗口关闭时），这期间应用登记的图标只有它收到；
+// 比我们先启动、又不理会「任务栏重建」的应用也只有它知道。它有哪些图标问不出来，
+// 但可以拿着 (窗口, 编号) 问它「这个图标在哪」，答得出就是有。编号从它记在注册表里的历史图标来。
+const WM_AUDIT: u32 = WM_APP + 11;
+static AUDIT_DUE: AtomicBool = AtomicBool::new(false);
+static AUDITING: AtomicBool = AtomicBool::new(false);
+/// 最早什么时候可以再对一次
+static AUDIT_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+/// 为补协议版本单独请过的进程：(pid, 启动时间)，每个只请一次
+static NUDGED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+/// Explorer 有、我们没有、已经请应用重新登记的图标，和请的时间
+#[allow(clippy::type_complexity)]
+static OWED: Mutex<Vec<((isize, u32, Option<GUID>), Instant)>> = Mutex::new(Vec::new());
+
+/// 过 ms 毫秒对一次账；已经约好的不重复约
+fn audit_soon(ms: u32) {
+    let o = own();
+    if o.0.is_null() || AUDIT_DUE.swap(true, Ordering::SeqCst) { return; }
+    unsafe { if PostMessageW(Some(o), WM_AUDIT, WPARAM(ms as usize), LPARAM(0)).is_err() { AUDIT_DUE.store(false, Ordering::SeqCst); } }
+}
+
+/// Explorer 在注册表里记的一个历史图标
+struct Past { name: Vec<u16>, exe: String, uid: Option<u32>, guid: Option<GUID>, tip: String }
+fn past_icons() -> Vec<Past> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::*;
+    let mut root = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), None, KEY_READ, &mut root) }.is_err() { return vec![]; }
+    let mut v = vec![];
+    for i in 0..2000 {
+        let mut name = [0u16; 64];
+        let mut n = name.len() as u32;
+        if unsafe { RegEnumKeyExW(root, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) }.is_err() { break; }
+        let k = PCWSTR(name.as_ptr());
+        let text = |val: PCWSTR| {
+            let mut b = [0u16; 520];
+            let mut c = size_of_val(&b) as u32;
+            unsafe { RegGetValueW(root, k, val, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut c)) }.is_ok().then(|| wstr(&b))
+        };
+        let Some(exe) = text(w!("ExecutablePath")).map(|e| e.to_lowercase()).filter(|e| !e.is_empty() && !e.ends_with("\\explorer.exe")) else { continue };
+        let (mut x, mut c) = (0u32, 4u32);
+        let uid = unsafe { RegGetValueW(root, k, w!("UID"), RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut c)) }.is_ok().then_some(x);
+        let guid = text(w!("IconGuid")).and_then(|g| { let g: Vec<u16> = g.encode_utf16().chain([0]).collect(); unsafe { windows::Win32::System::Com::CLSIDFromString(PCWSTR(g.as_ptr())) }.ok() });
+        if uid.is_none() && guid.is_none() { continue; }
+        v.push(Past { name: name.to_vec(), exe, uid, guid, tip: text(w!("InitialTooltip")).unwrap_or_default() });
+    }
+    unsafe { let _ = RegCloseKey(root); }
+    v
+}
+/// 图标当时的样子，PNG
+fn past_image(p: &Past) -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::*;
+    let path: Vec<u16> = "Control Panel\\NotifyIconSettings\\".encode_utf16().chain(p.name.iter().copied().take_while(|c| *c != 0)).chain([0]).collect();
+    let mut n = 0u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), w!("IconSnapshot"), RRF_RT_REG_BINARY, None, None, Some(&mut n)).ok().ok()?;
+        if n == 0 || n > 1 << 20 { return None; }
+        let mut b = vec![0u8; n as usize];
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), w!("IconSnapshot"), RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as _), Some(&mut n)).ok().ok()?;
+        b.truncate(n as usize);
+        Some(b)
+    }
+}
+/// Shell_NotifyIconGetRect 发给任务栏的那句话：问图标多大（问位置是 1）。有这个图标才答得出大小
+fn ask_size(hwnd: isize, uid: u32, guid: Option<GUID>) -> [u8; 40] {
+    let mut b = [0u8; 40];
+    let (hwnd, uid) = if guid.is_some() { (0, 0) } else { (hwnd as u32, uid) };
+    for (at, v) in [(0, 0x3475_3423u32), (4, 2), (8, 32), (16, hwnd), (20, uid)] { b[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
+    if let Some(g) = guid {
+        b[24..28].copy_from_slice(&g.data1.to_le_bytes());
+        b[28..30].copy_from_slice(&g.data2.to_le_bytes());
+        b[30..32].copy_from_slice(&g.data3.to_le_bytes());
+        b[32..40].copy_from_slice(&g.data4);
+    }
+    b
+}
+/// 问 Explorer 有没有这个图标；它没回应时返回 None。直接问它，不经过我们的托盘窗口：
+/// 一连串地问会让托盘线程顾不上别的，被占走的第一位迟迟夺不回来
+fn in_explorer(ex: HWND, hwnd: isize, uid: u32, guid: Option<GUID>) -> Option<bool> {
+    let b = ask_size(hwnd, uid, guid);
+    let c = COPYDATASTRUCT { dwData: 3, cbData: b.len() as u32, lpData: b.as_ptr() as _ };
+    let mut r = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(ex, WM_COPYDATA, WPARAM(0), LPARAM(&c as *const _ as isize), SMTO_ABORTIFHUNG, 300, Some(&mut r)) }.0 != 0;
+    ok.then_some(r != 0)
+}
+/// 只收消息的窗口：不少应用拿它来接托盘的点击，EnumWindows 列不出来
+fn message_windows() -> Vec<(u32, isize)> {
+    let (mut v, mut after) = (vec![], None);
+    for _ in 0..4000 {
+        let Ok(h) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), after, PCWSTR::null(), PCWSTR::null()) }) else { break };
+        if h.0.is_null() { break; }
+        v.push((crate::taskbar::pid_of(h), h.0 as isize));
+        after = Some(h);
+    }
+    v
+}
+/// 每个进程最多查这么多个窗口
+const PROBE: usize = 48;
+/// 历史图标里哪些是这个程序的
+fn past_of<'a>(past: &'a [Past], exe: &str) -> Vec<&'a Past> { let exe = exe.to_lowercase(); past.iter().filter(|p| same_exe(&p.exe, &exe)).collect() }
+/// 该怎么处置一个 Explorer 有、我们没有的图标：还没请过就请，请过一阵子还不来就照着补一个
+#[derive(PartialEq, Debug)]
+enum Owe { Ask, Wait, Adopt }
+fn owe(asked: Option<Duration>) -> Owe {
+    match asked { None => Owe::Ask, Some(t) if t < Duration::from_millis(1500) => Owe::Wait, _ => Owe::Adopt }
+}
+
+fn audit() {
+    let send = |h: isize| unsafe { let _ = SendNotifyMessageW(HWND(h as _), created(), WPARAM(0), LPARAM(0)); };
+    let mut again = false;
+    // 登记时正赶上被占位的：图标和回调都收到了，跟着的那句「协议版本」可能漏了，点右键就没反应或者菜单跑偏。
+    // 本来就不声明版本的应用也在这里面，多请一次没有坏处，但每个进程只请一次：有的应用一请就删了重加
+    let fresh: Vec<(isize, u32, u64)> = ICONS.lock().unwrap().iter()
+        .filter(|i| i.cbmsg != 0 && i.version < 3 && i.since.is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
+        .map(|i| (i.hwnd, i.seat.pid, i.seat.start)).collect();
+    for (h, pid, start) in fresh {
+        {
+            let mut n = NUDGED.lock().unwrap();
+            if n.contains(&(pid, start)) { continue; }
+            if n.len() > 256 { n.clear(); }
+            n.push((pid, start));
+        }
+        send(h);
+    }
+    let past = past_icons();
+    if let Some(ex) = crate::taskbar::explorer_tray().filter(|_| !past.is_empty()) {
+        // Explorer 没回应就不再问了，下次再对
+        let hung = std::cell::Cell::new(false);
+        let known = |h: isize, uid: u32, guid: Option<GUID>| ICONS.lock().unwrap().iter().any(|i| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == h && i.uid == uid });
+        OWED.lock().unwrap().retain(|(k, t)| t.elapsed() < Duration::from_secs(600) && !known(k.0, k.1, k.2));
+        let (me, shell) = (std::process::id(), crate::taskbar::pid_of(ex));
+        let mut groups: Vec<(u32, Vec<isize>)> = vec![];
+        for (p, h) in top_windows().into_iter().chain(message_windows()) {
+            if p == 0 || p == me || p == shell { continue; }
+            match groups.iter_mut().find(|x| x.0 == p) { Some(x) => x.1.push(h), None => groups.push((p, vec![h])) }
+        }
+        let mut com = false;
+        for (pid, wins) in groups {
+            let Some(exe) = crate::tasks::exe_of(pid) else { continue };
+            // 图标编号每次启动都变的程序，历史图标会攒下很多个；每个进程问到这么多次为止
+            let budget = std::cell::Cell::new(1024u32);
+            let in_explorer = |h: isize, uid: u32, g: Option<GUID>| !hung.get() && budget.get() > 0 && {
+                budget.set(budget.get() - 1);
+                in_explorer(ex, h, uid, g).unwrap_or_else(|| { hung.set(true); false })
+            };
+            for p in past_of(&past, &exe) {
+                // 按 GUID 登记的问不出是哪个窗口的，记在这个进程的第一个窗口上
+                let at = match p.guid {
+                    Some(g) => (!known(0, 0, Some(g)) && in_explorer(0, 0, Some(g))).then_some(wins[0]),
+                    None => { let uid = p.uid.unwrap_or(0); wins.iter().take(PROBE).copied().find(|&h| !known(h, uid, None) && in_explorer(h, uid, None)) }
+                };
+                let Some(h) = at else { continue };
+                let key = (if p.guid.is_some() { 0 } else { h }, p.uid.filter(|_| p.guid.is_none()).unwrap_or(0), p.guid);
+                let asked = OWED.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.elapsed());
+                match owe(asked) {
+                    Owe::Adopt => {
+                        if !com { com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) }.is_ok(); }
+                        adopt(h, pid, &exe, p);
+                    }
+                    w => {
+                        if w == Owe::Ask { OWED.lock().unwrap().push((key, Instant::now())); }
+                        // 同一个程序开了几份时，不知道是哪一份登记的，都请一遍
+                        if p.guid.is_some() { for &x in wins.iter().take(PROBE) { send(x); } } else { send(h); }
+                        again = true;
+                    }
+                }
+            }
+        }
+        if com { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
+    }
+    // 请过的等它们登记完再看一眼；没事就歇久一点，免得被占位很频繁时一直在查
+    *AUDIT_NEXT.lock().unwrap() = Some(Instant::now() + Duration::from_secs(if again { 2 } else { 10 }));
+    if again { audit_soon(2500); }
+}
+
+/// 应用请不动：照 Explorer 记下的样子补一个图标。画得出来，但不知道点击发给谁（见 bar.rs 的 tray_send）；
+/// 应用以后再来更新时会把缺的补上
+fn adopt(hwnd: isize, pid: u32, exe: &str, p: &Past) {
+    let px = past_image(p).and_then(|b| crate::tasks::image_bytes(&b, 32)).or_else(|| crate::tasks::shell_icon(exe, 32));
+    let Some(px) = px else { return };
+    let uid = p.uid.filter(|_| p.guid.is_none()).unwrap_or(0);
+    let x = Icon {
+        hwnd, uid, guid: p.guid, tip: p.tip.clone(), promoted: promoted(exe, uid), px: Some(px), rev: REV.fetch_add(1, Ordering::Relaxed),
+        exe: exe.to_string(), aumid: crate::tasks::process_aumid(pid).unwrap_or_default(), seat: Seat { pid, start: crate::tasks::start_of(pid), ..Default::default() }, ..Default::default()
+    };
+    {
+        let mut l = ICONS.lock().unwrap();
+        // 查的这会儿它自己来登记了
+        if l.iter().any(|i| match x.guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid }) { return; }
+        SEATED.store(true, Ordering::Relaxed);
+        sit(&mut l, x, &mut KEPT.lock().unwrap(), Instant::now());
+    }
+    tell_ui(crate::NOTE_TRAY);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -838,6 +1071,35 @@ mod tests {
         assert_eq!(msgs(1, Phase::Up, 4), [WM_RBUTTONUP, WM_CONTEXTMENU]);
         assert_eq!(msgs(0, Phase::Up, 4), [WM_LBUTTONUP, NIN_SELECT]);
         assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
+    }
+    #[test]
+    fn answers_where_the_icon_is() {
+        let r = |x: i32| RECT { left: x, top: 0, right: x + 30, bottom: 30 };
+        // 面板开着答面板里的；否则答顶栏上的；收起来的答「更多」按钮；都没有才去问 Explorer
+        assert_eq!(place(Some(r(5)), r(100), Some(r(200))), Some(r(5)));
+        assert_eq!(place(None, r(100), Some(r(200))), Some(r(100)));
+        assert_eq!(place(None, RECT::default(), Some(r(200))), Some(r(200)));
+        assert_eq!(place(None, RECT::default(), None), None);
+        // 面板窗口不在了，记着的位置不作数
+        *SPOTS.lock().unwrap() = (0, vec![((7, 1), r(5))]);
+        assert_eq!(spot((7, 1)), None);
+        SPOTS.lock().unwrap().1.clear();
+    }
+    #[test]
+    fn reconciles_with_explorer() {
+        // 没请过先请；刚请过等一等；请过一阵子还没来，照 Explorer 的补上
+        assert_eq!(owe(None), Owe::Ask);
+        assert_eq!(owe(Some(Duration::from_millis(300))), Owe::Wait);
+        assert_eq!(owe(Some(Duration::from_secs(3))), Owe::Adopt);
+        let p = |exe: &str, uid| Past { name: vec![], exe: exe.into(), uid, guid: None, tip: String::new() };
+        let past = [p("d:\\soft\\todesk\\todesk.exe", Some(0)), p("{6d809377-6af0-444b-8957-a3773f02200e}\\a\\b.exe", Some(3)), p("c:\\x\\b.exe", None)];
+        assert_eq!(past_of(&past, "D:\\soft\\ToDesk\\ToDesk.exe").len(), 1);
+        assert_eq!(past_of(&past, "C:\\Program Files\\a\\b.exe")[0].uid, Some(3));
+        assert!(past_of(&past, "C:\\other.exe").is_empty());
+        // 和系统自己发的一字不差（实机抓的）
+        let hex = |b: [u8; 40]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+        assert_eq!(hex(ask_size(0x12345678, 0xABCD, None)), "23347534020000002000000000000000785634 12CDAB000000000000000000000000000000000000".replace(' ', ""));
+        assert_eq!(hex(ask_size(9, 9, Some(GUID::from_u128(0x11111111_2222_3333_4444_555555555555)))), "2334753402000000200000000000000000000000000000001111111122223333 4444555555555555".replace(' ', ""));
     }
     #[test]
     fn icon_rect() {

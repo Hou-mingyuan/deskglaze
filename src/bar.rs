@@ -274,7 +274,7 @@ impl App {
         if self.full { return; }
         if !self.cfg.bar_on() {
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
-            if !self.away() { *tray::BAR.lock().unwrap() = None; }
+            if !self.away() { *tray::BAR.lock().unwrap() = None; *tray::MORE.lock().unwrap() = None; }
             self.bar.hits.clear();
             self.bar.eq = None;
             return;
@@ -529,6 +529,9 @@ impl App {
         g.ink.set(0);
         if !away {
             tray::set_rects(&tray);
+            // 收起来的图标，应用问位置时答这个按钮
+            let (l, t) = (self.screen.left, self.bar.surf.y);
+            *tray::MORE.lock().unwrap() = hits.iter().find(|h| h.1 == Hit::More).map(|(r, _)| RECT { left: l + (r.x * s) as i32, top: t + (r.y * s) as i32, right: l + ((r.x + r.w) * s) as i32, bottom: t + ((r.y + r.h) * s) as i32 });
             *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
         }
         self.bar.hits = hits;
@@ -747,9 +750,26 @@ impl App {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
-        // Windows 安全中心只在第一次登记时说明点击发给谁，之后只更新图案；我们启动得比它晚就无从得知，直接打开它
-        if i.cbmsg == 0 && i.exe.to_lowercase().ends_with("\\securityhealthsystray.exe") {
-            if btn < 2 && matches!(ph, tray::Phase::Up) { tasks::launch("windowsdefender:", ""); }
+        // 点托盘图标时，系统任务栏自己会成为前台窗口，随后主人点哪里前台都会变。不少应用的菜单（ToDesk 这类自绘、
+        // 不抢前台的弹窗）就靠「前台变了」来收起。顶栏点了不激活，前台还是原来那个应用，主人再点它时前台没变，菜单就一直挂着。
+        // 所以和任务栏一样先成为前台；面板里点的不用，面板本来就是前台
+        if !matches!(ph, tray::Phase::Up) && !cfg!(feature = "shot") {
+            unsafe {
+                if crate::taskbar::pid_of(GetForegroundWindow()) != std::process::id() { let _ = SetForegroundWindow(self.ctl); }
+            }
+        }
+        // 不知道点击发给谁：应用只在第一次登记时说明，我们启动得比它晚、请它重新登记又不理会，就无从得知。
+        // 左键改成直接打开它：有窗口就切过去，没有就再启动一次（这类常驻程序再启动多半是把自己的窗口叫出来）
+        if i.cbmsg == 0 {
+            if !matches!(ph, tray::Phase::Up) { return; }
+            if i.exe.to_lowercase().ends_with("\\securityhealthsystray.exe") {
+                if btn < 2 { tasks::launch("windowsdefender:", ""); }
+            } else if btn == 0 && !i.exe.is_empty() {
+                match self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(&i.exe)).map(|w| w.hwnd) {
+                    Some(h) => self.win_show(h),
+                    None => tasks::launch(&if i.aumid.contains('!') { format!("shell:AppsFolder\\{}", i.aumid) } else { i.exe.clone() }, ""),
+                }
+            }
             return;
         }
         tray::click(&i, btn, ph, p.x, p.y);
