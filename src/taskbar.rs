@@ -111,7 +111,8 @@ pub fn keep_hidden() {
     }
 }
 
-/// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作。
+/// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作，且只显示出来：
+/// 主程序可能刚还原过并删掉了记录，再改会关掉用户自己开的自动隐藏。
 pub fn restore(force: bool) {
     // 自检与正在用的那份同时运行，别去动它藏起来的任务栏
     if cfg!(feature = "shot") { return; }
@@ -124,7 +125,7 @@ pub fn restore(force: bool) {
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
-    abm(ABM_SETSTATE, main, saved.unwrap_or(0));
+    if let Some(st) = saved { abm(ABM_SETSTATE, main, st); }
     for b in bars() {
         unsafe { let _ = ShowWindow(b, SW_SHOWNA); }
     }

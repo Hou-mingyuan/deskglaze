@@ -56,7 +56,7 @@ fn field(s: &str) -> Option<Field> {
         "text" => (Ctl::Text, a.to_string()),
         _ => return None,
     };
-    Some(Field { key: key.into(), name: name.chars().take(20).collect(), ctl, def })
+    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def })
 }
 
 const MUSIC: [&str; 6] = ["{music}", "{title}", "{artist}", "{lyric}", "{progress}", "{played}"];
@@ -168,16 +168,22 @@ pub struct Plugin {
 }
 
 impl Plugin {
-    fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
+    fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin { Self::parse_in(crate::lang::code(), id, dir, src, sets) }
+    fn parse_in(code: &str, id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
         let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, feats: vec!["volume".into(), "power".into(), "hist".into()], dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
+        // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
+        let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
         for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 32 { p.fields.extend(field(v)); } }
+        // set.en 按键名替换同一项，没写的保持原样
+        for (_, v) in lines().filter(|l| l.0.strip_prefix("set.") == Some(code)) { if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } } }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
         let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
             (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
         for (k, v) in lines().filter(|l| l.0 != "set") {
+            let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
             let mut v = v.to_string();
             for (a, b) in &vals { if v.contains(a.as_str()) { v = v.replace(a.as_str(), b); } }
             let v = v.trim();
@@ -358,7 +364,7 @@ fn enqueue(t: Task, ui: isize) {
         let d = data_dir(&t.id);
         let _ = std::fs::create_dir_all(&d);
         // 动作和输入的文字放在环境变量里，不拼进命令行
-        let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
+        let r = exec_env(&t.cmd, &t.dir, t.secs, t.mb, &[("DESKGLAZE_LANG", crate::lang::code()), ("DESKGLAZE_ACTION", &t.act), ("DESKGLAZE_TEXT", &t.text), ("DESKGLAZE_DATA", &d.to_string_lossy())]);
         DONE.lock().unwrap().push((t.id, r));
         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); }
     }).is_ok();
@@ -377,13 +383,13 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
     env.push(0);
     let e = |what: &'static str| move |e: windows::core::Error| format!("{what}: {}", e.message());
     unsafe {
-        let job = Own(CreateJobObjectW(None, None).map_err(e("作业"))?);
+        let job = Own(CreateJobObjectW(None, None).map_err(e(t!("plugin.err.job")))?);
         let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
         lim.BasicLimitInformation.ActiveProcessLimit = 8;
         lim.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
         lim.JobMemoryLimit = (mb as usize) << 20;
-        SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &lim as *const _ as _, size_of_val(&lim) as u32).map_err(e("作业限制"))?;
+        SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &lim as *const _ as _, size_of_val(&lim) as u32).map_err(e(t!("plugin.err.limit")))?;
         // 最多用整机 CPU 的 25%（单位 1/10000）
         let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION { ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, ..Default::default() };
         rate.Anonymous.CpuRate = 2500;
@@ -391,7 +397,7 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
 
         let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
         let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-        CreatePipe(&mut r, &mut w, Some(&sa), OUT as u32).map_err(e("管道"))?;
+        CreatePipe(&mut r, &mut w, Some(&sa), OUT as u32).map_err(e(t!("plugin.err.pipe")))?;
         let (r, w) = (Own(r), Own(w));
         let _ = SetHandleInformation(r.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
 
@@ -400,7 +406,7 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
         let _ = InitializeProcThreadAttributeList(None, 2, None, &mut n);
         let mut buf = vec![0usize; n.div_ceil(size_of::<usize>())];
         let al = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr() as _);
-        InitializeProcThreadAttributeList(Some(al), 2, None, &mut n).map_err(e("属性"))?;
+        InitializeProcThreadAttributeList(Some(al), 2, None, &mut n).map_err(e(t!("plugin.err.attr")))?;
         let (hs, js) = ([w.0], [job.0]);
         let set = UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, Some(hs.as_ptr() as _), size_of_val(&hs), None, None)
             .and_then(|_| UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, Some(js.as_ptr() as _), size_of_val(&js), None, None));
@@ -415,14 +421,14 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
             &HSTRING::from(dir.as_os_str()), &si as *const _ as *const STARTUPINFOW, &mut pi));
         DeleteProcThreadAttributeList(al);
         drop(w);
-        made.map_err(e("无法启动"))?;
+        made.map_err(e(t!("plugin.err.start")))?;
         let (p, _t) = (Own(pi.hProcess), Own(pi.hThread));
         let late = WaitForSingleObject(p.0, secs * 1000) != WAIT_OBJECT_0;
         let mut code = 0u32;
         let _ = GetExitCodeProcess(p.0, &mut code);
         // 残留的子进程一并结束，管道随之关闭，下面的读取不会卡住
         let _ = TerminateJobObject(job.0, 1);
-        if late { return Err(format!("超过 {secs} 秒未完成（或输出超过 64 KB），已结束")); }
+        if late { return Err(t!("plugin.err.late", secs)); }
         let (mut out, mut b) = (vec![], [0u8; 4096]);
         while out.len() < OUT {
             let mut n = 0u32;
@@ -430,7 +436,7 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
             out.extend_from_slice(&b[..n as usize]);
         }
         let s = decode(&out);
-        if code != 0 { return Err(format!("退出码 {}：{}", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("没有输出").chars().take(80).collect::<String>())); }
+        if code != 0 { return Err(t!("plugin.err.exit", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(t!("plugin.err.silent")).chars().take(80).collect::<String>())); }
         Ok(s)
     }
 }
@@ -617,7 +623,7 @@ impl Host {
                     p.fails += 1;
                     p.err = e;
                     // 连续失败三次就停下，避免坏插件反复消耗资源
-                    if p.fails >= 3 { p.next = None; p.err = format!("已暂停：{}", p.err); }
+                    if p.fails >= 3 { p.next = None; p.err = t!("plugin.err.paused", p.err); }
                     crate::config::log(&format!("插件 {id}: {}", p.err));
                     if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
@@ -714,4 +720,15 @@ mod tests {
     }
     #[test]
     fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
+
+    #[test]
+    fn languages() {
+        let s = "name=网速\nname.en=Speed\ndesc=说明\nmenu=甲 | open=a\nmenu=乙 | open=b\nmenu.en=One | open=a\nset=n | 显示 | choice 甲:{down}; 乙:{up}\nset=k | 间隔 | slider 1 9 1 2 秒\nset.en=n | Show | choice A:{down}; B:{up}\ntext={@n}\ntext.fr=x\n";
+        let p = |c: &str| Plugin::parse_in(c, "a", PathBuf::new(), s.into(), &[("a".into(), "n".into(), "{up}".into())]);
+        let (z, e, f) = (p("zh"), p("en"), p("fr"));
+        assert_eq!((z.name.as_str(), z.base.len(), z.fields[0].name.as_str()), ("网速", 2, "显示"));
+        assert_eq!((e.name.as_str(), e.desc.as_str(), e.base.len(), e.base[0].text.as_str()), ("Speed", "说明", 1, "One"));
+        assert_eq!((e.fields.len(), e.fields[0].name.as_str(), e.fields[1].name.as_str()), (2, "Show", "间隔"));
+        assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "网速"));
+    }
 }

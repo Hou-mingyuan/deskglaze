@@ -31,7 +31,7 @@ pub fn local(app: &str, exe: &str) {
     let time = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
     let mut l = LOCAL.lock().unwrap();
     l.retain(|n| n.aumid != exe);
-    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: "有新消息".into(), body: "点击打开查看".into(), time });
+    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time });
     drop(l);
     send(Cmd::Sync);
 }
@@ -86,7 +86,7 @@ fn read(n: &UserNotification) -> Option<Note> {
     // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
     let mut t = t.into_iter();
-    let title = t.next().unwrap_or_else(|| "新通知".into());
+    let title = t.next().unwrap_or_else(|| t!("notify.untitled").into());
     let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
     Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
 }

@@ -188,7 +188,7 @@ impl App {
         let (x0, cw) = (M + 10.0, w - 20.0);
         let (fg, fg2) = (g.fg(), g.fg2());
         if v.is_empty() {
-            let (t, c) = if !q.err.is_empty() { (q.err.as_str(), rgba(0xFF9F0A, 1.0)) } else if q.waiting() { ("正在载入…", fg2) } else { ("这个插件没有返回面板内容", fg2) };
+            let (t, c) = if !q.err.is_empty() { (q.err.as_str(), rgba(0xFF9F0A, 1.0)) } else if q.waiting() { (t!("panel.loading"), fg2) } else { (t!("panel.empty"), fg2) };
             g.text(&q.name, R::new(x0 + 6.0, M + 10.0, cw - 12.0, 22.0), 14.0, true, Al::L, fg);
             let l = wrap(g, t, 12.0, cw - 12.0, 4);
             for (i, t) in l.iter().enumerate() { g.text(t, R::new(x0 + 6.0, M + 36.0 + i as f32 * 18.0, cw - 8.0, 18.0), 12.0, false, Al::L, c); }

@@ -149,9 +149,9 @@ fn folder_menu(dir: &str) -> Vec<crate::popup::Mi> {
         let short: String = if name.chars().count() > 34 { name.chars().take(33).chain(['…']).collect() } else { name };
         popup::mi(&short, Act::Launch(p.to_string_lossy().into(), String::new())).hint(if file { "" } else { "›" })
     }).collect();
-    if n == 0 { o.push(popup::mi("文件夹是空的", Act::None)); }
+    if n == 0 { o.push(popup::mi(t!("dock.folder.empty"), Act::None)); }
     o.push(popup::sep());
-    o.push(popup::mi(&if n > 16 { format!("打开文件夹（还有 {} 项）", n - 16) } else { "打开文件夹".into() }, Act::Launch(dir.into(), String::new())));
+    o.push(popup::mi(&if n > 16 { t!("dock.folder.more", n - 16) } else { t!("dock.folder.open").into() }, Act::Launch(dir.into(), String::new())));
     o
 }
 
@@ -181,7 +181,7 @@ impl App {
         old.append(&mut self.dock.others);
         let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new() };
         let mut v = vec![];
-        if self.cfg.apps_button { v.push(mk(K::Apps, "应用程序", "#apps")); }
+        if self.cfg.apps_button { v.push(mk(K::Apps, t!("dock.apps"), "#apps")); }
         for p in &self.cfg.pins {
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target).map(|i| i.key.clone()).unwrap_or_else(|| tasks::target_key(&p.target));
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
@@ -207,13 +207,13 @@ impl App {
         if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
-        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
+        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
         let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
             self.dock.bin_full = tasks::bin_cached();
-            v.push(mk(K::Bin, "回收站", "#bin"));
+            v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
         // 单独设过图标的；其次是图标文件夹里同名的图片
         for i in v.iter_mut().filter(|i| i.k == K::App && i.icon.is_empty()) {
@@ -412,7 +412,7 @@ impl App {
             }
             // 名称气泡
             let tip = match drag.as_ref().filter(|d| d.on) {
-                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned).map(|i| (i, "移除".to_string())),
+                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned).map(|i| (i, t!("dock.remove").to_string())),
                 Some(_) => None,
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };

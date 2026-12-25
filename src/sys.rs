@@ -241,11 +241,11 @@ impl Battery {
     pub fn note(&self) -> String {
         let t = self.left.map(crate::monitor::span);
         match (self.ac, self.charging, t) {
-            (true, true, Some(t)) => format!("正在充电，约 {t}后充满"),
-            (true, true, None) => "正在充电".into(),
-            (true, false, _) => if self.pct >= 95 { "已充满，正在使用电源".into() } else { "已接通电源，未在充电".into() },
-            (false, _, Some(t)) => format!("预计还可使用 {t}"),
-            _ => "正在使用电池".into(),
+            (true, true, Some(t)) => t!("battery.charging.left", t),
+            (true, true, None) => t!("battery.charging").into(),
+            (true, false, _) => if self.pct >= 95 { t!("battery.full").into() } else { t!("battery.idle").into() },
+            (false, _, Some(t)) => t!("battery.left", t),
+            _ => t!("battery.using").into(),
         }
     }
 }

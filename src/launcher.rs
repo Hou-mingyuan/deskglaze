@@ -11,12 +11,13 @@ use std::sync::Mutex;
 use windows::core::PWSTR;
 
 pub const PREFIX: &str = "shell:AppsFolder\\";
-pub const KINDS: [&str; 9] = ["AI 助手", "社交沟通", "办公效率", "上网与远程", "开发工具", "影音图像", "游戏", "系统工具", "其他"];
+use crate::lang::tr;
+pub const KINDS: [&str; 9] = ["kind.ai", "kind.social", "kind.office", "kind.web", "kind.dev", "kind.media", "kind.games", "kind.system", "kind.other"];
 /// 面板样式，与 apps_view 对应
-pub const VIEWS: [&str; 7] = ["网格", "列表", "全屏", "开始菜单", "分栏", "紧凑列表", "聚焦搜索"];
+pub const VIEWS: [&str; 7] = ["view.grid", "view.list", "view.full", "view.start", "view.columns", "view.compact", "view.search"];
 const TINT: [u32; 9] = [0x7A5AF8, 0x30B94D, 0x0A84FF, 0x32ADE6, 0x5E5CE6, 0xFF375F, 0xFF9F0A, 0x8E8E93, 0x64748B];
 const SIGN: [u32; 9] = [0xE99A, 0xE8BD, 0xE8A5, 0xE774, 0xE943, 0xE8B2, 0xE7FC, 0xE90F, 0xECAA];
-const TABS: [&str; 4] = ["常用", "全部", "字母", "类型"];
+const TABS: [&str; 4] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind"];
 const DAY: u64 = 864_000_000_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,8 +87,8 @@ const RULES: [(u8, &[&str]); 11] = [
     (1, &["微信", "weixin", "wechat", "钉钉", "dingtalk", "飞书", "feishu", "lark", "teams", "slack", "discord", "telegram", "whatsapp", "skype", "zoom", "会议", "bizconf", "邮箱", "mail", "outlook", "手机连接", "qq", "tim"]),
     (4, &["visual studio", "vs 20", "vs code", "code", "cursor", "trae", "windsurf", "intellij", "idea", "pycharm", "webstorm", "goland", "clion", "rider", "phpstorm", "datagrip", "android studio", "antigravity", "git", "docker", "python", "anaconda", "node", "nvm", "navicat", "dbeaver", "mysql", "redis", "mongodb", "postman", "apifox", "mqttx", "终端", "terminal", "finalshell", "xshell", "xftp", "putty", "puttygen", "pageant", "psftp", "windterm", "hbuilder", "wsl", "sdk", "dev home", "developer", "debug", "java", "jumpserver", "notepad--", "notepad++", "sublime", "windows app cert", "堡垒机", "微信开发者"]),
     (3, &["chrome", "edge", "firefox", "夸克", "quark", "vpn", "openvpn", "easyconnect", "atrust", "todesk", "远程", "remote", "网盘", "迅雷", "thunder", "下载", "clash", "v2ray", "anydesk", "向日葵", "teamviewer", "连连控", "asklink", "云电脑", "猫猫云", "快速助手"]),
-    (2, &["word", "excel", "powerpoint", "access", "onenote", "office", "wps", "pdf", "acrobat", "notion", "obsidian", "to do", "todo", "便笺", "sticky", "日历", "calendar", "记事本", "onedrive", "power automate", "印象笔记", "有道", "滴答"]),
-    (7, &["设置", "控制", "bandizip", "7-zip", "winrar", "crystaldisk", "清理", "备份", "amd", "nvidia", "intel", "windhawk", "资源管理器", "everything", "计算器", "时钟", "驱动", "安全中心", "运行"]),
+    (2, &["word", "excel", "powerpoint", "access", "onenote", "office", "wps", "pdf", "acrobat", "notion", "obsidian", "to do", "todo", "便笺", "sticky", "日历", "calendar", "记事本", "notepad", "onedrive", "power automate", "印象笔记", "有道", "滴答"]),
+    (7, &["设置", "控制", "settings", "control panel", "file explorer", "calculator", "clock", "task manager", "windows security", "bandizip", "7-zip", "winrar", "crystaldisk", "清理", "备份", "amd", "nvidia", "intel", "windhawk", "资源管理器", "everything", "计算器", "时钟", "驱动", "安全中心", "运行"]),
     (8, &[]),
 ];
 
@@ -214,7 +215,7 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
             // 越久没用，次数的分量越轻
             let score = |u: (u32, u64)| u.0 as f64 / (1.0 + now.saturating_sub(u.1) as f64 / (7 * DAY) as f64);
             v.sort_by(|a, b| score(b.1).total_cmp(&score(a.1)));
-            vec![("最近使用".into(), recent), ("经常使用".into(), v.iter().take(21).map(|x| x.0).collect())]
+            vec![(t!("apps.recent").into(), recent), (t!("apps.often").into(), v.iter().take(21).map(|x| x.0).collect())]
         }
         2 => {
             let mut m: std::collections::BTreeMap<char, Vec<usize>> = Default::default();
@@ -225,7 +226,7 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
         3 => {
             let mut m = vec![vec![]; KINDS.len()];
             for k in list { m[c.kind_of(&all[k].target).unwrap_or(all[k].kind).min(KINDS.len() as u8 - 1) as usize].push(k); }
-            m.into_iter().enumerate().map(|(i, v)| (KINDS[i].to_string(), v)).collect()
+            m.into_iter().enumerate().map(|(i, v)| (tr(KINDS[i]).to_string(), v)).collect()
         }
         _ => vec![(String::new(), list)],
     };
@@ -408,7 +409,7 @@ impl App {
         let mut q = &p.query[..];
         while g.width(q, f, false) > s.w - lead - 40.0 { let mut c = q.chars(); c.next(); q = c.as_str(); }
         let cx = s.x + lead + if q.is_empty() { 0.0 } else { g.width(q, f, false) + 1.0 };
-        if q.is_empty() { g.text("搜索应用，支持拼音", R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
+        if q.is_empty() { g.text(t!("apps.search"), R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
         else {
             g.text(q, R::new(s.x + lead, s.y, s.w - lead - 30.0, s.h), f, false, Al::L, g.fg());
             let b = R::new(s.x + s.w - 30.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
@@ -434,7 +435,7 @@ impl App {
         g.glyph(0xE77B, R::new(r.x + 20.0, c - 14.0, 28.0, 28.0), 13.0, rgba(0xFFFFFF, 1.0));
         g.text(&std::env::var("USERNAME").unwrap_or_default(), R::new(r.x + 58.0, r.y, r.w - 240.0, r.h), 12.5, false, Al::L, g.fg());
         let ask = |t: &str, a| Act::Confirm(t.into(), Box::new(a));
-        for (i, (ic, a)) in [(0xE7E8, ask("确定要关机吗？", Act::Shut("/s"))), (0xE777, ask("确定要重新启动吗？", Act::Shut("/r"))), (0xE72E, Act::Lock), (0xE713, Act::Settings)].into_iter().enumerate() {
+        for (i, (ic, a)) in [(0xE7E8, ask(t!("ask.shutdown"), Act::Shut("/s"))), (0xE777, ask(t!("ask.restart"), Act::Shut("/r"))), (0xE72E, Act::Lock), (0xE713, Act::Settings)].into_iter().enumerate() {
             let b = R::new(r.x + r.w - 48.0 - i as f32 * 38.0, c - 16.0, 32.0, 32.0);
             if b.has(p.mouse.0, p.mouse.1) { g.fill(b, 16.0, g.hover()); }
             g.glyph(ic, b, 14.0, g.fg());
@@ -463,12 +464,12 @@ impl App {
         if ids.is_empty() && p.query.is_empty() { return (w, 58.0, 0.0); }
         g.fill(R::new(M, M + 58.0, w, 0.8), 0.0, g.line());
         let mut y = M + 66.0;
-        if ids.is_empty() { g.text("没有找到应用", R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
+        if ids.is_empty() { g.text(t!("apps.none"), R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(M + 8.0, y, w - 16.0, 46.0);
             let a = &all[*k];
             self.app_cell(g, hits, a, r, true, 32.0, r.has(p.mouse.0, p.mouse.1) || (i == 0 && !p.query.is_empty()), (0.0, 9999.0));
-            g.text(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize], R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());
+            g.text(tr(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize]), R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());
             y += 46.0;
         }
         (w, y + 8.0 - M, 0.0)
@@ -510,17 +511,17 @@ impl App {
         };
         if !p.query.is_empty() {
             let v = sections(&all, &p.query, 1, &self.cfg, &self.used, now());
-            title(&mut y, if v.is_empty() { "没有找到应用" } else { "搜索结果" }, None, hits);
+            title(&mut y, if v.is_empty() { t!("apps.none") } else { t!("apps.results") }, None, hits);
             for s in &v { list(&s.1, &mut y, 2, true, 46.0, true, hits); }
         } else if p.tab == 1 {
-            title(&mut y, "全部应用", Some(("‹ 返回", 0)), hits);
+            title(&mut y, t!("apps.all"), Some((t!("apps.back"), 0)), hits);
             for (t, ids) in sections(&all, "", 2, &self.cfg, &self.used, now()) {
                 g.text(&t, R::new(x0 + 12.0, y, 100.0, 26.0), 12.5, true, Al::L, g.fg2());
                 y += 26.0;
                 list(&ids, &mut y, 2, true, 42.0, false, hits);
             }
         } else {
-            title(&mut y, "已固定", Some(("全部应用 ›", 1)), hits);
+            title(&mut y, t!("apps.pinned"), Some((t!("apps.all.go"), 1)), hits);
             // Dock 上固定的应用，直接用 Dock 已加载的图标
             let pins: Vec<_> = self.dock.items.iter().filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
             let cw = iw / 6.0;
@@ -535,7 +536,7 @@ impl App {
                 hits.push((vis, if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) }));
             }
             y += pins.len().div_ceil(6) as f32 * 88.0;
-            if pins.is_empty() { g.text("在应用上点右键，选「在 Dock 中保留」", R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+            if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             y += 8.0;
             let v = sections(&all, "", 0, &self.cfg, &self.used, now());
             for (s, n) in v.iter().zip([6, 8]) {
@@ -559,9 +560,9 @@ impl App {
         // 分类：常用、全部、各类型
         let mut cats: Vec<(String, u32, u32, Vec<usize>)> = vec![];
         let freq = sections(&all, "", 0, &self.cfg, &self.used, now());
-        if let Some(s) = freq.last() { cats.push(("常用".into(), 0xE735, 0xFF9F0A, s.1.clone())); }
-        cats.extend(sections(&all, "", 1, &self.cfg, &self.used, now()).into_iter().map(|s| ("全部".to_string(), 0xE71D, 0x8E8E93, s.1)));
-        for (t, ids) in sections(&all, "", 3, &self.cfg, &self.used, now()) { let k = KINDS.iter().position(|x| *x == t).unwrap_or(8); cats.push((t, SIGN[k], TINT[k], ids)); }
+        if let Some(s) = freq.last() { cats.push((t!("apps.tab.often").into(), 0xE735, 0xFF9F0A, s.1.clone())); }
+        cats.extend(sections(&all, "", 1, &self.cfg, &self.used, now()).into_iter().map(|s| (t!("apps.tab.all").to_string(), 0xE71D, 0x8E8E93, s.1)));
+        for (t, ids) in sections(&all, "", 3, &self.cfg, &self.used, now()) { let k = KINDS.iter().position(|x| tr(x) == t).unwrap_or(8); cats.push((t, SIGN[k], TINT[k], ids)); }
         let sel = p.tab.min(cats.len().saturating_sub(1));
         let foot = R::new(M, M + h - 52.0, w, 52.0);
         for (i, c) in cats.iter().enumerate() {
@@ -585,7 +586,7 @@ impl App {
         let (top, bot) = (M + 58.0, foot.y - 4.0);
         let found: Vec<usize> = if p.query.is_empty() { vec![] } else { sections(&all, &p.query, 1, &self.cfg, &self.used, now()).into_iter().flat_map(|s| s.1).collect() };
         let ids = if p.query.is_empty() { cats.get(sel).map(|c| &c.3[..]).unwrap_or(&[]) } else { &found };
-        if ids.is_empty() { g.text(if all.is_empty() { "正在载入…" } else { "没有找到应用" }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
+        if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
         g.clip(Some(R::new(M, top, w, bot - top)));
@@ -624,7 +625,7 @@ impl App {
         self.app_switch(g, p, hits, R::new(s.x + s.w + 8.0, y0, 34.0, 34.0));
 
         g.fill(t, 15.0, g.track());
-        for (i, n) in TABS.into_iter().enumerate() {
+        for (i, n) in TABS.map(tr).into_iter().enumerate() {
             let r = R::new(t.x + i as f32 * tw / 4.0, t.y, tw / 4.0, 30.0);
             let on = p.query.is_empty() && c.apps_tab == i as u8;
             if on { g.knob(r.inset(2.0)); } else if r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
@@ -637,7 +638,7 @@ impl App {
         let all = APPS.lock().unwrap();
         let v = self.shelves(&all, &p.query);
         if v.is_empty() {
-            let m = if all.is_empty() { "正在载入…" } else if !p.query.is_empty() { "没有找到应用" } else if c.apps_tab == 0 { "还没有使用记录" } else { "没有应用" };
+            let m = if all.is_empty() { t!("apps.loading") } else if !p.query.is_empty() { t!("apps.none") } else if c.apps_tab == 0 { t!("apps.unused") } else { t!("apps.empty") };
             g.text(m, R::new(M, top, w, 100.0), 13.0, false, Al::C, g.fg2());
         }
         // 字母分类时右侧留出索引条

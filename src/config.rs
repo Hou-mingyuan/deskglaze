@@ -16,20 +16,20 @@ pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
 pub const MODS: [(&str, &str); 13] = [
-    ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
-    ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
-    ("start", "开始按钮"), ("tasks", "任务图标"), ("user", "当前用户"),
+    ("logo", "mod.logo"), ("app", "mod.app"), ("menu", "mod.menu"), ("plugins", "mod.plugins"), ("tray", "mod.tray"),
+    ("desks", "mod.desks"), ("ime", "mod.ime"), ("status", "mod.status"), ("notif", "mod.notif"), ("clock", "mod.clock"),
+    ("start", "mod.start"), ("tasks", "mod.tasks"), ("user", "mod.user"),
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
 pub const CTLS: [(&str, &str, u32, u8); 30] = [
-    ("wifi", "无线局域网", 0xE701, 0), ("bt", "蓝牙", 0xE702, 0), ("dark", "深色模式", 0xE708, 0), ("net", "网络列表", 0xE968, 0),
-    ("dnd", "勿扰", 0xE7ED, 0), ("hide", "自动隐藏 Dock", 0xE90E, 0), ("genie", "窗口动画", 0xE81E, 0), ("lens", "真·液态玻璃", 0xEB42, 0),
-    ("media", "正在播放", 0xE8D6, 1), ("bright", "显示器亮度", 0xE706, 1), ("sound", "声音与输出设备", 0xE767, 1), ("stats", "处理器与内存", 0xE9D9, 1),
-    ("shot", "截屏", 0xE7C5, 2), ("cast", "投屏", 0xEBC6, 2), ("night", "夜览", 0xF08C, 2), ("power", "电源", 0xE945, 2), ("sys", "系统设置", 0xE713, 2),
-    ("lock", "锁屏", 0xE72E, 2), ("sleep", "睡眠", 0xE708, 2), ("record", "录屏", 0xE714, 2), ("clip", "剪贴板", 0xE77F, 2), ("calc", "计算器", 0xE8EF, 2),
-    ("task", "任务管理", 0xE9F5, 2), ("desk", "显示桌面", 0xE7F4, 2), ("term", "终端", 0xE756, 2), ("files", "文件", 0xE8B7, 2), ("emoji", "表情", 0xE76E, 2), ("shut", "关机", 0xE7E8, 2),
-    ("battery", "电池", 0xE83F, 1), ("monitor", "资源监视", 0xE9D9, 2),
+    ("wifi", "ctl.wifi", 0xE701, 0), ("bt", "ctl.bt", 0xE702, 0), ("dark", "ctl.dark", 0xE708, 0), ("net", "ctl.net", 0xE968, 0),
+    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0), ("lens", "ctl.lens", 0xEB42, 0),
+    ("media", "ctl.media", 0xE8D6, 1), ("bright", "ctl.bright", 0xE706, 1), ("sound", "ctl.sound", 0xE767, 1), ("stats", "ctl.stats", 0xE9D9, 1),
+    ("shot", "ctl.shot", 0xE7C5, 2), ("cast", "ctl.cast", 0xEBC6, 2), ("night", "ctl.night", 0xF08C, 2), ("power", "ctl.power", 0xE945, 2), ("sys", "ctl.sys", 0xE713, 2),
+    ("lock", "ctl.lock", 0xE72E, 2), ("sleep", "ctl.sleep", 0xE708, 2), ("record", "ctl.record", 0xE714, 2), ("clip", "ctl.clip", 0xE77F, 2), ("calc", "ctl.calc", 0xE8EF, 2),
+    ("task", "ctl.task", 0xE9F5, 2), ("desk", "ctl.desk", 0xE7F4, 2), ("term", "ctl.term", 0xE756, 2), ("files", "ctl.files", 0xE8B7, 2), ("emoji", "ctl.emoji", 0xE76E, 2), ("shut", "ctl.shut", 0xE7E8, 2),
+    ("battery", "ctl.battery", 0xE83F, 1), ("monitor", "ctl.monitor", 0xE9D9, 2),
 ];
 const CONTROL: &str = "wifi,bt,dark,net,battery,media,bright,sound,stats,shot,cast,night,power,sys";
 fn ctls(v: &str) -> Vec<u8> {
@@ -87,7 +87,7 @@ opts! {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
-        palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
+        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
     }
 }
@@ -96,7 +96,7 @@ opts! {
 pub struct Pal { pub name: &'static str, pub dark: (u32, u32), pub light: (u32, u32), pub accent: u32 }
 const fn pal(name: &'static str, dark: (u32, u32), light: (u32, u32), accent: u32) -> Pal { Pal { name, dark, light, accent } }
 pub const PALS: [Pal; 12] = [
-    pal("默认", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
+    pal("pal.default", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
     pal("Nord", (0x2E3440, 0xECEFF4), (0xECEFF4, 0x2E3440), 0x5E81AC),
     pal("Catppuccin", (0x1E1E2E, 0xCDD6F4), (0xEFF1F5, 0x4C4F69), 0x8839EF),
     pal("Dracula", (0x282A36, 0xF8F8F2), (0xF8F8F2, 0x282A36), 0xBD93F9),
@@ -106,8 +106,8 @@ pub const PALS: [Pal; 12] = [
     pal("Everforest", (0x2D353B, 0xD3C6AA), (0xFDF6E3, 0x5C6A72), 0x8DA101),
     pal("Solarized", (0x002B36, 0xEEE8D5), (0xFDF6E3, 0x586E75), 0x268BD2),
     pal("One Dark", (0x282C34, 0xD7DAE0), (0xFAFAFA, 0x383A42), 0x4078F2),
-    pal("樱花", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
-    pal("午夜", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
+    pal("pal.sakura", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
+    pal("pal.midnight", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
 ];
 
 impl Opts {
@@ -200,14 +200,14 @@ pub fn log(s: &str) {
     }
 }
 
-const CLOCK: &str = "M月d日 ddd  HH:mm";
+
 
 pub fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
-            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
+            o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
             hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
         }
     }
@@ -215,7 +215,22 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        match std::fs::read_to_string(dir().join("config.ini")) { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+        // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
+        let s = std::fs::read_to_string(dir().join("config.ini"));
+        crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
+        match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+    }
+    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
+    /// 只取语言设置，给用完就退出的子进程用
+    pub fn pick_lang() -> u8 { std::fs::read_to_string(dir().join("config.ini")).map_or(0, |s| Self::lang_in(&s)) }
+    /// 时间格式若是别的语言的预设，换成当前语言对应的那个
+    pub fn localize(&mut self) {
+        let base = self.clock.replace(":ss", "").replace(" {lunar}", "");
+        let Some(f) = crate::lang::clock(&base) else { return };
+        let (s, l) = (self.secs(), self.clock_lunar());
+        self.clock = f.into();
+        self.set_secs(s);
+        self.set_clock_lunar(l);
     }
 
     pub fn parse(s: &str) -> Self {
@@ -280,6 +295,7 @@ impl Config {
             }
         }
         if secs && !clock { c.set_secs(true); }
+        c.localize();
         if solid && !styled { c.style = SOLID; c.alpha = 0.96; }
         // 同一模块只留第一次出现
         let mut seen = [false; MODS.len()];
@@ -411,7 +427,7 @@ impl Config {
     }
 }
 
-/// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午) {lunar}(农历)，其余字符原样输出
+/// yyyy yy MMM(月份名) MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午) {lunar}(农历)，其余字符原样输出
 pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
     let mut o = String::new();
     let mut it = f.chars().peekable();
@@ -421,10 +437,11 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
         while it.peek() == Some(&c) && n < 4 { it.next(); n += 1; }
         let h12 = (t.wHour + 11) % 12 + 1;
         let v = match c {
-            'y' if n >= 4 => t.wYear, 'y' => t.wYear % 100, 'M' => t.wMonth, 'H' => t.wHour, 'h' => h12, 'm' => t.wMinute, 's' => t.wSecond,
-            'd' if n >= 3 => { o += crate::bar::WEEK[t.wDayOfWeek as usize % 7]; continue; }
-            'd' => t.wDay,
-            _ => { o += if t.wHour < 12 { "上午" } else { "下午" }; continue; }
+            'y' if n >= 4 => t.wYear, 'y' => t.wYear % 100, 'H' => t.wHour, 'h' => h12, 'm' => t.wMinute, 's' => t.wSecond,
+            'M' if n >= 3 => { o += crate::lang::tr(crate::center::MONTHS[(t.wMonth as usize + 11) % 12]); continue; }
+            'd' if n >= 3 => { o += crate::lang::tr(crate::bar::WEEK[t.wDayOfWeek as usize % 7]); continue; }
+            'M' => t.wMonth, 'd' => t.wDay,
+            _ => { o += if t.wHour < 12 { t!("time.am") } else { t!("time.pm") }; continue; }
         };
         if n >= 2 { o += &format!("{v:02}"); } else { o += &v.to_string(); }
     }
@@ -469,13 +486,13 @@ mod tests {
         c.set_secs(true);
         assert!(c.secs());
         c.set_secs(false);
-        assert_eq!(c.clock, CLOCK);
+        assert_eq!(c.clock, t!("clock.1"));
         c.set_clock_lunar(true);
         c.set_secs(true);
         assert_eq!(c.clock, "M月d日 ddd {lunar}  HH:mm:ss");
         c.set_secs(false);
         c.set_clock_lunar(false);
-        assert_eq!(c.clock, CLOCK);
+        assert_eq!(c.clock, t!("clock.1"));
     }
     #[test]
     fn plugin_order() {

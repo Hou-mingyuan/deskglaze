@@ -138,9 +138,9 @@ impl Popup {
 pub fn edit_menu() -> Vec<Mi> {
     let c = |t: &str, k: VIRTUAL_KEY, h: &str| mi(t, Act::Keys(vec![VK_CONTROL, k])).hint(h);
     vec![
-        c("撤销", VK_Z, "Ctrl+Z"), c("重做", VK_Y, "Ctrl+Y"), sep(), c("剪切", VK_X, "Ctrl+X"), c("拷贝", VK_C, "Ctrl+C"), c("粘贴", VK_V, "Ctrl+V"),
-        c("全选", VK_A, "Ctrl+A"), sep(), c("查找", VK_F, "Ctrl+F"), mi("剪贴板历史", Act::Keys(vec![VK_LWIN, VK_V])).hint("Win+V"),
-        mi("表情与符号", Act::Keys(vec![VK_LWIN, VK_OEM_PERIOD])).hint("Win+."),
+        c(t!("menu.undo"), VK_Z, "Ctrl+Z"), c(t!("menu.redo"), VK_Y, "Ctrl+Y"), sep(), c(t!("menu.cut"), VK_X, "Ctrl+X"), c(t!("menu.copy"), VK_C, "Ctrl+C"), c(t!("menu.paste"), VK_V, "Ctrl+V"),
+        c(t!("menu.select_all"), VK_A, "Ctrl+A"), sep(), c(t!("menu.find"), VK_F, "Ctrl+F"), mi(t!("menu.clipboard"), Act::Keys(vec![VK_LWIN, VK_V])).hint("Win+V"),
+        mi(t!("menu.emoji"), Act::Keys(vec![VK_LWIN, VK_OEM_PERIOD])).hint("Win+."),
     ]
 }
 
@@ -150,28 +150,28 @@ fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().t
 impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         vec![
-            mi("关于本机", l("ms-settings:about")), sep(), mi("系统设置…", l("ms-settings:")), mi("应用商店…", l("ms-windows-store:")), mi("DeskGlaze 设置…", Act::Settings), sep(),
-            mi("任务管理器", l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi("运行…", Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi("终端", l("wt.exe")), sep(),
-            mi("睡眠", Act::Sleep), mi("重新启动…", Act::Confirm("确定要重新启动吗？".into(), Box::new(Act::Shut("/r")))), mi("关机…", Act::Confirm("确定要关机吗？".into(), Box::new(Act::Shut("/s")))), sep(),
-            mi("锁定屏幕", Act::Lock).hint("Win+L"), mi("注销…", Act::Confirm("确定要注销吗？".into(), Box::new(Act::Shut("/l")))), sep(),
-            mi("退出并恢复系统任务栏", Act::Quit),
+            mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
+            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l("wt.exe")), sep(),
+            mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
+            mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
+            mi(t!("menu.quit"), Act::Quit),
         ]
     }
     pub fn user_menu(&self) -> Vec<Mi> {
         vec![
-            head(&crate::user::get().0), mi("账户设置…", l("ms-settings:yourinfo")), mi("登录选项…", l("ms-settings:signinoptions")), sep(),
-            mi("锁定屏幕", Act::Lock).hint("Win+L"), mi("睡眠", Act::Sleep), mi("注销…", Act::Confirm("确定要注销吗？".into(), Box::new(Act::Shut("/l")))), sep(),
-            mi("重新启动…", Act::Confirm("确定要重新启动吗？".into(), Box::new(Act::Shut("/r")))), mi("关机…", Act::Confirm("确定要关机吗？".into(), Box::new(Act::Shut("/s")))),
+            head(&crate::user::get().0), mi(t!("menu.account"), l("ms-settings:yourinfo")), mi(t!("menu.signin"), l("ms-settings:signinoptions")), sep(),
+            mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
+            mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))),
         ]
     }
     pub fn app_menu(&self) -> Vec<Mi> {
-        let Some(w) = self.active() else { return vec![mi("打开资源管理器", l("explorer.exe")), mi("显示设置", l("ms-settings:display")), mi("个性化", l("ms-settings:personalization"))] };
+        let Some(w) = self.active() else { return vec![mi(t!("menu.explorer"), l("explorer.exe")), mi(t!("menu.display"), l("ms-settings:display")), mi(t!("menu.personalize"), l("ms-settings:personalization"))] };
         let mine: Vec<isize> = self.wins.iter().filter(|x| x.key == w.key).map(|x| x.hwnd).collect();
         let others: Vec<isize> = self.wins.iter().filter(|x| x.key != w.key).map(|x| x.hwnd).collect();
         let n = self.name_of(w);
-        let mut v = vec![mi("新建窗口", l(&self.launch_target(w)))];
-        if !w.exe.is_empty() && !w.aumid.contains('!') { v.push(mi("在资源管理器中显示", Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", w.exe)))); }
-        v.extend([sep(), mi(&format!("隐藏 {}", shorten(&n, 20)), Act::MinAll(mine.clone())), mi("隐藏其他", Act::MinAll(others)), sep(), mi(&format!("退出 {}", shorten(&n, 20)), Act::CloseAll(mine)).hint("Alt+F4")]);
+        let mut v = vec![mi(t!("menu.window.new"), l(&self.launch_target(w)))];
+        if !w.exe.is_empty() && !w.aumid.contains('!') { v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", w.exe)))); }
+        v.extend([sep(), mi(&t!("menu.hide.app", shorten(&n, 20)), Act::MinAll(mine.clone())), mi(t!("menu.hide.others"), Act::MinAll(others)), sep(), mi(&t!("menu.quit.app", shorten(&n, 20)), Act::CloseAll(mine)).hint("Alt+F4")]);
         v
     }
     fn launch_target(&self, w: &tasks::Win) -> String { self.dock.items.iter().find(|i| i.key == w.key).map(|i| i.target.clone()).unwrap_or(w.exe.clone()) }
@@ -179,9 +179,9 @@ impl App {
     pub fn window_menu(&self) -> Vec<Mi> {
         let f = self.front();
         let mut v = vec![
-            mi("最小化", Act::Min(f)), mi("缩放", Act::Zoom(f)), sep(), mi("移到左半屏", Act::Keys(vec![VK_LWIN, VK_LEFT])).hint("Win+←"), mi("移到右半屏", Act::Keys(vec![VK_LWIN, VK_RIGHT])).hint("Win+→"),
-            mi("窗口布局…", Act::Keys(vec![VK_LWIN, VK_Z])).hint("Win+Z"), sep(), mi("任务视图", Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi("显示桌面", Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
-            mi("新建虚拟桌面", Act::Keys(vec![VK_LWIN, VK_CONTROL, VK_D])),
+            mi(t!("menu.minimize"), Act::Min(f)), mi(t!("menu.zoom"), Act::Zoom(f)), sep(), mi(t!("menu.left"), Act::Keys(vec![VK_LWIN, VK_LEFT])).hint("Win+←"), mi(t!("menu.right"), Act::Keys(vec![VK_LWIN, VK_RIGHT])).hint("Win+→"),
+            mi(t!("menu.snap"), Act::Keys(vec![VK_LWIN, VK_Z])).hint("Win+Z"), sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
+            mi(t!("menu.desk.new"), Act::Keys(vec![VK_LWIN, VK_CONTROL, VK_D])),
         ];
         if let Some(w) = self.active() {
             v.push(sep());
@@ -193,7 +193,7 @@ impl App {
     pub fn dock_menu(&self, i: usize) -> Vec<Mi> {
         let it = &self.dock.items[i];
         match it.k {
-            K::Bin => vec![mi("打开", l("shell:RecycleBinFolder")), sep(), Mi { on: self.dock.bin_full, ..mi("清空回收站…", Act::EmptyBin) }],
+            K::Bin => vec![mi(t!("menu.open"), l("shell:RecycleBinFolder")), sep(), Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }],
             K::Apps | K::Sep | K::Prefs => self.dock_self_menu(),
             K::Plug => self.plugins.list.iter().position(|p| p.id == it.target).map(|i| self.plugin_menu(i)).unwrap_or_default(),
             K::App => {
@@ -211,14 +211,14 @@ impl App {
                     v.extend(js.into_iter().map(|j| mi(&shorten(&j.title, 38), Act::Launch(j.target, j.args))));
                     v.push(sep());
                 };
-                push("最近使用", rec);
-                push("任务", tk);
-                v.push(mi(if it.wins.is_empty() { "打开" } else { "新建窗口" }, l(&it.target)));
-                v.push(if it.pinned { mi("从 Dock 移除", Act::Unpin(it.key.clone())) } else { mi("在 Dock 中保留", Act::Pin(it.key.clone())) });
-                v.push(mi("更换图标…", Act::PickIcon(it.key.clone())));
-                if !it.icon.is_empty() { v.push(mi("恢复默认图标", Act::ClearIcon(it.key.clone()))); }
-                if !exe.is_empty() && !id.contains('!') { v.push(mi("在资源管理器中显示", Act::Launch("explorer.exe".into(), format!("/select,\"{exe}\"")))); }
-                if !it.wins.is_empty() { v.extend([sep(), mi("隐藏", Act::MinAll(it.wins.clone())), mi("退出", Act::CloseAll(it.wins.clone()))]); }
+                push(t!("menu.recent"), rec);
+                push(t!("menu.tasks"), tk);
+                v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, l(&it.target)));
+                v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
+                v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
+                if !it.icon.is_empty() { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
+                if !exe.is_empty() && !id.contains('!') { v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{exe}\"")))); }
+                if !it.wins.is_empty() { v.extend([sep(), mi(t!("menu.hide"), Act::MinAll(it.wins.clone())), mi(t!("menu.exit"), Act::CloseAll(it.wins.clone()))]); }
                 v
             }
         }
@@ -238,9 +238,9 @@ impl App {
             v.push(if l.sep { sep() } else if let Some(c) = media { mi(&t, Act::Media(c as u8)) } else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)) } else if l.refresh { mi(&t, Act::PlugRun(p.id.clone())) } else { Mi { kind: 3, on: false, ..mi(&t, Act::None) } });
         }
         v.push(sep());
-        if !p.fields.is_empty() { v.push(mi("插件设置…", Act::PlugPage(p.id.clone()))); }
-        if !p.run.is_empty() { v.push(mi("立即刷新", Act::PlugRun(p.id.clone()))); }
-        v.push(mi("停用此插件", Act::Plug(p.id.clone())));
+        if !p.fields.is_empty() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
+        if !p.run.is_empty() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
+        v.push(mi(t!("menu.plugin.off"), Act::Plug(p.id.clone())));
         v
     }
 
@@ -611,20 +611,20 @@ impl App {
                 let drag = (!edit).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
                 let cell = |k: usize| R::new(M + 10.0 + (k % 6) as f32 * 42.0, M + 10.0 + (k / 6) as f32 * 42.0, 40.0, 40.0);
                 let mut tip = if edit {
-                    "点图标切换：打勾的常驻顶栏".to_string()
+                    t!("tray.pick").to_string()
                 } else if let Some(d) = drag {
                     match (d.from, d.drop) {
-                        (crate::bar::TrayFrom::Bar, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Collapse) => "松手收进「更多」",
-                        (crate::bar::TrayFrom::Pop, crate::bar::TrayDrop::Bar(..)) => "松手常驻顶栏",
-                        (_, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Bar(..)) => "松手调整位置",
-                        _ => "拖动图标调整位置",
+                        (crate::bar::TrayFrom::Bar, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Collapse) => t!("tray.drop.stow"),
+                        (crate::bar::TrayFrom::Pop, crate::bar::TrayDrop::Bar(..)) => t!("tray.drop.keep"),
+                        (_, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Bar(..)) => t!("tray.drop.move"),
+                        _ => t!("tray.drop.hint"),
                     }.into()
                 } else if v.is_empty() {
-                    "没有收起的图标".into()
+                    t!("tray.none").into()
                 } else if self.cfg.tray_drag {
-                    "拖动可排序或移至顶栏".into()
+                    t!("tray.hint").into()
                 } else {
-                    "收起的图标".into()
+                    t!("tray.title").into()
                 };
                 for (k, &n) in v.iter().enumerate() {
                     let (r, i) = (cell(k), &ic[n]);
@@ -663,7 +663,7 @@ impl App {
                 g.text(&tip, R::new(M + 14.0, M + h, w - 100.0, 26.0), 11.5, false, Al::L, fg2);
                 let b = R::new(M + w - 82.0, M + h, 72.0, 26.0);
                 g.fill(b, 13.0, if b.has(mx, my) { g.hover() } else { g.track() });
-                g.text(if edit { "完成" } else { "选择常驻" }, b, 11.5, false, Al::C, g.fg());
+                g.text(if edit { t!("tray.done") } else { t!("tray.edit") }, b, 11.5, false, Al::C, g.fg());
                 hits.push((b, Act::TrayEdit));
                 (w, h + 36.0, 0.0)
             }
@@ -685,7 +685,7 @@ impl App {
                     let t = R::new(r.x + 8.0, r.y + 30.0, cw - 16.0, ch - 38.0);
                     if unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool() {
                         g.fill(t, 7.0, g.card());
-                        g.text("已最小化", t, 12.0, false, Al::C, fg2);
+                        g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2);
                     } else { thumbs.push((w.hwnd, t)); }
                 }
                 (10.0 + v.len().max(1) as f32 * (cw + 6.0), ch + 16.0, 0.0)
@@ -717,9 +717,9 @@ impl App {
         let w = 330.0;
         let (x0, cw) = (M + 12.0, w - 24.0);
         let inf = app::INFO.lock().unwrap().clone().unwrap_or_default();
-        let st = |b: Option<bool>| match b { None => "不可用", Some(true) => "已打开", Some(false) => "已关闭" };
+        let st = |b: Option<bool>| match b { None => t!("state.none"), Some(true) => t!("state.on"), Some(false) => t!("state.off") };
         let oo = |b: bool| st(Some(b)).to_string();
-        let net = match self.st.net { sys::Net::Off => "未连接", sys::Net::Wifi => "已连接", sys::Net::Wired => "有线网络" };
+        let net = match self.st.net { sys::Net::Off => t!("state.net.off"), sys::Net::Wifi => t!("state.net.on"), sys::Net::Wired => t!("state.net.wired") };
         let mut y = M + 12.0;
         // 当前行：形状、已放几个
         let (mut kind, mut n) = (9u8, 0usize);
@@ -727,6 +727,7 @@ impl App {
         let flush = |y: &mut f32, kind: u8, n: usize| { let (per, h) = row(kind); *y += n.div_ceil(per) as f32 * h; };
         for &c in &self.cfg.control {
             let (id, name, ic, k) = CTLS[c as usize];
+            let name = crate::lang::tr(name);
             if k != kind { if kind != 9 { flush(&mut y, kind, n); } (kind, n) = (k, 0); }
             match k {
                 0 => {
@@ -764,7 +765,7 @@ impl App {
                     let a = match id {
                         "shot" => win(&[VK_SHIFT, VK_S]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
                         "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l("wt.exe"), "files" => l("explorer.exe"),
-                        "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm("确定要关机吗？".into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
+                        "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };
                     g.fill(b, g.soft(13.0), g.card());
                     if b.has(mx, my) { g.fill(b, g.soft(13.0), g.hover()); }
@@ -776,10 +777,10 @@ impl App {
             }
         }
         if kind != 9 { flush(&mut y, kind, n); }
-        if self.cfg.control.is_empty() { g.text("没有选择任何模块", R::new(x0, y, cw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+        if self.cfg.control.is_empty() { g.text(t!("control.empty"), R::new(x0, y, cw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
         let e = R::new(M + w / 2.0 - 44.0, y - 2.0, 88.0, 24.0);
         if e.has(mx, my) { g.fill(e, 12.0, g.hover()); }
-        g.text("编辑模块…", e, 11.5, false, Al::C, g.fg2());
+        g.text(t!("control.edit"), e, 11.5, false, Al::C, g.fg2());
         hits.push((e, Act::Goto(6)));
         (w, y + 30.0 - M, 0.0)
     }
@@ -806,7 +807,7 @@ impl App {
             "bright" => {
                 let Some(b) = inf.bright else { return 0.0 };
                 g.fill(R { h: 62.0, ..r }, g.soft(14.0), g.card());
-                g.text("显示器", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                g.text(t!("control.display"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
                 slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
                 70.0
             }
@@ -818,7 +819,7 @@ impl App {
                 if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
                 g.glyph(0xE76C, R::new(r.x + cw - 26.0, y, 16.0, 52.0), 9.0, g.fg2());
                 hits.push((r, Act::Monitor));
-                for (i, (t, v)) in [("处理器", cpu), ("内存", mem)].into_iter().enumerate() {
+                for (i, (t, v)) in [(t!("monitor.cpu"), cpu), (t!("monitor.memory"), mem)].into_iter().enumerate() {
                     let x = r.x + 14.0 + i as f32 * cw / 2.0;
                     let c = if v >= 85 { rgba(0xFF453A, 1.0) } else { g.accent };
                     g.ring(x + 14.0, y + 26.0, 13.0, 4.0, 1.0, g.track());
@@ -833,9 +834,9 @@ impl App {
                 let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
                 g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                g.text("声音", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
                 let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
-                g.text(if m { "取消静音" } else { "静音" }, mr, 11.0, false, Al::R, g.accent);
+                g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.0, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));
                 slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
                 if extra > 0.0 {
@@ -982,10 +983,10 @@ impl App {
                 let key = tasks::target_key(&t);
                 let pinned = self.dock.items.iter().any(|i| i.pinned && (i.target == t || i.key == key));
                 let m = vec![
-                    mi("打开", Act::App(t.clone())), mi("以管理员身份运行", Act::Launch(format!("runas:{t}"), String::new())), sep(),
-                    if pinned { mi("从 Dock 移除", Act::Unpin(key)) } else { mi("在 Dock 中保留", Act::PinApp(n, t.clone())) },
-                    mi("更改分类", Act::KindMenu(t.clone())).hint("›"), mi("更换图标…", Act::PickIcon(t.clone())),
-                    if self.cfg.image(&t).is_some() { mi("恢复默认图标", Act::ClearIcon(t.clone())) } else { sep() }, mi("不在面板中显示", Act::AppsHide(t)),
+                    mi(t!("menu.open"), Act::App(t.clone())), mi(t!("menu.admin"), Act::Launch(format!("runas:{t}"), String::new())), sep(),
+                    if pinned { mi(t!("menu.unpin"), Act::Unpin(key)) } else { mi(t!("menu.pin"), Act::PinApp(n, t.clone())) },
+                    mi(t!("menu.kind"), Act::KindMenu(t.clone())).hint("›"), mi(t!("menu.icon"), Act::PickIcon(t.clone())),
+                    if self.cfg.image(&t).is_some() { mi(t!("menu.icon.reset"), Act::ClearIcon(t.clone())) } else { sep() }, mi(t!("menu.apps.hide"), Act::AppsHide(t)),
                 ];
                 self.open_sub(m, x, y);
             }
@@ -996,8 +997,8 @@ impl App {
                 let key = crate::center::group_key(n).to_string();
                 let ids: Vec<u32> = list.iter().filter(|x| crate::center::group_key(x) == key).map(|x| x.id).collect();
                 let m = vec![
-                    head(&shorten(&n.app, 30)), mi("打开应用", Act::NoteOpen(n.id, n.aumid.clone())), mi("清除这条通知", Act::NoteDel(n.id)), mi(&format!("清除该应用的全部通知（{}）", ids.len()), Act::NoteDelMany(ids)), sep(),
-                    mi("不弹出该应用的横幅", Act::NoteMute(key.clone())).check(self.cfg.mutes.contains(&key)), mi("系统通知设置…", l("ms-settings:notifications")),
+                    head(&shorten(&n.app, 30)), mi(t!("menu.app.open"), Act::NoteOpen(n.id, n.aumid.clone())), mi(t!("menu.note.clear"), Act::NoteDel(n.id)), mi(&t!("menu.note.clear_app", ids.len()), Act::NoteDelMany(ids)), sep(),
+                    mi(t!("menu.note.mute"), Act::NoteMute(key.clone())).check(self.cfg.mutes.contains(&key)), mi(t!("menu.note.system"), l("ms-settings:notifications")),
                 ];
                 self.open_sub(m, x, y);
             }
@@ -1138,13 +1139,13 @@ impl App {
             Act::AppsClear => { if let Some(p) = &mut self.pop { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::KindMenu(t) => {
                 let cur = self.cfg.kind_of(t).or_else(|| app::APPS.lock().unwrap().iter().find(|a| a.target == *t).map(|a| a.kind));
-                let v = std::iter::once(head("归入分类")).chain(crate::launcher::KINDS.iter().enumerate().map(|(i, k)| mi(k, Act::SetKind(t.clone(), i as u8)).check(cur == Some(i as u8)))).collect();
+                let v = std::iter::once(head(t!("menu.kind.title"))).chain(crate::launcher::KINDS.iter().enumerate().map(|(i, k)| mi(crate::lang::tr(k), Act::SetKind(t.clone(), i as u8)).check(cur == Some(i as u8)))).collect();
                 if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
             }
             Act::AppsViews => {
                 let c = self.cfg.apps_view;
-                let v: Vec<Mi> = std::iter::once(head("面板样式")).chain(crate::launcher::VIEWS.iter().enumerate().map(|(i, n)| mi(n, Act::AppsView(i as u8)).check(c == i as u8))).chain([sep(), mi("更多选项…", Act::Goto(4))]).collect();
+                let v: Vec<Mi> = std::iter::once(head(t!("menu.view.title"))).chain(crate::launcher::VIEWS.iter().enumerate().map(|(i, n)| mi(crate::lang::tr(n), Act::AppsView(i as u8)).check(c == i as u8))).chain([sep(), mi(t!("menu.view.more"), Act::Goto(4))]).collect();
                 let m = self.pop.as_ref().map(|p| p.mouse).unwrap_or_default();
                 return self.open_sub(v, (m.0 * self.scale) as i32, (m.1 * self.scale) as i32);
             }
@@ -1170,7 +1171,7 @@ impl App {
                 return self.draw_pop();
             }
             Act::Confirm(t, x) => {
-                let v = vec![head(t), mi("确定", (**x).clone()), mi("取消", Act::Keys(vec![]))];
+                let v = vec![head(t), mi(t!("menu.ok"), (**x).clone()), mi(t!("island.cancel"), Act::Keys(vec![]))];
                 if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
             }
@@ -1322,26 +1323,26 @@ pub fn weekday(y: i32, m: i32, d: i32) -> i32 {
 pub fn ago(t: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let s = now - (t / 10_000_000 - 11_644_473_600);
-    match s { i64::MIN..60 => "刚刚".into(), 60..3600 => format!("{} 分钟前", s / 60), 3600..86400 => format!("{} 小时前", s / 3600), _ => format!("{} 天前", s / 86400) }
+    match s { i64::MIN..60 => t!("ago.now").into(), 60..3600 => t!("ago.minutes", s / 60), 3600..86400 => t!("ago.hours", s / 3600), _ => t!("ago.days", s / 86400) }
 }
 
 pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
     let mut v = vec![
-        mi("放大图标", Act::Toggle("magnify")).check(cfg.magnify),
-        mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide),
-        if !multi { mi("显示顶栏", Act::Toggle("bar")).check(cfg.bar) } else { mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on()) },
+        mi(t!("menu.magnify"), Act::Toggle("magnify")).check(cfg.magnify),
+        mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide),
+        if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
-    if multi { v.push(mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on())); }
-    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
+    v.extend([sep(), mi(t!("menu.settings"), Act::Settings), sep(), mi(t!("menu.quit"), Act::Quit)]);
     v
 }
 
 pub fn bar_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
-    let mut v = vec![mi("自动隐藏顶栏", Act::Toggle("bar_autohide")).check(cfg.bar_autohide)];
-    if cfg.dock_on() { v.push(mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide)); }
-    v.push(if !multi { mi("显示 Dock", Act::Toggle("dock")).check(cfg.dock) } else { mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on()) });
-    if multi { v.push(mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on())); }
-    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    let mut v = vec![mi(t!("menu.bar.hide"), Act::Toggle("bar_autohide")).check(cfg.bar_autohide)];
+    if cfg.dock_on() { v.push(mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide)); }
+    v.push(if !multi { mi(t!("menu.dock.show"), Act::Toggle("dock")).check(cfg.dock) } else { mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on()) });
+    if multi { v.push(mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on())); }
+    v.extend([sep(), mi(t!("menu.settings"), Act::Settings), sep(), mi(t!("menu.quit"), Act::Quit)]);
     v
 }
 

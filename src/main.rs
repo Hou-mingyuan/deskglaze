@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 //! DeskGlaze：Windows 11 桌面外壳，用 Dock + 顶栏替代系统任务栏。
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
+#[macro_use]
+mod lang;
 mod admin;
 mod app;
 mod bar;
@@ -278,9 +280,9 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
-        Some("--after-update") => { update::finish(&args[1..]); return; }
+        Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         Some("--admin-remove") => { admin::remove(); return; }
-        Some("--pick") => { helper::pick_file(); return; }
+        Some("--pick") => { lang::set(config::Config::pick_lang()); helper::pick_file(); return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => {

@@ -342,7 +342,7 @@ pub fn run() {
                 }
             }),
             // 上次 cut 以来被裁掉的文字
-            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
+            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(6000).collect()); }
             // 面板里每个应用的图标状态
             "icons" => with(|a| {
                 let all = app::APPS.lock().unwrap();

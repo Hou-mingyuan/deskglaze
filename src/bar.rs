@@ -83,7 +83,7 @@ impl Bar {
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
 }
 
-pub const WEEK: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+pub const WEEK: [&str; 7] = ["week.0", "week.1", "week.2", "week.3", "week.4", "week.5", "week.6"];
 
 /// 传统 Win32 程序的菜单栏：(序号, 文字)
 pub fn native_menu(h: isize) -> Vec<(usize, String)> {
@@ -185,11 +185,11 @@ impl App {
                 let p = if c.bar_user == 2 { 0.0 } else { (c.bar_h - 10.0).min(24.0) };
                 vec![Piece { w: n + p + if n > 0.0 && p > 0.0 { 22.0 } else { 14.0 }, hit: Hit::User, d: D::User }]
             }
-            "app" => vec![text(self.active().map(|a| self.name_of(a)).unwrap_or("桌面".into()), true, 260.0, Hit::App)],
+            "app" => vec![text(self.active().map(|a| self.name_of(a)).unwrap_or(t!("bar.desktop").into()), true, 260.0, Hit::App)],
             "menu" => {
                 let Some(a) = self.active() else { return vec![] };
                 let v = native_menu(a.hwnd);
-                if v.is_empty() { return vec![text("编辑".into(), false, 260.0, Hit::Edit), text("窗口".into(), false, 260.0, Hit::Window)]; }
+                if v.is_empty() { return vec![text(t!("bar.edit").into(), false, 260.0, Hit::Edit), text(t!("bar.window").into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
             "plugins" => self.plugins.lineup(&c.plugins).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
@@ -595,15 +595,15 @@ impl App {
         if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
         if btn == 1 && h == Hit::Clock { return self.open_notes(); }
         if btn == 1 && h == Hit::More {
-            let mut m = vec![mi("允许拖动托盘图标", Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
-            if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi("恢复默认排列", Act::TrayAuto)); }
-            m.push(mi("托盘图标设置…", Act::Goto(3)));
+            let mut m = vec![mi(t!("bar.tray.drag"), Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
+            if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi(t!("bar.tray.reset"), Act::TrayAuto)); }
+            m.push(mi(t!("bar.tray.settings"), Act::Goto(3)));
             return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w + 60.0));
         }
         if btn == 1 && h == Hit::Control {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
-            let m = vec![f("显示电池", "st_battery", c.st_battery), f("显示电量百分比", "st_percent", c.st_percent), f("显示网络", "st_net", c.st_net), f("显示音量", "st_volume", c.st_volume), mi("控制中心显示什么…", Act::Goto(6)), mi("DeskGlaze 设置…", Act::Settings)];
+            let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), mi(t!("bar.show.control"), Act::Goto(6)), mi(t!("menu.settings"), Act::Settings)];
             return self.toggle(Kind::Menu(m), At::Below(r.x));
         }
         match h {
@@ -733,7 +733,7 @@ impl App {
             if let Some(Some(bm)) = self.bar.tray.borrow().get(&rev) {
                 g.image(bm, R::new(52.0 - ic_size / 2.0, 20.0 - ic_size / 2.0, ic_size, ic_size), 1.0);
             }
-            let tag = match badge { 2 => Some("收进更多"), 3 => Some("常驻顶栏"), _ => None };
+            let tag = match badge { 2 => Some(t!("bar.tray.stow")), 3 => Some(t!("bar.tray.keep")), _ => None };
             if let Some(t) = tag {
                 let tw = g.width(t, 10.5, false) + 14.0;
                 let pill = R::new(52.0 - tw / 2.0, 40.0, tw, 18.0);

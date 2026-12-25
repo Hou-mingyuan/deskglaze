@@ -321,7 +321,7 @@ impl Icon {
     pub fn own(&self) -> String { format!("{}:{}", self.key(), self.seat.n) }
     pub fn name(&self) -> String {
         let t = self.tip.lines().next().unwrap_or("").trim();
-        if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { "未命名图标".into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
+        if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { t!("tray.unnamed").into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
     }
 }
 /// 分成直接显示的和收进「更多」的：主人指定过的照办，其余自动

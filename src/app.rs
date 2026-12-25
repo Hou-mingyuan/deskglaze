@@ -44,7 +44,7 @@ pub const T_DESK: usize = 24;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
 pub const T_UPDATE: usize = 40;
-pub const CORNERS: [&str; 9] = ["无", "应用面板", "控制中心", "通知中心", "任务视图", "显示桌面", "锁屏", "资源监视", "搜索"];
+pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
 static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
@@ -349,7 +349,7 @@ fn corner_of(s: RECT, x: i32, y: i32) -> u8 {
 /// 首次运行：沿用系统任务栏上已固定的应用
 fn import_pins() -> Vec<Pin> {
     let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
-    let mut v = vec![Pin { name: "文件资源管理器".into(), target: format!("{win}\\explorer.exe"), ..Default::default() }];
+    let mut v = vec![Pin { name: t!("app.explorer").into(), target: format!("{win}\\explorer.exe"), ..Default::default() }];
     let d = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
     for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
         let p = e.path();
@@ -568,6 +568,14 @@ impl App {
         if self.away() { return self.home(|a| a.apply(old)); }
         // 配置可能整份换过
         self.mask();
+        if self.cfg.lang != old.lang {
+            // 农历没改过默认值时，跟着语言开关
+            let same = self.cfg.lunar == crate::lang::zh();
+            crate::lang::set(self.cfg.lang);
+            if same { self.cfg.lunar = crate::lang::zh(); }
+            self.cfg.localize();
+            self.plugins.load(&self.cfg, true);
+        }
         let glass = (self.g.has_glass(), crate::lens::on());
         let tone = crate::tile::LOOK.load(SeqCst);
         look(&mut self.g, &self.cfg, self.ctl);
