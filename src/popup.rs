@@ -40,7 +40,7 @@ pub enum Act {
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
-    /** 面板里的动作 */ Ui(String), /** 点了插件的提醒 */ PlugOpen(String), /** 顶栏插件前移 / 后移 */ PlugShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
+    /** 面板里的动作 */ Ui(String), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
 
@@ -125,6 +125,8 @@ pub struct Popup {
     pub query: String,
     pub month: i32,
     pub drag: Option<(R, Act)>,
+    /// 设置列表里正在拖动排序，或松手后还没停稳
+    pub carry: Option<crate::glide::Carry>,
     thumbs: Vec<isize>,
     pub sel: usize,
     /// 以下只有设置窗口使用：插件子页面、正在输入的键、最小化、最大化、拖动起点、最大化前的位置
@@ -150,7 +152,7 @@ impl Drop for Popup {
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, carry: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     #[cfg(feature = "shot")]
     pub fn apps_at(&self, k: usize) -> (f32, f32) { self.hits.iter().filter(|h| matches!(h.1, Act::App(_))).nth(k).map(|h| (h.0.x + h.0.w / 2.0, h.0.y + h.0.h / 2.0)).unwrap_or((-1.0, -1.0)) }
@@ -285,7 +287,7 @@ impl App {
             v.push(if l.sep { sep() } else if let Some(c) = media { mi(&t, Act::Media(c as u8)) } else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)) } else if l.refresh { mi(&t, Act::PlugRun(p.id.clone())) } else { Mi { kind: 3, on: false, ..mi(&t, Act::None) } });
         }
         v.push(sep());
-        if !p.fields.is_empty() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
+        if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
         if !p.run.is_empty() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
         v.push(mi(t!("menu.plugin.off"), Act::Plug(p.id.clone())));
         v
@@ -601,6 +603,7 @@ impl App {
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }
         self.g.look.set(255);
         p.hits = hits;
+        if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
         for t in p.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } }
         for (src, r, iconic) in thumbs {
             unsafe {
@@ -1072,6 +1075,8 @@ impl App {
         } else if h == self.dock.sensor.hwnd.0 as isize {
             self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
+            // 拖着的时候鼠标在外面也算
+            if self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
             self.bar.hover = None;
             if !self.bar.cursor_over() && !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.tray_hover(None);
@@ -1101,13 +1106,14 @@ impl App {
                     if let Act::Tray(hw, u) = a {
                         tray_start = Some((hw, u, p.surf.hwnd, p.surf.x + x, p.surf.y + y));
                     }
-                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove | Act::WinSize(_)) {
+                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) | Act::WinMove | Act::WinSize(_)) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
                     if matches!(a, Act::WinSize(_)) { p.grab = (c.x, c.y); }
                     let (k, o) = (self.scale, (self.screen.left, self.screen.top));
                     p.base = R::new((p.surf.x - o.0) as f32 / k + M, (p.surf.y - o.1) as f32 / k + M, p.surf.w as f32 / k - 2.0 * M, p.surf.h as f32 / k - 2.0 * M);
+                    if let Act::PlugGrip(id) = &a { p.carry = Some(crate::glide::Carry::new(id, p.mouse)); }
                     p.drag = Some((r, a));
                     unsafe { SetCapture(p.surf.hwnd); }
                     self.on_move(h, x, y);
@@ -1128,8 +1134,9 @@ impl App {
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
         p.mouse = p.surf.to_logical(x, y);
         if let Some((_, a)) = p.drag.take() {
+            if let Some(c) = &mut p.carry { c.release(); }
             unsafe { let _ = ReleaseCapture(); }
-            if matches!(a, Act::Slide(_) | Act::PlugSlide(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
+            if matches!(a, Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
             if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
             return self.draw_pop();
         }
@@ -1210,6 +1217,17 @@ impl App {
                 self.each(|a| { a.layout_dock(); a.draw_bar(); });
             }
             Act::PlugSlide(k) => self.plug_slide(k, v),
+            // 这里只排先后，画面等下一帧
+            Act::PlugGrip(id) => {
+                let Some(p) = &mut self.pop else { return };
+                let (m, Some(c)) = (p.mouse, &mut p.carry) else { return };
+                c.nudge(m);
+                let Some(n) = c.nth() else { return };
+                let row = self.plugins.row(id);
+                let ids: Vec<&String> = self.cfg.plugins.iter().filter(|p| row.contains(p)).collect();
+                if let Some(to) = ids.get(n.min(ids.len().max(1) - 1)).map(|t| t.to_string()).filter(|t| t != id) { self.plug_move(id, &to); self.draw_bars(); }
+                return;
+            }
             _ => {}
         }
         self.draw_pop();
@@ -1299,7 +1317,7 @@ impl App {
     pub fn run(&mut self, a: Act) {
         // 留在面板内的操作
         match &a {
-            Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
+            Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里
             Act::NoteOpen(i, _) if *i >= crate::update::NOTE_SEE => return self.update_open(*i),

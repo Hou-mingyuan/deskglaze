@@ -3,6 +3,7 @@ use crate::app::*;
 use crate::bar::Hit;
 use crate::config::{Opts, Pin, CLEAR};
 use crate::gfx::*;
+use crate::glide::Carry;
 use crate::popup::*;
 use crate::tasks;
 use crate::*;
@@ -183,6 +184,8 @@ pub struct Dock {
     pub dirty: bool,
     bounce: HashMap<String, Instant>,
     pub drag: Option<Drag>,
+    /// 正在拖动，或松手后还没停稳
+    pub carry: Option<Carry>,
     rects: Vec<R>,
     pub plate: R,
     last: Instant,
@@ -216,7 +219,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -230,7 +233,7 @@ impl Dock {
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     pub fn moving(&self, c: &Opts) -> bool {
-        self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty()
+        self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
     fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.drag.is_none() { 1.0 } else { 0.0 } }
@@ -400,7 +403,7 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let plugs: Vec<Item> = self.plugins.lineup(&self.cfg.plugins, plugin::Place::Dock).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
@@ -473,6 +476,8 @@ impl App {
 
     pub fn draw_dock(&mut self) {
         self.dock.dirty = false;
+        // 不显示时没有东西可滑，留着会一直以为还在动
+        if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full { return; }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
@@ -513,7 +518,24 @@ impl App {
             x += cw;
         }
         let (pl, pr) = ((x0 - PAD).min(w / 2.0 - half), (x + PAD).max(w / 2.0 + half));
-        let plate = R::new(pl, py, pr - pl, ph);
+        // 拖动时旁边的滑过去让位，底板变宽变窄也跟着滑。按没放大时的位置算还差多少，鼠标经过时的放大不掺进来
+        let carry = self.dock.carry.take();
+        let (mut off, mut dl, mut dr) = (vec![0.0; sizes.len()], 0.0, 0.0);
+        if let Some(k) = &carry {
+            let mut a = left - from;
+            for (i, it) in self.dock.items.iter().enumerate() { if it.key != k.key { off[i] = k.off(&it.key, a); } a += sizes[i]; }
+            (dl, dr) = (k.off("#l", (left - PAD).min(w / 2.0 - half) - from), k.off("#r", (left + base + PAD).max(w / 2.0 + half) - from));
+        }
+        // 拿着的：(第几个, 画在哪, 拿起来的程度)，略微放大
+        let held = carry.as_ref().and_then(|k| {
+            let i = self.dock.items.iter().position(|i| i.key == k.key)?;
+            let (q, up) = (rects[i], k.lift());
+            let (x, y) = k.want(q);
+            let (x, y) = k.xy((x - from, y.max(0.0)), (q.x - from, q.y));
+            Some((i, R::new(x + from, y, q.w, q.h).inset(-0.04 * q.w * up), up))
+        });
+        self.dock.carry = carry.filter(|k| !k.drawn());
+        let plate = R::new(pl + dl, py, pr + dr - pl - dl, ph);
         self.dock.rects = rects.clone();
         self.dock.plate = plate;
         let rad = ph * c.radius;
@@ -560,8 +582,12 @@ impl App {
             if pos == 0 { g.origin.set(Some((ox, oy, s))); }
             g.plate(out(plate), rad, (c.style, c.alpha));
             g.origin.set(None);
-            for (i, it) in items.iter().enumerate() {
+            // 拿着的最后画，压在别的上面
+            let top = held.map(|h| h.0);
+            for i in (0..items.len()).filter(|i| Some(*i) != top).chain(top) {
+                let it = &items[i];
                 let mut r = rects[i];
+                r.x += off[i];
                 if it.k == K::Sep {
                     g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, ph - 18.0)), 0.0, g.line());
                     continue;
@@ -572,11 +598,7 @@ impl App {
                 }
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
                 if c.hover_box && !c.magnify && hover == Some(i) { g.fill(out(r.inset(-3.0)), c.icon * 0.26, g.hover()); }
-                if let Some(d) = drag.as_ref().filter(|d| d.on && d.key == it.key) {
-                    r.x = d.pos.0 - r.w / 2.0;
-                    r.y = (d.pos.1 - r.h / 2.0).max(0.0);
-                    op = 0.75;
-                }
+                if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
                 let cx = r.x + r.w / 2.0;
                 let r = out(r);
                 if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
@@ -620,7 +642,7 @@ impl App {
             }
             // 名称气泡
             let tip = match drag.as_ref().filter(|d| d.on) {
-                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned).map(|i| (i, t!("dock.remove").to_string())),
+                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned && i.k == K::App).map(|i| (i, t!("dock.remove").to_string())),
                 Some(_) => None,
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };
@@ -650,8 +672,18 @@ impl App {
         self.dock.dirty = true;
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
-            if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 { d.on = true; self.close_pop(); }
-            if self.dock.drag.as_ref().is_some_and(|d| d.on) { self.reorder(); return; }
+            if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
+                d.on = true;
+                let key = d.key.clone();
+                self.close_pop();
+                self.dock.carry = Some(Carry::new(&key, p));
+                // 先按原来的先后画一次，记下各自从哪里出发
+                self.draw_dock();
+            }
+            if self.dock.drag.as_ref().is_some_and(|d| d.on) {
+                if let Some(k) = &mut self.dock.carry { k.nudge(p); }
+                return self.reorder();
+            }
         }
         let now = self.dock.at(p.0, p.1);
         let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
@@ -730,14 +762,16 @@ impl App {
     fn reorder(&mut self) {
         let Some(d) = &self.dock.drag else { return };
         let Some(from) = self.dock.items.iter().position(|i| i.key == d.key) else { return };
-        if self.dock.items[from].k != K::App || d.pos.1 < self.dock.top() - 30.0 { return; }
+        if d.pos.1 < self.dock.top() - 30.0 { return; }
         // 只在同一区段内交换；未固定的应用拖进固定区即固定
         let to = self.dock.rects.iter().position(|r| d.pos.0 >= r.x && d.pos.0 < r.x + r.w);
         if let Some(to) = to { self.shift_item(from, to); }
     }
     /// 把一项挪到另一项的位置
     pub fn shift_item(&mut self, from: usize, to: usize) {
-        if to == from || self.dock.items[to].k != K::App || self.dock.items[from].k != K::App { return; }
+        let k = self.dock.items[from].k;
+        if to == from || self.dock.items[to].k != k || !matches!(k, K::App | K::Plug) { return; }
+        if k == K::Plug { let (a, b) = (self.dock.items[from].target.clone(), self.dock.items[to].target.clone()); self.plug_move(&a, &b); }
         let pin = self.dock.items[to].pinned;
         // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
         if self.dock.items[from].pinned && !pin { return; }
@@ -765,21 +799,34 @@ impl App {
         }
     }
 
+    /// 放下拖着的一项；out 是拖到了 Dock 外面，固定的应用就此移除
+    fn dock_put(&mut self, key: &str, out: bool) {
+        if let Some(k) = &mut self.dock.carry { k.release(); }
+        // 放下后鼠标还停在原处，不要马上弹出预览
+        self.untimer(T_HOVER);
+        self.dock.armed = false;
+        self.dock.hover_mute = Some((key.to_string(), cursor_pt()));
+        if out { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != key && i.target == q.target)); } else { self.save_pins(); }
+        self.cfg.save();
+        self.sync_dock();
+        if key.starts_with("#plug:") { self.home(|a| a.draw_prefs()); }
+    }
+    /// 拖到一半鼠标被抢走：就地放下，见 bar_lost
+    pub fn dock_lost(&mut self) {
+        let Some(d) = self.dock.drag.take_if(|d| d.on) else { return };
+        self.dock_put(&d.key, false);
+        self.dock.mouse = None;
+    }
     pub fn dock_up(&mut self, b: u8, x: i32, y: i32) {
         unsafe { let _ = ReleaseCapture(); }
         let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
             if d.on {
-                self.untimer(T_HOVER);
-                self.dock.armed = false;
-                self.dock.hover_mute = Some((d.key.clone(), cursor_pt()));
-                if p.1 < self.dock.top() - 24.0 { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != d.key && i.target == q.target)); } else { self.save_pins(); }
-                self.cfg.save();
-                self.sync_dock();
+                self.dock_put(&d.key, p.1 < self.dock.top() - 24.0);
                 if !self.dock.plate.has(p.0, p.1) { self.dock.mouse = None; }
                 return;
             }
-        }
+        } else if b == 0 { return; } // 不是在图标上按下的，或者拖到一半被打断了：松开不算点击
         let Some(i) = self.dock.at(p.0, p.1) else {
             // 空白处右键：Dock 自身的菜单
             if b == 1 && self.dock.plate.has(p.0, p.1) {

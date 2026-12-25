@@ -65,6 +65,8 @@ fn field(s: &str) -> Option<Field> {
     Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def })
 }
 
+/// 选网卡的设置存成这个键
+pub const NIC: &str = "nic";
 const MUSIC: [&str; 6] = ["{music}", "{title}", "{artist}", "{lyric}", "{progress}", "{played}"];
 
 /// 「文字 | icon=E9D9 color=#FF0000 open="…" args="…" refresh」；竖线后没有可识别的参数时整行都是文字
@@ -227,6 +229,8 @@ pub struct Plugin {
     warm: bool,
     fails: u32,
     pub err: String,
+    /// 看哪块网卡的网速，空是正在上网的那块；没用到 {down} {up} 的插件是 None
+    pub nic: Option<String>,
 }
 
 impl Plugin {
@@ -275,6 +279,10 @@ impl Plugin {
                 _ => {}
             }
         }
+        // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
+        if lines().any(|l| l.1.contains("{down}") || l.1.contains("{up}")) && !p.fields.iter().any(|f| f.key == NIC) {
+            p.nic = Some(sets.iter().find(|s| s.0 == id && s.1 == NIC).map(|s| s.2.clone()).unwrap_or_default());
+        }
         // 0 = 只运行一次；脚本最快 5 秒一次
         if p.every > 0 { p.every = p.every.clamp(if p.run.is_empty() { 1 } else { 5 }, 86400); }
         p.src = src;
@@ -282,6 +290,8 @@ impl Plugin {
     }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
     pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
+    /// 有没有可以调整的设置
+    pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();
@@ -347,7 +357,9 @@ impl Plugin {
 // ---------- 内置变量 ----------
 
 #[derive(Default)]
-struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, net: Option<(u32, u64, u64, Instant)>, rate: (f64, f64) }
+struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, nets: Vec<Flow> }
+/// 一块网卡上次的采样：(标识, 收到, 发出) 和算出的速度
+struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
 fn speed(b: f64) -> String {
     match b { b if b >= 1e6 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
@@ -367,25 +379,20 @@ impl Sampler {
         self.cpu_at = Some(Instant::now());
         self.load
     }
-    fn net(&mut self) -> (f64, f64) {
-        use windows::Win32::NetworkManagement::IpHelper::*;
-        if self.net.is_some_and(|n| n.3.elapsed() < Duration::from_millis(900)) { return self.rate; }
-        let mut idx = 0u32;
-        let mut r = MIB_IF_ROW2::default();
-        unsafe {
-            if GetBestInterface(0x0808_0808, &mut idx) != 0 { return (0.0, 0.0); }
-            r.InterfaceIndex = idx;
-            if GetIfEntry2(&mut r).is_err() { return (0.0, 0.0); }
-        }
-        let now = (idx, r.InOctets, r.OutOctets, Instant::now());
-        self.rate = match self.net {
-            Some(o) if o.0 == idx => { let t = o.3.elapsed().as_secs_f64(); (now.1.saturating_sub(o.1) as f64 / t, now.2.saturating_sub(o.2) as f64 / t) }
+    /// 网卡的 (下载, 上传) 速度；看同一块网卡的插件共用一次采样
+    fn net(&mut self, nic: &str) -> (f64, f64) {
+        let i = self.nets.iter().position(|n| n.nic == nic);
+        if let Some(n) = i.map(|i| &self.nets[i]).filter(|n| n.at.elapsed() < Duration::from_millis(900)) { return n.rate; }
+        let Some(last) = crate::sys::octets(nic) else { return (0.0, 0.0) };
+        let rate = match i.map(|i| self.nets.swap_remove(i)) {
+            Some(o) if o.last.0 == last.0 => { let t = o.at.elapsed().as_secs_f64(); (last.1.saturating_sub(o.last.1) as f64 / t, last.2.saturating_sub(o.last.2) as f64 / t) }
             _ => (0.0, 0.0),
         };
-        self.net = Some(now);
-        self.rate
+        self.nets.push(Flow { nic: nic.into(), last, at: Instant::now(), rate });
+        rate
     }
-    fn var(&mut self, k: &str) -> Option<String> {
+    /// nic：网速看哪块网卡，见 Plugin::nic
+    fn var(&mut self, k: &str, nic: &str) -> Option<String> {
         use windows::Win32::System::SystemInformation::*;
         let mem = || { let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() }; unsafe { let _ = GlobalMemoryStatusEx(&mut m); } m };
         let gb = |b: u64| format!("{:.1}", b as f64 / (1u64 << 30) as f64);
@@ -394,8 +401,8 @@ impl Sampler {
             "mem" => mem().dwMemoryLoad.to_string(),
             "mem_used" => { let m = mem(); gb(m.ullTotalPhys - m.ullAvailPhys) }
             "mem_total" => gb(mem().ullTotalPhys),
-            "down" => speed(self.net().0),
-            "up" => speed(self.net().1),
+            "down" => speed(self.net(nic).0),
+            "up" => speed(self.net(nic).1),
             "battery" => crate::sys::battery().map(|b| b.0.to_string()).unwrap_or("-".into()),
             "disk_free" => {
                 let mut f = 0u64;
@@ -416,7 +423,7 @@ impl Sampler {
             _ => return None,
         })
     }
-    fn expand(&mut self, t: &str) -> String {
+    fn expand(&mut self, t: &str, nic: &str) -> String {
         // 大多数文字没有变量
         if !t.contains('{') { return t.into(); }
         let mut o = String::new();
@@ -424,7 +431,7 @@ impl Sampler {
         while let Some(a) = r.find('{') {
             o += &r[..a];
             r = &r[a..];
-            match r.find('}').and_then(|e| self.var(&r[1..e]).map(|v| (e, v))) {
+            match r.find('}').and_then(|e| self.var(&r[1..e], nic).map(|v| (e, v))) {
                 Some((e, v)) => { o += &v; r = &r[e + 1..]; }
                 None => { o.push('{'); r = &r[1..]; }
             }
@@ -566,7 +573,7 @@ pub fn load() -> (u32, u32) {
     static S: Mutex<Option<Sampler>> = Mutex::new(None);
     let mut s = S.lock().unwrap();
     let s = s.get_or_insert_with(Default::default);
-    (s.cpu(), s.var("mem").and_then(|m| m.parse().ok()).unwrap_or(0))
+    (s.cpu(), s.var("mem", "").and_then(|m| m.parse().ok()).unwrap_or(0))
 }
 
 // ---------- 宿主 ----------
@@ -612,9 +619,14 @@ impl Host {
         }
     }
     pub fn at(&self, w: Place) -> impl Iterator<Item = &Plugin> { self.list.iter().filter(move |p| p.on && p.place == w) }
-    /// 顶栏插件的先后：启用的按配置里的顺序，其余按标识排在后面
-    pub fn lineup(&self, order: &[String]) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].place == Place::Bar).collect();
+    /// 与 id 同在一处（顶栏、Dock）的插件
+    pub fn row(&self, id: &str) -> Vec<String> {
+        let w = self.list.iter().find(|p| p.id == id).map(|p| p.place);
+        self.list.iter().filter(|p| Some(p.place) == w).map(|p| p.id.clone()).collect()
+    }
+    /// 放在 w 处的插件的先后：启用的按配置里的顺序，其余按标识排在后面
+    pub fn lineup(&self, order: &[String], w: Place) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].place == w).collect();
         v.sort_by_key(|i| order.iter().position(|o| *o == self.list[*i].id).unwrap_or(usize::MAX));
         v
     }
@@ -643,8 +655,9 @@ impl Host {
         if !p.ui.is_empty() { return p.count_ui(now).then(|| to_second(now) as u32); }
         if p.ui_t.is_empty() { return None; }
         let (d, s) = (p.dir.to_string_lossy().to_string(), &mut self.s);
+        let nic = p.nic.as_deref().unwrap_or("");
         // 先解析再代入：歌名之类的外部文字不会变成选项
-        p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text), right: s.expand(&e.right), sub: s.expand(&e.sub), value: s.expand(&e.value), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
+        p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text, nic), right: s.expand(&e.right, nic), sub: s.expand(&e.sub, nic), value: s.expand(&e.value, nic), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
         p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{'))).then_some(1000)
     }
     /// 面板里点了按钮或按了回车：带着动作重新运行脚本
@@ -675,13 +688,13 @@ impl Host {
                 p.next = (every > 0).then(|| Instant::now() + Duration::from_secs(every as u64));
             }
             if p.run.is_empty() {
-                let music = p.music();
+                let (music, nic) = (p.music(), p.nic.as_deref().unwrap_or(""));
                 let (mut b, mut sub) = (Line::default(), String::new());
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
-                    b = Line { text: self.s.expand(&p.text).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
-                    if !p.value.is_empty() { b.value = self.s.expand(&p.value).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
-                    sub = self.s.expand(&p.sub_t);
+                    b = Line { text: self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
+                    if !p.value.is_empty() { b.value = self.s.expand(&p.value, nic).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
+                    sub = self.s.expand(&p.sub_t, nic);
                 }
                 if music {
                     // 暂停时无事可做；播放时在下一句歌词的时刻醒来
@@ -773,7 +786,9 @@ mod tests {
     fn lineup() {
         let p = |id: &str, place| Plugin { id: id.into(), place, ..Default::default() };
         let h = Host { list: vec![p("a", Place::Bar), p("b", Place::Bar), p("c", Place::Dock), p("d", Place::Bar)], ..Default::default() };
-        assert_eq!(h.lineup(&["d".into(), "c".into(), "b".into()]), [3, 1, 0]);
+        let on = ["d".into(), "c".into(), "b".into()];
+        assert_eq!((h.lineup(&on, Place::Bar), h.lineup(&on, Place::Dock)), (vec![3, 1, 0], vec![2]));
+        assert_eq!((h.row("b"), h.row("c"), h.row("没有").len()), (vec!["a".to_string(), "b".into(), "d".into()], vec!["c".to_string()], 0));
     }
     #[test]
     fn lines() {
@@ -887,8 +902,23 @@ mod tests {
     #[test]
     fn vars() {
         let mut s = Sampler::default();
-        let t = s.expand("{mem}% {nope} {self} {");
+        let t = s.expand("{mem}% {nope} {self} {", "");
         assert!(t.contains("% {nope} ") && t.ends_with(" {") && !t.starts_with('{'), "{t}");
+    }
+    #[test]
+    fn nic() {
+        let p = |src: &str, sets: &[(String, String, String)]| Plugin::parse("n", PathBuf::new(), src.into(), sets).nic;
+        let on = [("n".to_string(), "nic".to_string(), "以太网 2".to_string()), ("x".into(), "nic".into(), "WLAN".into())];
+        // 已发布的插件不用改：变量写在选项里也算
+        let src = "set=show | 显示 | choice 全部:↓{down} ↑{up}; 仅下载:↓{down}\ntext={@show}";
+        assert_eq!((p(src, &[]), p(src, &on)), (Some(String::new()), Some("以太网 2".into())));
+        assert_eq!((p("text={cpu}%", &on), p("#text={up}", &on), p("set=nic | 名称 | text\ntext={up}", &on)), (None, None, None));
+        // 各看各的网卡，互不影响；不存在的网卡是 0
+        let mut s = Sampler::default();
+        let mut feed = |nic: &str, down: f64| s.nets.push(Flow { nic: nic.into(), last: (1, 0, 0), at: Instant::now(), rate: (down, 0.0) });
+        feed("", 5e3);
+        feed("甲", 2e6);
+        assert_eq!((s.expand("{down}", ""), s.expand("{down}", "甲"), s.expand("{down} {up}", "没有这块网卡")), ("5K/s".into(), "2.0M/s".into(), "0K/s 0K/s".into()));
     }
     #[test]
     fn panel_vars() {

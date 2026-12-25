@@ -458,6 +458,97 @@ pub fn run() {
                 let n = list();
                 with(|x| say(format!("拖动: 原第1个 → 第 {:?} 个；原第2个 → 第 {:?} 个；面板={}；固定项={:?}", n.iter().position(|z| z.1 == l[0].1).map(|p| p + 1), n.iter().position(|z| z.1 == l[1].1).map(|p| p + 1), x.pop.is_some(), x.cfg.pins.iter().take(4).map(|p| p.name.clone()).collect::<Vec<_>>())));
             }
+            // 把第一个插件拖到最后：plugdrag:bar 顶栏（之后原地点一下最前面的） plugdrag:dock 小组件 plugdrag:pins Dock 上的应用 plugdrag:set 设置列表。
+            // 后面加 /2 在第二块屏上做，加 /lost 是拖到一半鼠标被抢走，加 /leave 是刚松手鼠标就离开
+            "plugdrag" => {
+                let (v, how) = v.split_once('/').unwrap_or((v, ""));
+                let on = |f: &mut dyn FnMut(&mut app::App)| with(|a| { let to = (how == "2" && !a.rest.is_empty()).then_some(0); a.at_view(to, |a| f(a)) });
+                // Dock 内部的坐标 → 窗口里的位置
+                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
+                let list = || { let mut l: Vec<(String, gfx::R)> = vec![]; on(&mut |a| l = match v {
+                    "dock" | "pins" => a.dock.items.iter().enumerate().filter(|i| i.1.k == if v == "pins" { dock::K::App } else { dock::K::Plug }).map(|(i, it)| { let p = flip(a, a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0); (it.name.clone(), gfx::R::new(p.0, p.1, 0.0, 0.0)) }).collect(),
+                    "set" => { let mut l: Vec<_> = a.cfg.plugins.iter().filter_map(|id| Some((id.clone(), a.prefs.as_ref()?.find(&|x| matches!(x, popup::Act::PlugGrip(p) if p == id))?))).collect(); l.sort_by(|a, b| a.1.y.total_cmp(&b.1.y)); l }
+                    _ => a.bar.hits.iter().filter_map(|(r, h)| match h { bar::Hit::Plug(i) => Some((a.plugins.list[*i].id.clone(), *r)), _ => None }).collect(),
+                }); l };
+                let names = |l: &[(String, gfx::R)]| l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(",");
+                let l = list();
+                if l.len() < 2 { say(format!("插件不够: {}", names(&l))); continue }
+                let (mut h, mut k) = (0, 1.0);
+                on(&mut |a| { h = match v { "dock" | "pins" => a.dock.surf.hwnd, "set" => a.prefs.as_ref().unwrap().surf.hwnd, _ => a.bar.surf.hwnd }.0 as isize; k = a.scale; });
+                let at = |r: &gfx::R| (((r.x + r.w / 2.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32);
+                let (a, b) = (at(&l[0].1), at(&l[l.len() - 1].1));
+                let mut seen = vec![names(&l)];
+                emit(Ev::Move(h, a.0, a.1)); emit(Ev::Down(h, 0, a.0, a.1));
+                let busy = || { let mut b = false; with(|a| b = a.animating()); b };
+                let mut cost = vec![];
+                for i in 1..=48 {
+                    emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 48, a.1 + (b.1 - a.1) * i / 48));
+                    // 一帧里又动了几次，也只该画一次
+                    for d in [1, 0] { emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 48 + d, a.1 + (b.1 - a.1) * i / 48)); }
+                    let t = Instant::now();
+                    with(|a| if a.animating() { a.tick(); });
+                    cost.push(t.elapsed().as_secs_f32() * 1000.0);
+                    pump(12);
+                    let n = names(&list());
+                    if seen.last() != Some(&n) { seen.push(n); }
+                    if i % 12 == 0 { save(&format!("plugdrag-{v}-{i}")); if how == "2" { on(&mut |a| a.bar.surf.save(&out.join(format!("plugdrag-{v}-{i}-bar2.bmp")))); } }
+                }
+                // 拿着不动：滑完以后不该再逐帧画
+                pump(500);
+                let still = busy();
+                if how == "lost" {
+                    emit(Ev::Cancel(h));
+                    let now = names(&list());
+                    // 放下了，鼠标再动也不跟着走
+                    for i in 1..=10 { emit(Ev::Move(h, b.0 + (a.0 - b.0) * i / 10, b.1 + (a.1 - b.1) * i / 10)); pump(8); }
+                    let same = names(&list()) == now;
+                    pump(300);
+                    on(&mut |a| say(format!("鼠标被抢走: 已放下={} 先后没再变={same}", a.bar.hold.is_none() && a.dock.drag.is_none() && a.bar.carry.is_none() && a.dock.carry.is_none())));
+                }
+                emit(Ev::Up(h, 0, b.0, b.1));
+                let t = Instant::now();
+                if how == "leave" { emit(Ev::Leave(h)); }
+                pump(50); save(&format!("plugdrag-{v}-drop"));
+                while busy() && t.elapsed() < Duration::from_secs(2) { pump(8); }
+                let rest = t.elapsed().as_millis();
+                pump(300); save(&format!("plugdrag-{v}-end"));
+                if how == "leave" { on(&mut |a| say(format!("刚松手就离开: 高亮还留着={}", a.bar.hover.is_some() || a.dock.mouse.is_some()))); }
+                let disk = config::Config::load().plugins;
+                cost.sort_by(f32::total_cmp);
+                say(format!("拖动插件 {v}: 每帧中位 {:.1} ms 最慢 {:.1} ms；拿着不动还在画={still}；松手 {rest} ms 后停稳，之后还在画={}", cost[cost.len() / 2], cost.last().unwrap(), busy()));
+                with(|a| say(format!("拖动插件 {v}: {} 配置={:?} 已存盘={} 面板={}", seen.join(" → "), a.cfg.plugins, disk == a.cfg.plugins, a.pop.is_some())));
+                if v == "bar" {
+                    let p = at(&list()[0].1);
+                    emit(Ev::Move(h, p.0, p.1)); emit(Ev::Down(h, 0, p.0, p.1));
+                    let mut s = (false, false);
+                    on(&mut |a| s.0 = a.pop.is_some());
+                    emit(Ev::Up(h, 0, p.0, p.1)); pump(300);
+                    on(&mut |a| { s.1 = a.pop.is_some(); say(format!("点插件: 按下时面板={} 松开后={} 先后没变={}", s.0, s.1, disk == a.cfg.plugins)); a.close_pop(); });
+                }
+            }
+            // 把 Dock 上第二个固定的应用向上拖出去：移除，旁边的滑过来补上
+            "dockout" => {
+                let (mut h, mut p, mut k) = (0, (0.0, 0.0), 1.0);
+                with(|a| if let Some(i) = (0..a.dock.items.len()).filter(|i| a.dock.items[*i].k == dock::K::App).nth(1) { (h, p, k) = (a.dock.surf.hwnd.0 as isize, (a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0), a.scale); });
+                let at = |up: f32| ((p.0 * k) as i32, ((p.1 - up) * k) as i32);
+                let pins = || { let mut v = vec![]; with(|a| v = a.cfg.pins.iter().map(|p| p.name.clone()).collect::<Vec<_>>()); v };
+                let was = pins();
+                emit(Ev::Move(h, at(0.0).0, at(0.0).1)); emit(Ev::Down(h, 0, at(0.0).0, at(0.0).1));
+                for i in 1..=20 { let q = at(i as f32 * 5.0); emit(Ev::Move(h, q.0, q.1)); pump(12); }
+                save("dockout-up");
+                let q = at(100.0);
+                emit(Ev::Up(h, 0, q.0, q.1));
+                for i in 1..=3 { pump(45); save(&format!("dockout-{i}")); }
+                pump(500); save("dockout-end");
+                let mut b = false; with(|a| b = a.animating());
+                say(format!("拖出 Dock: {was:?} → {:?}，之后还在画={b}", pins()));
+            }
+            // 给当前打开的插件设置页选网卡，等几次采样后看顶栏文字
+            "nic" => {
+                with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet(plugin::NIC.into(), v.into()))));
+                pump(3500);
+                with(|a| say(format!("网卡 {v:?}: {:?} 设置={:?}", a.plugins.list.iter().filter(|p| p.nic.is_some()).map(|p| (p.id.clone(), p.nic.clone(), p.bar.text.clone())).collect::<Vec<_>>(), a.cfg.sets)));
+            }
             // 岛与顶栏的上下关系
             "ztop" => with(|a| if let Some(i) = &a.island {
                 let mut h = i.surf.hwnd;

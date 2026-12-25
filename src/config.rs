@@ -392,6 +392,13 @@ impl Config {
         let Some(k) = v.iter().position(|i| self.plugins[*i] == id) else { return };
         if let Some(j) = usize::try_from(k as i32 + d).ok().and_then(|j| v.get(j)) { self.plugins.swap(v[k], *j); }
     }
+    /// 启用的插件排到 to 的位置，中间的依次让开；row 同上
+    pub fn plug_move(&mut self, id: &str, to: &str, row: &[String]) {
+        let v: Vec<usize> = (0..self.plugins.len()).filter(|i| row.contains(&self.plugins[*i])).collect();
+        let at = |x: &str| v.iter().position(|i| self.plugins[*i] == x);
+        let (Some(mut a), Some(b)) = (at(id), at(to)) else { return };
+        while a != b { let n = if b > a { a + 1 } else { a - 1 }; self.plugins.swap(v[a], v[n]); a = n; }
+    }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
     pub fn set_image(&mut self, k: &str, file: &str) {
@@ -546,6 +553,13 @@ mod tests {
         c.plug_shift("off", 1, &row);
         assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
         assert_eq!(Config::parse(&c.text()).plugins, c.plugins);
+        // 拖动：一次越过几个，别处的 isle 不动
+        c.plug_move("c", "b", &row);
+        assert_eq!(c.plugins, ["c", "isle", "b", "a"]);
+        c.plug_move("c", "a", &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        for (a, b) in [("a", "a"), ("a", "isle"), ("off", "a")] { c.plug_move(a, b, &row); }
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
     }
     #[test]
     fn control_upgrade() {
