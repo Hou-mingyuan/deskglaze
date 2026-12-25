@@ -139,6 +139,16 @@ unsafe fn list(h: HANDLE, id: &GUID) -> Result<Vec<Net>, Why> {
     WlanFreeMemory(p as _);
     Ok(tidy(r))
 }
+/// 控制中心只读已连接的无线网络，不扫描；默认路由也可能走有线或 VPN。
+pub fn connected_ssid() -> Option<String> {
+    NetworkInformation::GetConnectionProfiles().ok()?.into_iter().find_map(|p| {
+        if !p.IsWlanConnectionProfile().ok()? || p.GetNetworkConnectivityLevel().ok()? == NetworkConnectivityLevel::None { return None; }
+        let name = p.WlanConnectionProfileDetails().ok()?.GetConnectedSsid().ok()?.to_string_lossy();
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        (!name.trim().is_empty()).then_some(name)
+    })
+}
+
 /// 连着无线，但只有登录网页后才能上网
 fn portal() -> bool {
     NetworkInformation::GetInternetConnectionProfile().is_ok_and(|p| p.IsWlanConnectionProfile() == Ok(true) && p.GetNetworkConnectivityLevel() == Ok(NetworkConnectivityLevel::ConstrainedInternetAccess))
