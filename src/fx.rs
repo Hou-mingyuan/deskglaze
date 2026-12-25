@@ -219,6 +219,9 @@ fn frame(h: HWND) -> Option<Box4> {
     (r.right - r.left > 40 && r.bottom - r.top > 40).then_some(Box4 { l: r.left as f32, t: r.top as f32, r: r.right as f32, b: r.bottom as f32 })
 }
 fn there(h: HWND) -> bool { unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } }
+/// 已经从屏幕上消失。系统设置这类应用关闭时先被系统遮住、播它自己的缩小淡出，几十毫秒后才真正隐藏：
+/// 一遮住就算消失，立刻把我们的画面盖上去，否则两种动画会叠在一起闪一下
+fn gone(h: HWND) -> bool { !there(h) || tasks::cloaked(h) != 0 }
 fn moving(h: HWND) -> bool {
     #[cfg(feature = "shot")]
     if !unsafe { GetPropW(h, w!("DeskGlaze.Test")) }.0.is_null() { return true; }
@@ -290,9 +293,11 @@ const HOLD: Duration = Duration::from_millis(400);
 const LATE: u32 = 10;
 
 pub fn arm(on: bool) {
+    let t = EYE_TID.load(Ordering::Relaxed);
+    // 界面每秒来一次：有提前藏好的窗口时顺便叫眼线程核对一遍
+    if t != 0 && PREP.lock().unwrap().iter().any(|x| x.2) { unsafe { let _ = PostThreadMessageW(t, EYE_SWEEP, WPARAM(0), LPARAM(0)); } }
     if ARMED.swap(on, Ordering::Relaxed) == on { return; }
     // 能不能做动画变了：要不要听鼠标也跟着变
-    let t = EYE_TID.load(Ordering::Relaxed);
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_LOOK, WPARAM(0), LPARAM(0)); } }
 }
 /// 刚点过托盘右键：随后出现的窗口多半是菜单
@@ -302,6 +307,7 @@ static EYE_TID: AtomicU32 = AtomicU32::new(0);
 const EYE_ON: u32 = WM_APP + 1;
 const EYE_OFF: u32 = WM_APP + 2;
 const EYE_LOOK: u32 = WM_APP + 3;
+const EYE_SWEEP: u32 = WM_APP + 4;
 /// 关掉了打开动画：摘下钩子。否则全系统每个窗口、控件的创建销毁显示隐藏都会白白叫醒眼线程
 pub fn blind() {
     arm(false);
@@ -336,6 +342,8 @@ pub fn eye(ui: HWND) {
                 tune(GetForegroundWindow());
             } else if m.hwnd.0.is_null() && m.message == EYE_LOOK {
                 tune(GetForegroundWindow());
+            } else if m.hwnd.0.is_null() && m.message == EYE_SWEEP {
+                sweep();
             } else if m.message == WM_INPUT {
                 click(HRAWINPUT(m.lParam.0 as _));
                 DispatchMessageW(&m);
@@ -370,11 +378,9 @@ fn early() -> bool {
     let mut left = false;
     for (id, t, done) in v {
         let h = hw(id);
-        if shown(h) { continue; }
-        if t.elapsed() > WAIT {
-            if done && awake(h, 5) { fade(h, false); PREP.lock().unwrap().iter_mut().filter(|x| x.0 == id).for_each(|x| x.2 = false); } else if done { left = true; }
-            continue;
-        }
+        // 已经藏好的一直留到它露面：收在托盘里的应用（ChatGPT、飞书）隔多久再打开都接得住。
+        // 万一漏掉了「显示了」的通知，由 sweep() 兜底放出来
+        if shown(h) || done || t.elapsed() > WAIT { continue; }
         left = true;
         if done || !maybe_main(h) || menuish(h) || layered(h) || !awake(h, 4) || shown(h) { continue; }
         if fade(h, true) {
@@ -383,6 +389,19 @@ fn early() -> bool {
         }
     }
     left
+}
+/// 兜底：提前藏好的窗口已经露面，却连续两次（约两秒）都没人接手，说明漏掉了通知，立即恢复原样
+fn sweep() {
+    static SEEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    let now: Vec<isize> = PREP.lock().unwrap().iter().filter(|x| x.2 && shown(hw(x.0))).map(|x| x.0).collect();
+    let mut seen = SEEN.lock().unwrap();
+    for id in now.iter().filter(|id| seen.contains(id)) {
+        PREP.lock().unwrap().retain(|x| x.0 != *id);
+        fade(hw(*id), false);
+        quiet(hw(*id), false);
+        miss("打开", hw(*id), "没收到窗口显示的通知，已恢复原样");
+    }
+    *seen = now;
 }
 /// 可能是应用主窗口：顶层、有标题栏、没有所有者
 fn maybe_main(h: HWND) -> bool {
@@ -969,7 +988,7 @@ impl Fx {
             let end = k >= 1.0;
             let g = self.gpu.as_ref().unwrap();
             // 最小化收起动画期间窗口已离屏，冻结最后一帧供动画结束存作预览，避免被空帧覆盖
-            if back || there(h) { let _ = cap.poll(g); }
+            if back || !gone(h) { let _ = cap.poll(g); }
             if back && !veiled(h) { mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
             // 收起：由慢到快；展开：由快到慢
@@ -999,7 +1018,7 @@ impl Fx {
         let mut free = t;
         let mut rival: Option<Instant> = None;
         loop {
-            if !there(h) { break; }
+            if gone(h) { break; }
             // 弹出「是否保存」、取消点击、移动了窗口：都不做动画。按标题栏却没点按钮是常事，不记日志
             if press && held() { free = Instant::now(); }
             if free.elapsed() > Duration::from_millis(1200) || t.elapsed() > Duration::from_secs(5) { return if press { Ok(()) } else { skip(c, "窗口迟迟没有消失") }; }
