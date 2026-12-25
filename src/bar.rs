@@ -611,8 +611,7 @@ impl App {
                 self.dock.armed = false;
                 self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             }
-            let stands = matches!(&h, Hit::Plug(i) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
-            if !stands { self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false }); }
+            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
                 self.close_pop();
@@ -641,8 +640,10 @@ impl App {
     /// 按住任务按钮或插件拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
+        // 单独放的插件在设置里换位置，这里只能点
+        let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
-        if d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
+        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;

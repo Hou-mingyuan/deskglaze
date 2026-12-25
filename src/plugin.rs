@@ -390,7 +390,9 @@ impl Plugin {
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
-    pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
+    pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
+    /// 只是一套主题：没有程序、文字和面板，不占地方
+    fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
