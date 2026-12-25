@@ -594,7 +594,11 @@ impl Surface {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
             let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale)).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
-            let hwnd = CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+            let hwnd = match CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
+                Ok(h) => h,
+                // 玻璃窗口已经建好：一起收掉
+                Err(e) => { if let Some(g) = &glass { let _ = DestroyWindow(g.hwnd); } return Err(e); }
+            };
             let on: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // 玻璃折射的画面里不能有我们自己

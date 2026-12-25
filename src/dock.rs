@@ -16,9 +16,22 @@ pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String }
 impl Item {
     /// 固定的本地文件夹（网络路径不查，免得卡住）
-    pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && std::path::Path::new(&self.target).is_dir() }
+    pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
+}
+
+/// 是不是文件夹。Dock 动画的每一帧都会对每个图标问一遍，两秒内不重复询问磁盘
+fn is_dir(p: &str) -> bool {
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, (std::time::Instant, bool)>> = Default::default(); }
+    SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(v) = s.get(p).filter(|v| v.0.elapsed().as_millis() < 2000) { return v.1; }
+        let d = std::path::Path::new(p).is_dir();
+        if s.len() > 256 { s.clear(); }
+        s.insert(p.into(), (std::time::Instant::now(), d));
+        d
+    })
 }
 
 pub struct Drag { pub key: String, start: (f32, f32), pos: (f32, f32), on: bool }

@@ -265,7 +265,7 @@ pub fn watch_windows(genie: bool, wobble: bool) {
         }
     }
     HOOKS.set(v);
-    if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::arm(false); }
+    if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 

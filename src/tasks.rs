@@ -462,13 +462,13 @@ unsafe fn put_clip(kind: u32, data: &[u8]) {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { return; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
-    if OpenClipboard(None).is_err() { return; }
+    if OpenClipboard(None).is_err() { let _ = GlobalFree(Some(m)); return; }
     let _ = EmptyClipboard();
-    // 成功后内存归系统
-    let _ = SetClipboardData(kind, Some(HANDLE(m.0)));
+    // 成功后内存归系统；没交出去的自己释放
+    if SetClipboardData(kind, Some(HANDLE(m.0))).is_err() { let _ = GlobalFree(Some(m)); }
     let _ = CloseClipboard();
 }
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None

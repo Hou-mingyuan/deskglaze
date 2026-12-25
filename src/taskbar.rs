@@ -133,7 +133,8 @@ pub fn restore(force: bool) {
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && HIDDEN.get() && bars().contains(&h) {
+    // Explorer 里每个菜单、提示、缩略图显示都会到这里：先看类名，是任务栏才去核对
+    if obj == 0 && HIDDEN.get() && matches!(crate::tasks::class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && bars().contains(&h) {
         // 新接的显示器、重启后的 Explorer 会建新的任务栏
         veil(h);
         let _ = ShowWindowAsync(h, SW_HIDE);

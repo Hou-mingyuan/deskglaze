@@ -72,6 +72,8 @@ static FRESH: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new(
 const APP: &str = "app:";
 /// 插件商店的图片，离开那一页后释放
 pub const PIC: &str = "pic:";
+/// 灵动岛中转站里的文件图标，文件离开中转站就释放
+pub const SHELF: &str = "shelf:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
@@ -85,6 +87,8 @@ pub struct Icons {
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
+    /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
+    stamp: RefCell<HashMap<String, (Instant, u128)>>,
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
@@ -106,7 +110,7 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default() }
+        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -163,7 +167,9 @@ impl Icons {
         let (fresh, old) = (std::mem::take(&mut *FRESH.lock().unwrap()), self.cache.borrow_mut().take());
         let items = APPS.lock().unwrap().clone();
         let new = APPS_NEW.swap(false, SeqCst);
-        if !items.is_empty() && (new || !fresh.is_empty()) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
+        // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
+        let gain = fresh.iter().any(|f| f.1.is_some()) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
+        if !items.is_empty() && (new || gain) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().clear();
@@ -188,7 +194,14 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
+        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| s.1);
+        let t = known.unwrap_or_else(|| {
+            let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
+            let mut s = self.stamp.borrow_mut();
+            if s.len() > 256 { s.clear(); }
+            s.insert(file.into(), (Instant::now(), t));
+            t
+        });
         self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
@@ -197,7 +210,9 @@ impl Icons {
         Some((self.pic(&f, 64)?, round))
     }
     /// 面板关了：释放它的图片；商店还开着时那一页会自己管理
-    pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); } }
+    pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); self.stamp.borrow_mut().clear(); } }
+    /// 中转站变了：只留还在里面的文件的图标
+    pub fn drop_shelf(&self, keep: &[String]) { self.map.borrow_mut().retain(|k, _| k.strip_prefix(SHELF).is_none_or(|f| keep.iter().any(|x| x == f))); }
     /// 自定义图标（应用面板、内置图标用）
     pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, APP_ICON) }
     /// 取图标；没有则排队加载并返回 None
@@ -224,7 +239,7 @@ impl Icons {
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
     /// 应用面板的图标由 apps_close 释放
-    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || f(k)); }
+    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || f(k)); }
 }
 
 pub struct App {

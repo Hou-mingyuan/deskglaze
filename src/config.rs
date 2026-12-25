@@ -182,10 +182,14 @@ pub struct Config {
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
 impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
 
+/// 配置目录。只在第一次调用时建目录：几乎所有读写状态文件的地方都先经过这里
 pub fn dir() -> PathBuf {
-    let p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("DeskGlaze");
-    let _ = std::fs::create_dir_all(&p);
-    p
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("DeskGlaze");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }).clone()
 }
 
 pub fn log(s: &str) {
@@ -332,9 +336,9 @@ impl Config {
     pub fn save(&self) {
         // 先写临时文件再替换，断电也不会丢配置
         let (tmp, dst) = (dir().join("config.tmp"), dir().join("config.ini"));
-        if std::fs::write(&tmp, self.text()).is_ok() {
-            let _ = std::fs::rename(tmp, dst);
-        }
+        // 运行途中目录被删掉了：重建再写
+        if std::fs::write(&tmp, self.text()).is_err() { let _ = std::fs::create_dir_all(dir()); if std::fs::write(&tmp, self.text()).is_err() { return; } }
+        let _ = std::fs::rename(tmp, dst);
     }
 
     pub fn val(&self, id: &str, k: &str) -> Option<&str> { self.sets.iter().find(|s| s.0 == id && s.1 == k).map(|s| s.2.as_str()) }

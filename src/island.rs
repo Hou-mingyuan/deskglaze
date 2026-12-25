@@ -175,8 +175,42 @@ fn day_near(n: &windows::Win32::Foundation::SYSTEMTIME, d: i32) -> i32 {
 fn hms(s: f32) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) } }
 fn base_name(p: &str) -> String { p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p).to_string() }
 
-/// 正在使用某项隐私能力的应用（Windows 自己的使用记录：开始过、还没结束）
+/// 正在使用某项隐私能力的应用（Windows 自己的使用记录：开始过、还没结束）。
+/// 使用记录在注册表里：挂一个变化通知，没变过就沿用上次的结果，不必每次都把整棵子树读一遍
 fn using(cap: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Registry::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    struct Watch { cap: String, key: HKEY, ev: HANDLE, last: Option<String> }
+    thread_local! { static WATCH: std::cell::RefCell<Vec<Watch>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let arm = |k: HKEY, e: HANDLE| unsafe { RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_ok() };
+    WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        if let Some(i) = w.iter().position(|u| u.cap == cap) {
+            if unsafe { WaitForSingleObject(w[i].ev, 0) } != WAIT_OBJECT_0 { return w[i].last.clone(); }
+            // 先重新挂上再读，读的途中又变也不会漏
+            if arm(w[i].key, w[i].ev) { w[i].last = using_scan(cap); return w[i].last.clone(); }
+            let u = w.remove(i);
+            unsafe { let _ = RegCloseKey(u.key); let _ = CloseHandle(u.ev); }
+            return using_scan(cap);
+        }
+        unsafe {
+            let mut k = HKEY::default();
+            let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}");
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(&path), None, KEY_READ | KEY_NOTIFY, &mut k).is_ok() {
+                match CreateEventW(None, false, false, None) {
+                    Ok(e) if arm(k, e) => { let last = using_scan(cap); w.push(Watch { cap: cap.into(), key: k, ev: e, last: last.clone() }); return last; }
+                    Ok(e) => { let _ = CloseHandle(e); let _ = RegCloseKey(k); }
+                    Err(_) => { let _ = RegCloseKey(k); }
+                }
+            }
+        }
+        // 监听不了：照旧每次都读
+        using_scan(cap)
+    })
+}
+fn using_scan(cap: &str) -> Option<String> {
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::System::Registry::*;
     let root = format!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}");
@@ -515,7 +549,7 @@ impl App {
             Do::Focus(h) => { self.win_show(h); return; }
             Do::File(i) => { if let Some(f) = s.shelf.get(i) { tasks::launch(f, ""); } return; }
             Do::CopyFiles => { tasks::copy_files(&s.shelf); let n = s.shelf.len(); return self.say(0xE8C8, GREEN, &t!("island.files.copied", n), ""); }
-            Do::ClearFiles => s.shelf.clear(),
+            Do::ClearFiles => { s.shelf.clear(); self.icons.drop_shelf(&[]); }
             Do::Clip(i) => { if let Some(t) = s.clips.get(i) { tasks::copy_text(t); return self.say(0xE8C8, GREEN, t!("island.copied"), ""); } return; }
             Do::ClearClips => s.clips.clear(),
             Do::Go => {
@@ -561,7 +595,7 @@ impl App {
         let (pages, hh, style, rows) = (self.pages(), self.isle_h(), self.isle_opt("look"), self.isle_opt("lines") as usize);
         let (dnd, muted, dark, bat, bar_bold) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery, self.cfg.bar_bold);
         // 文件图标：读好之前先画通用图标
-        let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("file:{f}"), f, 0, 64)).collect() } else { vec![] };
+        let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("{}{f}", crate::app::SHELF), f, 0, 64)).collect() } else { vec![] };
         let (g, s, st, plugins) = (&self.g, self.scale, &self.isle, &self.plugins.list);
         let (notch, blend) = (self.notch(), self.isle_opt("blend"));
         let Some(i) = &mut self.island else { return };
@@ -613,7 +647,8 @@ impl App {
         let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };
         let rad = if notch { (r.h * 0.42).min(13.0 + 15.0 * p) } else { (r.h / 2.0).min(30.0) };
         let mut neck = 7.0 + 9.0 * p;
-        media::get(|n| if i.cover.as_ref().map(|c| c.0) != Some(n.rev) { i.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px)))); });
+        // 播放器关了：封面不再留着
+        if media::get(|n| if i.cover.as_ref().map(|c| c.0) != Some(n.rev) { i.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px)))); }).is_none() { i.cover = None; }
         let cover = i.cover.as_ref().and_then(|c| c.1.as_ref());
         let (white, dim, faint) = (rgba(0xFFFFFF, 1.0), rgba(0xFFFFFF, 0.6), rgba(0xFFFFFF, 0.18));
         let tone = media::get(|n| n.tone).filter(|t| *t != 0 && matches!(act, A::Music(_)));
@@ -1013,7 +1048,7 @@ impl App {
             if (x - gx).abs() + (y - gy).abs() > 8 {
                 i.grab = None;
                 let v: Vec<String> = match d { Do::File(k) => self.isle.shelf.get(k).cloned().into_iter().collect(), _ => self.isle.shelf.clone() };
-                if tasks::drag_files(&v) { self.isle.shelf.retain(|f| !v.contains(f) || std::path::Path::new(f).exists()); }
+                if tasks::drag_files(&v) { self.isle.shelf.retain(|f| !v.contains(f) || std::path::Path::new(f).exists()); self.icons.drop_shelf(&self.isle.shelf); }
                 self.timer(T_ISLE, 450);
                 self.island_update();
             }

@@ -62,7 +62,8 @@ pub fn poll() {
     static LAST: Mutex<[u8; 48]> = Mutex::new([0; 48]);
     static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !allowed() { return; }
-    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm");
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let p = PATH.get_or_init(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm"));
     let mut b = [0u8; 48];
     if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() { return; }
     let mut l = LAST.lock().unwrap();

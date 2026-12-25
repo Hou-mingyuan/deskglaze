@@ -117,7 +117,14 @@ impl Gate {
 }
 
 fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
-fn created() -> u32 { unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } }
+fn created() -> u32 { static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }) }
+/// 界面上看得见的内容的摘要：图标的个数、顺序、图像、提示、显隐。应用反复发来一模一样的「更新」时用它判断不必重画
+fn face() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for i in ICONS.lock().unwrap().iter() { (i.hwnd, i.uid, i.rev, i.hidden, i.blank, i.promoted, &i.tip, &i.exe).hash(&mut h); }
+    h.finish()
+}
 fn tell_ui(what: usize) {
     unsafe { let _ = PostMessageW(Some(HWND(UI.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); }
 }
@@ -467,7 +474,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let mut d: TrayData = std::mem::zeroed();
                 let n = (c.cbData as usize).min(size_of::<TrayData>());
                 std::ptr::copy_nonoverlapping(c.lpData as *const u8, &mut d as *mut _ as *mut u8, n);
-                if d.sig == 0x3475_3423 { fine = record(&d); tell_ui(crate::NOTE_TRAY); noted = true; }
+                if d.sig == 0x3475_3423 {
+                    let was = face();
+                    fine = record(&d);
+                    // 有要保存的座位、要提醒的闪烁，或者看得见的内容变了，才叫界面重画
+                    if SEATED.load(Ordering::Relaxed) || !ALERT.lock().unwrap().is_empty() || face() != was { tell_ui(crate::NOTE_TRAY); }
+                    noted = true;
+                }
             } else if c.dwData == 3 && c.cbData >= 40 && !c.lpData.is_null() {
                 // Shell_NotifyIconGetRect：回答我们画的位置，应用的弹窗才会出现在顶栏旁
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);

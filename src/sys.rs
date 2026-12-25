@@ -376,7 +376,9 @@ pub fn ime(fg: HWND) -> String {
                     let ok = SendMessageTimeoutW(iw, 0x283, WPARAM(c), LPARAM(0), SMTO_ABORTIFHUNG, 60, Some(&mut r)).0 != 0;
                     ok.then_some(r)
                 };
-                match (ask(5), ask(1)) { (Some(0), _) => "英", (_, Some(m)) if m & 1 == 0 => "英", _ => "中" }.into()
+                // 第一问已经说明是英文时不再问第二次：每问一次都要跨进程等对方回答
+                if ask(5) == Some(0) { return "英".into(); }
+                match ask(1) { Some(m) if m & 1 == 0 => "英", _ => "中" }.into()
             }
             0x09 => "ENG".into(),
             0x11 => "あ".into(),

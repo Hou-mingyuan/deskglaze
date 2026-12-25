@@ -244,6 +244,17 @@ impl Rows<'_> {
 
 /// 方案文件，就是一份完整的配置
 fn slot(i: u8) -> std::path::PathBuf { dir().join(format!("slot{i}.ini")) }
+thread_local! { static SLOT_AT: std::cell::Cell<[Option<(std::time::Instant, Option<std::time::SystemTime>)>; 4]> = const { std::cell::Cell::new([None; 4]) }; }
+/// 方案文件的保存时间。设置页每次重画（鼠标划过、滚动的每一帧）都要显示它，一秒内不重复询问磁盘；保存后用 slot_touch 立刻作废
+fn slot_time(i: u8) -> Option<std::time::SystemTime> {
+    let mut v = SLOT_AT.get();
+    if let Some((at, t)) = v[i as usize & 3] { if at.elapsed().as_millis() < 1000 { return t; } }
+    let t = slot(i).metadata().and_then(|m| m.modified()).ok();
+    v[i as usize & 3] = Some((std::time::Instant::now(), t));
+    SLOT_AT.set(v);
+    t
+}
+fn slot_touch() { SLOT_AT.set([None; 4]); }
 fn px(v: f32) -> String { format!("{v:.0}") }
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 
@@ -404,7 +415,7 @@ impl App {
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.slots"));
         for i in 1..=3u8 {
-            let have = slot(i).metadata().and_then(|m| m.modified()).ok().map(|t| t.elapsed().map(|d| d.as_secs()).unwrap_or(0));
+            let have = slot_time(i).map(|t| t.elapsed().map(|d| d.as_secs()).unwrap_or(0));
             r.row();
             g.text(&t!("set.slot", i), R::new(Rows::X, r.y, 70.0, 38.0), 13.0, false, Al::L, g.fg());
             g.text(&match have { None => t!("set.slot.none").into(), Some(s) if s < 60 => t!("set.slot.now").into(), Some(s) => t!("set.slot.ago", crate::monitor::span(s)) }, R::new(Rows::X + 74.0, r.y, 200.0, 38.0), 11.5, false, Al::L, g.fg2());
@@ -1151,7 +1162,7 @@ impl App {
             Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
             Act::Accent(c) => (self.cfg.accent, self.cfg.accent_auto) = (c, false),
-            Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); return self.draw_pop(); }
+            Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); slot_touch(); return self.draw_pop(); }
             Act::Slot(i, false) => {
                 let Ok(s) = std::fs::read_to_string(slot(i)) else { return };
                 if self.undo.is_none() { self.undo = Some(old.clone()); }

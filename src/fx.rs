@@ -263,14 +263,39 @@ const LATE: u32 = 10;
 pub fn arm(on: bool) { ARMED.store(on, Ordering::Relaxed); }
 /// 刚点过托盘右键：随后出现的窗口多半是菜单
 pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
+/// 眼线程的编号，以及叫它挂上、摘下系统事件钩子的消息（钩子只能由挂它的线程摘）
+static EYE_TID: AtomicU32 = AtomicU32::new(0);
+const EYE_ON: u32 = WM_APP + 1;
+const EYE_OFF: u32 = WM_APP + 2;
+/// 关掉了打开动画：摘下钩子。否则全系统每个窗口、控件的创建销毁显示隐藏都会白白叫醒眼线程
+pub fn blind() {
+    arm(false);
+    let t = EYE_TID.load(Ordering::Relaxed);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_OFF, WPARAM(0), LPARAM(0)); } }
+}
 pub fn eye(ui: HWND) {
-    if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 { return; }
+    if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 {
+        let t = EYE_TID.load(Ordering::Relaxed);
+        if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_ON, WPARAM(0), LPARAM(0)); } }
+        return;
+    }
     let _ = std::thread::Builder::new().name("eye".into()).stack_size(256 * 1024).spawn(|| unsafe {
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
-        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let watch = || SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let mut hook = watch();
         let mut m = MSG::default();
+        // 先让消息队列建好，再公布线程号
+        let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
+        EYE_TID.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            if m.message == WM_TIMER {
+            if m.hwnd.0.is_null() && m.message == EYE_ON {
+                if hook.0.is_null() { hook = watch(); }
+            } else if m.hwnd.0.is_null() && m.message == EYE_OFF {
+                if !hook.0.is_null() { let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook); hook = HWINEVENTHOOK::default(); }
+                // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
+                let v = std::mem::take(&mut *PREP.lock().unwrap());
+                for (id, _, done) in v { if done { fade(hw(id), false); } quiet(hw(id), false); }
+            } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
                 let old: Vec<isize> = v.iter().filter(|x| x.1.elapsed() > HOLD).map(|x| x.0).collect();
                 v.retain(|x| !old.contains(&x.0));
@@ -289,7 +314,8 @@ fn tick() { if TICK.load(Ordering::Relaxed) == 0 { TICK.store(unsafe { SetTimer(
 fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0 } }
 /// 趁窗口还没显示、应用又恰好在处理消息，提前藏好；返回还有没有要等的
 fn early() -> bool {
-    let v = PREP.lock().unwrap().clone();
+    // 没等到「销毁了」的通知就消失的窗口不再留着
+    let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
     let mut left = false;
     for (id, t, done) in v {
         let h = hw(id);
@@ -415,7 +441,9 @@ impl Gpu {
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
             let dxgi: IDXGIDevice = dev.cast()?;
             let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let (v, p) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
+            // 着色器只编译一次：空闲几秒就会释放显卡资源，下次动画重建时不必再编译
+            static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
             dev.CreateVertexShader(&v, None, Some(&mut vs))?;
             dev.CreatePixelShader(&p, None, Some(&mut ps))?;
@@ -788,7 +816,7 @@ impl Fx {
                 if !zoomed && ((n.w() - b0.w()).abs() > 1.0 || (n.h() - b0.h()).abs() > 1.0) { return Ok(()); }
                 if cap.tex.is_some() { break n; }
             }
-            std::thread::sleep(Duration::from_millis(3));
+            std::thread::sleep(Duration::from_millis(8));
         };
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
