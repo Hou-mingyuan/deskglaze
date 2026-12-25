@@ -214,7 +214,7 @@ impl App {
             "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
                 let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-                let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
+                let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
                 Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
             }).collect(),
             // 应用只能查到一个图标位置，托盘只放在主位

@@ -18,16 +18,113 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub type Pixels = (u32, Vec<u8>);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Win {
     pub hwnd: isize,
-    /// 归组键：打包应用用 AUMID，桌面应用用小写 exe 路径，网页应用两者相加
+    /// 归组键：打包应用用 AUMID，桌面应用用小写 exe 路径，网页应用两者相加，Java / Python 程序见 Prog
     pub key: String,
     pub exe: String,
     pub aumid: String,
     pub title: String,
     /// 所在的显示器
     pub mon: isize,
+    /// Java / Python 程序怎样再次打开：(程序, 参数)；空的是没有把握，不能固定
+    pub open: (String, String),
+}
+
+/// 由 Java、Python 代为启动的程序。它们的 exe 都一样，要看命令行才知道是谁
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prog {
+    pub key: String,
+    /// 再次打开用的参数。命令行里可能有登录令牌（Minecraft 就是），而固定项要写进配置文件，
+    /// 所以只有「几个无害的选项 + 完整路径的 jar 或脚本」才给，其余一律留空
+    pub args: String,
+}
+
+/// 是不是代为启动别的程序的 exe
+pub fn host(exe: &str) -> Option<&'static str> {
+    let e = exe.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    let n = e.strip_suffix(".exe")?;
+    if n == "java" || n == "javaw" { return Some("java"); }
+    // python、pythonw、python3.13 等
+    let v = n.strip_prefix("python")?;
+    v.strip_prefix('w').unwrap_or(v).chars().all(|c| c.is_ascii_digit() || c == '.').then_some("python")
+}
+
+/// 从参数（不含 exe 本身）认出是哪个程序；直接打开解释器的返回 None
+pub fn prog(exe: &str, args: &[String]) -> Option<Prog> {
+    let h = host(exe)?;
+    let full = |s: &str| s.as_bytes().get(1..3) == Some(b":\\") || s.as_bytes().get(1..3) == Some(b":/");
+    let (mut i, mut safe) = (0, true);
+    while let Some(a) = args.get(i) {
+        let next = args.get(i + 1);
+        let (id, file) = match (h, a.as_str()) {
+            ("java", "-jar") => (next?, true),
+            ("java", "-m" | "--module") | ("python", "-m") => (next?, false),
+            ("java", "-cp" | "-classpath" | "--class-path" | "-p" | "--module-path" | "--upgrade-module-path" | "--add-modules" | "--limit-modules" | "--add-opens" | "--add-exports" | "--add-reads")
+            | ("python", "-W" | "-X") => { safe = false; i += 2; continue; }
+            ("python", "-c" | "-") => return None,
+            (_, s) if s.starts_with(['-', '@']) => {
+                safe &= if h == "java" { ["-X", "-ea", "-Dfile.encoding=", "-Dsun.", "-Dswing.", "-Dawt."].iter().any(|p| s.starts_with(p)) } else { !s.starts_with("--") && s.len() <= 4 };
+                i += 1;
+                continue;
+            }
+            // Java 的主类没有类路径打不开；Python 的就是脚本
+            _ => (a, h == "python"),
+        };
+        let end = if a == id { i + 1 } else { i + 2 };
+        let ok = safe && file && full(id) && end == args.len() && !args.iter().any(|a| a.contains(['|', '"', '\n', '\r']) || a.ends_with('\\'));
+        return Some(Prog {
+            key: format!("{h}|{}", id.replace('/', "\\").to_lowercase()),
+            args: if ok { args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ") } else { String::new() },
+        });
+    }
+    None
+}
+
+fn split_cmd(s: &str) -> Vec<String> {
+    if s.trim().is_empty() { return vec![]; }
+    unsafe {
+        let mut n = 0;
+        let p = CommandLineToArgvW(&HSTRING::from(s), &mut n);
+        if p.is_null() { return vec![]; }
+        let v = (0..n as usize).map(|i| (*p.add(i)).to_string().unwrap_or_default()).collect();
+        let _ = LocalFree(Some(HLOCAL(p as _)));
+        v
+    }
+}
+/// 只有参数、没有 exe 的一段（快捷方式、固定项里的）
+fn split_args(s: &str) -> Vec<String> { split_cmd(&format!("x {s}")).into_iter().skip(1).collect() }
+
+#[link(name = "ntdll")]
+unsafe extern "system" { fn NtQueryInformationProcess(h: HANDLE, class: i32, buf: *mut std::ffi::c_void, len: u32, need: *mut u32) -> i32; }
+
+/// 进程的命令行。可能含有令牌、密码，不要写进日志和配置
+fn cmd_of(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // 60 是 ProcessCommandLineInformation：开头一个 UNICODE_STRING，文字紧跟在后面
+        let mut need = 0u32;
+        NtQueryInformationProcess(h, 60, std::ptr::null_mut(), 0, &mut need);
+        let mut b = vec![0u64; (need as usize).clamp(16, 1 << 17).div_ceil(8)];
+        let r = NtQueryInformationProcess(h, 60, b.as_mut_ptr() as _, (b.len() * 8) as u32, &mut need);
+        let _ = CloseHandle(h);
+        if r < 0 { return None; }
+        let u = &*(b.as_ptr() as *const UNICODE_STRING);
+        if u.Buffer.is_null() { return None; }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(u.Buffer.0, u.Length as usize / 2)))
+    }
+}
+
+/// 这个进程在运行哪个 Java / Python 程序，以及用什么再次打开
+fn prog_of(pid: u32, exe: &str) -> Option<(Prog, String)> {
+    host(exe)?;
+    let v = split_cmd(&cmd_of(pid)?);
+    let p = prog(exe, v.get(1..)?)?;
+    // 虚拟环境里的 python 会转去运行原版，命令行里留着的才是虚拟环境的那个
+    let a = &v[0];
+    let via = a.contains(":\\") && host(a) == host(exe) && std::path::Path::new(a).is_file();
+    Some((p, if via { a.clone() } else { exe.into() }))
 }
 
 pub fn exe_of(pid: u32) -> Option<String> {
@@ -108,7 +205,7 @@ pub fn key_for(exe: &str, aumid: &str) -> String {
 }
 
 pub struct Tasks {
-    cache: HashMap<isize, (u32, String, String)>,
+    cache: HashMap<isize, (u32, String, String, Option<(Prog, String)>)>,
     vdm: Option<IVirtualDesktopManager>,
 }
 
@@ -157,12 +254,16 @@ impl Tasks {
                 let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
                 // UWP 宿主窗口可能尚未写入 AUMID，下次再认
                 if exe.to_lowercase().ends_with("applicationframehost.exe") && aumid.is_empty() { continue; }
-                self.cache.insert(id, (pid, exe, aumid));
+                let prog = prog_of(pid, &exe);
+                self.cache.insert(id, (pid, exe, aumid, prog));
             }
-            let (_, exe, aumid) = self.cache[&id].clone();
+            let (_, exe, aumid, prog) = self.cache[&id].clone();
             let title = title_of(h);
             if title.is_empty() && exe.is_empty() { continue; }
-            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title, mon: crate::view::note_mon(id) });
+            // 商店版 Python 不能直接从安装目录打开
+            let open = prog.as_ref().filter(|p| !p.0.args.is_empty() && !exe.to_lowercase().contains("\\windowsapps\\")).map(|p| (p.1.clone(), p.0.args.clone())).unwrap_or_default();
+            let key = prog.map(|p| p.0.key).unwrap_or_else(|| key_for(&exe, &aumid));
+            out.push(Win { hwnd: id, key, exe, aumid, title, mon: crate::view::note_mon(id), open });
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
         crate::view::keep_mons(|k| out.iter().any(|w| w.hwnd == k));
@@ -331,6 +432,42 @@ pub fn window_icon(h: isize) -> Option<Pixels> {
     }
 }
 
+/// 把窗口现在的图标存成 ico。固定了的 Java / Python 程序没在运行时也要显示自己的图标
+pub fn keep_icon(h: isize, key: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let (n, px) = window_icon(h)?;
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut s);
+    let d = crate::config::dir().join("icons");
+    std::fs::create_dir_all(&d).ok()?;
+    let f = d.join(format!("{:016x}.ico", s.finish()));
+    std::fs::write(&f, ico(n, &px)?).ok()?;
+    Some(f.to_string_lossy().into_owned())
+}
+
+/// 是不是 keep_icon 存的。交给系统取的话会当成缩略图，缩小还加一圈边框
+pub fn kept_icon(f: &str) -> bool { f.ends_with(".ico") && std::path::Path::new(f).parent().is_some_and(|p| p == crate::config::dir().join("icons")) }
+
+/// 预乘的 BGRA → 只有一张图的 ico
+fn ico(n: u32, px: &[u8]) -> Option<Vec<u8>> {
+    if !(1..=256).contains(&n) || px.len() != (n * n * 4) as usize { return None; }
+    let mask = n.div_ceil(32) * 4 * n;
+    let mut o = vec![0, 0, 1, 0, 1, 0, n as u8, n as u8, 0, 0, 1, 0, 32, 0];
+    o.extend((40 + n * n * 4 + mask).to_le_bytes());
+    o.extend(22u32.to_le_bytes());
+    // BITMAPINFOHEADER：高度是颜色和遮罩两张加起来的
+    for v in [40, n, n * 2, 1 | 32 << 16, 0, n * n * 4 + mask, 0, 0, 0, 0] { o.extend(v.to_le_bytes()); }
+    for row in px.chunks_exact(n as usize * 4).rev() {
+        for p in row.chunks_exact(4) {
+            let a = p[3] as u32;
+            let c = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
+            o.extend([c(p[0]), c(p[1]), c(p[2]), p[3]]);
+        }
+    }
+    o.resize(o.len() + mask as usize, 0);
+    Some(o)
+}
+
 pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
     unsafe {
         let mut i = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
@@ -496,7 +633,9 @@ pub fn display_name(target: &str) -> Option<String> {
 }
 
 /// 快捷方式 → (目标 exe, AUMID)
-pub fn resolve_link(path: &str) -> Option<(String, String)> {
+pub fn resolve_link(path: &str) -> Option<(String, String)> { read_link(path).map(|l| (l.0, l.1)) }
+/// 快捷方式 → (目标 exe, AUMID, 参数)
+fn read_link(path: &str) -> Option<(String, String, String)> {
     unsafe {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         l.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
@@ -504,8 +643,16 @@ pub fn resolve_link(path: &str) -> Option<(String, String)> {
         let _ = l.GetPath(&mut b, std::ptr::null_mut(), 0);
         let n = b.iter().position(|&c| c == 0).unwrap_or(0);
         let id = l.cast::<IPropertyStore>().ok().and_then(|p| prop_string(&p, &PKEY_AppUserModel_ID)).unwrap_or_default();
-        Some((String::from_utf16_lossy(&b[..n]), id))
+        // 参数可以很长，放不下就当没有
+        let mut a = vec![0u16; 8192];
+        let args = l.GetArguments(&mut a).ok().map(|_| String::from_utf16_lossy(&a[..a.iter().position(|&c| c == 0).unwrap_or(0)])).unwrap_or_default();
+        Some((String::from_utf16_lossy(&b[..n]), id, args))
     }
+}
+
+/// 固定项 → 归组键。目标是 Java / Python 时要看参数才知道是哪个程序
+pub fn pin_key(t: &str, args: &str) -> String {
+    prog(t, &split_args(args)).map(|p| p.key).unwrap_or_else(|| target_key(t))
 }
 
 /// 固定项目标 → 归组键
@@ -517,11 +664,11 @@ pub fn target_key(t: &str) -> String {
         return a.to_lowercase();
     }
     if t.to_lowercase().ends_with(".lnk") {
-        if let Some((exe, id)) = resolve_link(t) {
+        if let Some((exe, id, args)) = read_link(t) {
             if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
                 return format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase();
             }
-            return key_for(&exe, &id);
+            return prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
         }
     }
     t.to_lowercase()
@@ -669,7 +816,9 @@ pub fn launch(target: &str, args: &str) {
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (f, p) = (HSTRING::from(&t), HSTRING::from(&a));
-        let dir = std::path::Path::new(&t).parent().filter(|_| t.contains(":\\")).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
+        // Java / Python 程序常按当前文件夹找资源，用 jar 或脚本所在的，和双击打开时一样
+        let own = host(&t).and_then(|_| split_args(&a).pop()).filter(|f| f.contains(":\\")).unwrap_or_else(|| t.clone());
+        let dir = std::path::Path::new(&own).parent().filter(|_| t.contains(":\\")).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
         let mut i = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()), lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
             lpParameters: if a.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) },
@@ -1457,5 +1606,68 @@ mod tests {
             let sz = size.expect("minimized window should still provide a DWM thumbnail");
             assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
+    }
+}
+
+#[cfg(test)]
+mod prog_tests {
+    use super::*;
+    const JW: &str = "C:\\Program Files\\Java\\bin\\javaw.exe";
+    fn p(exe: &str, a: &str) -> Option<Prog> { prog(exe, &split_args(a)) }
+
+    #[test]
+    fn hosts() {
+        for e in [JW, "java.exe", "D:\\py\\python.exe", "pythonw.exe", "python3.13.exe", "pythonw3.exe"] { assert!(host(e).is_some(), "{e}"); }
+        for e in ["", "java", "javac.exe", "pythonista.exe", "C:\\java\\idea64.exe", "C:\\x\\java.lnk"] { assert!(host(e).is_none(), "{e}"); }
+    }
+
+    #[test]
+    fn minecraft_is_named_but_its_token_is_not_kept() {
+        let m = p(JW, "-Xmx2G -Djava.library.path=C:\\n -cp C:\\a.jar;C:\\b.jar net.minecraft.client.main.Main --username me --accessToken SECRET").unwrap();
+        assert_eq!(m, Prog { key: "java|net.minecraft.client.main.main".into(), args: String::new() });
+        // 参数在 jar 后面的也一样
+        assert_eq!(p(JW, "-jar D:\\x.jar --token SECRET").unwrap().args, "");
+        assert_eq!(p(JW, "-Dpassword=SECRET -jar D:\\x.jar").unwrap().args, "");
+    }
+
+    #[test]
+    fn simple_programs_can_reopen() {
+        let a = p(JW, "-Xmx1G -jar \"D:\\my app\\A.jar\"").unwrap();
+        assert_eq!(a, Prog { key: "java|d:\\my app\\a.jar".into(), args: "-Xmx1G -jar \"D:\\my app\\A.jar\"".into() });
+        // 存下来的参数再读一次，还是同一个程序
+        assert_eq!(pin_key("E:\\other\\java.exe", &a.args), a.key);
+        assert_eq!(p("python.exe", "-u D:/t/a.py").unwrap(), Prog { key: "python|d:\\t\\a.py".into(), args: "-u D:/t/a.py".into() });
+        // 不知道当前文件夹，相对路径不能固定
+        assert_eq!(p("pythonw.exe", "a.py").unwrap().args, "");
+        assert_eq!(p("python.exe", "-m idlelib").unwrap(), Prog { key: "python|idlelib".into(), args: String::new() });
+        for a in ["", "-c print(1)", "-jar"] { assert!(p(JW, a).is_none() || a.starts_with("-c"), "{a}"); }
+        assert!(p("python.exe", "-c print(1)").is_none() && p("notepad.exe", "D:\\a.py").is_none());
+    }
+
+    #[test]
+    fn other_apps_keep_their_key() {
+        assert_eq!(pin_key("C:\\App\\A.exe", "--x"), "c:\\app\\a.exe");
+        assert_eq!(pin_key(JW, ""), JW.to_lowercase());
+    }
+
+    #[test]
+    fn own_command_line() {
+        let v = split_cmd(&cmd_of(std::process::id()).unwrap());
+        assert_eq!(v, std::env::args().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ico_reads_back() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let mut px = vec![0u8; 32 * 32 * 4];
+        px[..4].copy_from_slice(&[10, 20, 200, 255]);
+        px[4..8].copy_from_slice(&[0, 64, 128, 128]);
+        let f = std::env::temp_dir().join(format!("deskglaze-ico-{}.ico", std::process::id()));
+        std::fs::write(&f, ico(32, &px).unwrap()).unwrap();
+        let r = image_icon(f.to_str().unwrap(), 32);
+        let _ = std::fs::remove_file(&f);
+        let (n, o) = r.unwrap();
+        assert_eq!((n, o.len()), (32, px.len()));
+        assert!(o.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 2));
     }
 }

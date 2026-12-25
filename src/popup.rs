@@ -31,7 +31,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 #[derive(Clone, Debug)]
 pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
-    Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Shut(&'static str), Settings, Quit,
+    Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), Shift(u8, i32),
@@ -191,24 +191,30 @@ fn wifi_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
     String::new()
 }
 
+/// 电脑能休眠时，在「睡眠」后面加上「休眠」
+fn with_hibernate(mut v: Vec<Mi>, can: bool) -> Vec<Mi> {
+    if let Some(i) = v.iter().position(|m| matches!(m.act, Act::Sleep)).filter(|_| can) { v.insert(i + 1, mi(t!("menu.hibernate"), Act::Hibernate)); }
+    v
+}
+
 fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.into() } }
 
 impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
-        vec![
+        with_hibernate(vec![
             mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
             mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())), sep(),
             mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
             mi(t!("menu.quit"), Act::Quit),
-        ]
+        ], sys::can_hibernate())
     }
     pub fn user_menu(&self) -> Vec<Mi> {
-        vec![
+        with_hibernate(vec![
             head(&crate::user::get().0), mi(t!("menu.account"), l("ms-settings:yourinfo")), mi(t!("menu.signin"), l("ms-settings:signinoptions")), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
             mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))),
-        ]
+        ], sys::can_hibernate())
     }
     pub fn app_menu(&self) -> Vec<Mi> {
         let Some(w) = self.active() else { return vec![mi(t!("menu.explorer"), l("explorer.exe")), mi(t!("menu.display"), l("ms-settings:display")), mi(t!("menu.personalize"), l("ms-settings:personalization"))] };
@@ -262,10 +268,12 @@ impl App {
                 push(t!("menu.recent"), rec);
                 push(t!("menu.tasks"), tk);
                 let open = if it.wins.is_empty() {
-                    it.tray.then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::Tray(h, u)).unwrap_or_else(|| l(&it.target))
-                } else { l(&it.target) };
-                v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
-                v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
+                    it.tray.then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::Tray(h, u)).unwrap_or_else(|| Act::Launch(it.target.clone(), it.args.clone()))
+                } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                if it.can_open() {
+                    v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
+                    v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
+                }
                 v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
                 if !it.icon.is_empty() { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
                 if !exe.is_empty() && !id.contains('!') { v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{exe}\"")))); }
@@ -1478,6 +1486,7 @@ impl App {
             Act::ClearIcon(k) => self.set_icon(&k, String::new()),
             Act::Lock => sys::lock(),
             Act::Sleep => sys::sleep(),
+            Act::Hibernate => sys::hibernate(),
             Act::Shut(x) => sys::shutdown(x),
             Act::Settings => self.open(Kind::Settings, At::Center),
             Act::Quit => unsafe { let _ = PostMessageW(Some(self.ctl), WM_CLOSE, WPARAM(0), LPARAM(0)); },

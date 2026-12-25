@@ -17,6 +17,10 @@ pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool }
 impl Item {
     /// 固定的本地文件夹（网络路径不查，免得卡住）
+    /// 目标是 Java / Python 的，图标和身份都要看窗口
+    pub fn hosted(&self) -> bool { self.key.contains('|') && tasks::host(&self.target).is_some() }
+    /// 再次打开的办法没有把握的（如 Minecraft，要由它的启动器打开）不能固定，也不能新开窗口
+    pub fn can_open(&self) -> bool { !self.hosted() || !self.args.is_empty() }
     pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
@@ -368,7 +372,7 @@ impl App {
         let mut v = vec![];
         if self.cfg.apps_button { v.push(mk(K::Apps, t!("dock.apps"), "#apps")); }
         for p in &self.cfg.pins {
-            let key = old.iter().find(|i| i.k == K::App && i.target == p.target).map(|i| i.key.clone()).unwrap_or_else(|| tasks::target_key(&p.target));
+            let key = old.iter().find(|i| i.k == K::App && i.target == p.target && i.args == p.args).map(|i| i.key.clone()).unwrap_or_else(|| tasks::pin_key(&p.target, &p.args));
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
         }
         let mut running = vec![];
@@ -377,11 +381,11 @@ impl App {
             match hit {
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
                 None => {
-                    let target = if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
+                    let target = if !w.open.0.is_empty() { w.open.0.clone() } else if w.key.contains('|') { w.exe.clone() } else if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: String::new(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
+                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
                 }
             }
         }
@@ -774,7 +778,7 @@ impl App {
         if k == K::Plug { let (a, b) = (self.dock.items[from].target.clone(), self.dock.items[to].target.clone()); self.plug_move(&a, &b); }
         let pin = self.dock.items[to].pinned;
         // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
-        if self.dock.items[from].pinned && !pin { return; }
+        if self.dock.items[from].pinned && !pin || pin && !self.dock.items[from].can_open() { return; }
         let mut it = self.dock.items.remove(from);
         it.pinned = pin;
         self.dock.items.insert(to, it);
@@ -806,7 +810,7 @@ impl App {
         self.untimer(T_HOVER);
         self.dock.armed = false;
         self.dock.hover_mute = Some((key.to_string(), cursor_pt()));
-        if out { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != key && i.target == q.target)); } else { self.save_pins(); }
+        if out { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != key && i.target == q.target && i.args == q.args)); } else { self.save_pins(); }
         self.cfg.save();
         self.sync_dock();
         if key.starts_with("#plug:") { self.home(|a| a.draw_prefs()); }
@@ -855,6 +859,9 @@ impl App {
     }
 
     pub fn save_pins(&mut self) {
+        for i in self.dock.items.iter_mut().filter(|i| i.k == K::App && i.pinned && i.icon.is_empty() && i.hosted()) {
+            if let Some(f) = i.wins.first().and_then(|h| tasks::keep_icon(*h, &i.key)) { self.icons.forget(&f); i.icon = f; }
+        }
         self.cfg.pins = self.dock.items.iter().filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: i.icon.clone() }).collect();
     }
 
@@ -867,7 +874,7 @@ impl App {
             if key.starts_with(crate::launcher::PREFIX) { keys.push(tasks::target_key(key)); }
             let name = self.dock.items.iter().find(|i| keys.contains(&i.key)).map(|i| i.name.clone());
             if let Some(n) = name { keys.extend(APPS.lock().unwrap().iter().filter(|a| a.name == n).map(|a| a.target.clone())); }
-            for p in self.cfg.pins.iter_mut() { if self.dock.items.iter().any(|i| i.target == p.target && keys.contains(&i.key)) { p.icon.clear(); } }
+            for p in self.cfg.pins.iter_mut() { if self.dock.items.iter().any(|i| i.target == p.target && i.args == p.args && keys.contains(&i.key)) { p.icon.clear(); } }
         }
         keys.sort();
         keys.dedup();

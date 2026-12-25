@@ -98,14 +98,16 @@ impl Icons {
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             while let Ok((key, target, win, size)) = rx.recv() {
-                let px = match target.as_str() {
+                // Java / Python 程序自己的图标只有窗口上有，exe 的是 Java、Python 的
+                let own = if win != 0 && tasks::host(&target).is_some() { tasks::window_icon(win) } else { None };
+                let px = own.or_else(|| match target.as_str() {
                     "bin:0" => tasks::stock_icon(SIID_RECYCLER),
                     "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
                     "" => None,
                     // 指明是图片的（通知头像等）不看扩展名：应用存的头像常常没有
-                    t if key.starts_with(PIC) || tasks::is_image(t) => tasks::image_icon(t, size),
+                    t if key.starts_with(PIC) || tasks::is_image(t) || tasks::kept_icon(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
-                }.or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
+                }).or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
                 let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
@@ -224,6 +226,10 @@ impl Icons {
         let _ = self.tx.send((key.into(), target.into(), win, size));
         None
     }
+    /// 重新读取，读到之前仍显示原来的
+    pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
+        if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size)); }
+    }
     /// 返回 (有应用列表的图标, 有其他图标)
     fn drain(&self, g: &Gfx) -> (bool, bool) {
         ICON_NOTED.store(false, SeqCst);
@@ -292,6 +298,8 @@ pub struct App {
     /// 正在按住或拖动的托盘图标
     pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
+    /// 图标可能换了的 Java / Python 窗口，下次刷新时重新读取
+    redo_icon: Vec<isize>,
     /// 前台窗口的位置与最大化状态，变化时才重新判断
     fit: (isize, bool, [i32; 4]),
     /// 触发角：鼠标在哪个角、停了几拍
@@ -435,7 +443,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
@@ -785,7 +793,15 @@ impl App {
                 self.pending_launch = None;
             }
         }
+        // 这类程序多是先出窗口、后设图标
+        let fresh: Vec<isize> = w.iter().filter(|n| tasks::host(&n.exe).is_some() && !self.wins.iter().any(|o| o.hwnd == n.hwnd)).map(|n| n.hwnd).collect();
+        self.redo_icon.extend(fresh);
         self.wins = w;
+        for h in std::mem::take(&mut self.redo_icon) {
+            for i in self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others)).filter(|i| i.icon.is_empty() && i.wins.first() == Some(&h) && i.hosted()) {
+                self.icons.again(&i.icon_key(), &i.target, h, 96);
+            }
+        }
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
@@ -1099,6 +1115,8 @@ impl App {
                     self.no_fx.retain(|x| *x != h);
                     if self.tray_at.is_some_and(|t| t.elapsed().as_millis() < 1500) { self.no_fx.truncate(31); self.no_fx.insert(0, h); }
                 }
+                // 6 是标题或图标变了
+                if c & 0xFF == 6 && !self.redo_icon.contains(&h) && self.wins.iter().any(|w| w.hwnd == h && tasks::host(&w.exe).is_some()) { self.redo_icon.push(h); }
                 match c & 0xFF {
                     6 if c & 0x8000 != 0 => if h != self.fg && self.flash.insert(h) {
                         // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算

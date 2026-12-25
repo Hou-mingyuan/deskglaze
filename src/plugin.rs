@@ -211,6 +211,8 @@ pub struct Plugin {
     base: Vec<Line>,
     pub on: bool,
     pub bar: Line,
+    /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
+    pub wide: String,
     menu: Vec<Line>,
     next: Option<Instant>,
     /// 含 {left:…} 的原文；没有倒计时就是空的。bar、ui 里放的是算好的
@@ -362,7 +364,8 @@ struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, ne
 struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
 fn speed(b: f64) -> String {
-    match b { b if b >= 1e6 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
+    // 满 100M 不要小数，免得又变长
+    match b { b if b >= 99.95e6 => format!("{:.0}M/s", b / 1e6), b if b >= 999.5e3 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
 }
 
 impl Sampler {
@@ -422,6 +425,13 @@ impl Sampler {
             "self" => (private_bytes() >> 20).to_string(),
             _ => return None,
         })
+    }
+    /// 把会跳动的数字换成最长的样子；没有这样的数字就是空的
+    fn widest(t: &str, total: impl FnOnce() -> String) -> String {
+        const V: [(&str, &str); 5] = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", "88.8M/s"), ("{up}", "88.8M/s")];
+        if !t.contains("{mem_used}") && !V.iter().any(|v| t.contains(v.0)) { return String::new(); }
+        let o = V.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
+        if o.contains("{mem_used}") { o.replace("{mem_used}", &total()) } else { o }
     }
     fn expand(&mut self, t: &str, nic: &str) -> String {
         // 大多数文字没有变量
@@ -693,6 +703,8 @@ impl Host {
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
                     b = Line { text: self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
+                    let w = Sampler::widest(&p.text, || self.s.var("mem_total", "").unwrap_or_default());
+                    p.wide = if w.is_empty() { w } else { self.s.expand(&w, nic) };
                     if !p.value.is_empty() { b.value = self.s.expand(&p.value, nic).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
                     sub = self.s.expand(&p.sub_t, nic);
                 }
@@ -782,6 +794,18 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbers_keep_their_width() {
+        let w = |t: &str| Sampler::widest(t, || "31.9".into());
+        assert_eq!(w("↓{down}  ↑{up}"), "↓88.8M/s  ↑88.8M/s");
+        assert_eq!(w("CPU {cpu}% {mem_used}/{mem_total}G"), "CPU 100% 31.9/{mem_total}G");
+        // 歌名、时间、固定文字不预留
+        for t in ["", "你好", "{title}", "{time:HH:mm}"] { assert_eq!(w(t), ""); }
+        // 任何网速都不比预留的长
+        for b in [0.0, 999.0, 1e3, 999.4e3, 999.6e3, 1e6, 99.94e6, 99.96e6, 125e6, 999e6] { assert!(speed(b).len() <= "88.8M/s".len(), "{}", speed(b)); }
+        assert_eq!((speed(1.25e6), speed(112e6), speed(20e3)), ("1.2M/s".into(), "112M/s".into(), "20K/s".into()));
+    }
+
     #[test]
     fn lineup() {
         let p = |id: &str, place| Plugin { id: id.into(), place, ..Default::default() };

@@ -492,6 +492,17 @@ pub fn sleep() {
         if !SetSuspendState(false, false, false) { crate::config::log("睡眠失败"); }
     });
 }
+/// 电脑支持、并且开启了休眠
+pub fn can_hibernate() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    unsafe { GetPwrCapabilities(&mut c) && c.SystemS4 && c.HiberFilePresent }
+}
+pub fn hibernate() {
+    std::thread::spawn(|| unsafe {
+        shutdown_privilege();
+        if !SetSuspendState(true, false, false) { crate::config::log("休眠失败"); }
+    });
+}
 unsafe fn shutdown_privilege() {
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
