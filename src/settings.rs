@@ -968,7 +968,12 @@ impl App {
             r.pick(t!("set.place"), "bar_pos", &[t!("set.top"), t!("set.bar.bottom")]);
             r.flip(t!("set.bar.hide"), "bar_autohide");
             if self.cfg.bar_autohide { r.note(t!("set.bar.hide.note")); }
-            if self.cfg.has("tasks") { r.flip(t!("set.task_names"), "task_names"); r.note(t!("set.tasks.note")); }
+            if self.cfg.has("tasks") {
+                r.flip(t!("set.task_names"), "task_names");
+                // 平时在 Dock 页；Dock 关着时那一页只剩总开关，而任务图标也归它管，就放到这里
+                if !self.cfg.dock { r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here")); }
+                r.note(t!("set.tasks.note"));
+            }
             r.head(t!("set.user"));
             r.switch(t!("set.user.show"), t!("set.user.sub"), self.cfg.zone_of(12) < 3, Act::Toggle("user"));
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
