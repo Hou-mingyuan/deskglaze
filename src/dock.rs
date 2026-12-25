@@ -182,8 +182,10 @@ pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
     pub items: Vec<Item>,
-    /// 运行中但按设置不显示的应用（顶栏仍要用到名称）
+    /// 运行中但不显示的应用：设置里关掉了，或者窗口都在别的虚拟桌面上（顶栏、灵动岛仍要用到名称）
     pub others: Vec<Item>,
+    /// 各应用的先后，包括眼下在别的虚拟桌面上的
+    order: Vec<String>,
     /// 鼠标（逻辑坐标）；None 表示不在 Dock 上
     pub mouse: Option<(f32, f32)>,
     last_x: f32,
@@ -257,6 +259,7 @@ impl Dock {
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
         Ok(Dock {
+            order: vec![],
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
             bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
@@ -363,6 +366,14 @@ pub fn unread(t: &str) -> Option<String> {
     (!n.is_empty() && n.len() < 5 && n != "0" && (rest.starts_with(')') || rest.starts_with('）'))).then(|| if plus || n.len() > 2 { "99+".into() } else { n })
 }
 
+/// 各应用的先后。now 是刚才列着的，可能拖动过，照它的来；其余的在别的虚拟桌面上，留在原来的位置，切回去时不会乱
+fn keep_order(was: &[String], now: &[&str]) -> Vec<String> {
+    let mut next = now.iter().copied();
+    let mut v: Vec<&str> = was.iter().filter_map(|k| if now.contains(&k.as_str()) { next.next() } else { Some(k) }).collect();
+    v.extend(next);
+    v.into_iter().map(String::from).collect()
+}
+
 impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
@@ -370,8 +381,8 @@ impl App {
         if self.cfg.show_bin { tasks::bin_async(self.ctl); }
         let tray_live = tray::live_entries();
         self.each(|a| a.sync_one(&tray_live));
-        // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
-        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
+        // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放。在别的虚拟桌面上的留着，切过去时不用重新读
+        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE)));
         self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
@@ -402,6 +413,7 @@ impl App {
     }
     fn sync_one(&mut self, tray_live: &[(String, String)]) {
         let mut old = std::mem::take(&mut self.dock.items);
+        let mut order = keep_order(&self.dock.order, &old.iter().filter(|i| i.k == K::App).map(|i| i.key.as_str()).collect::<Vec<_>>());
         old.append(&mut self.dock.others);
         let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false };
         let mut v = vec![];
@@ -410,17 +422,20 @@ impl App {
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target && i.args == p.args).map(|i| i.key.clone()).unwrap_or_else(|| tasks::pin_key(&p.target, &p.args));
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
         }
-        let mut running = vec![];
-        for w in self.wins.iter().filter(|w| self.lists(w)) {
-            let hit = v.iter_mut().chain(running.iter_mut()).find(|i: &&mut Item| i.k == K::App && i.key == w.key);
+        let (mut running, mut others) = (vec![], vec![]);
+        // 别的虚拟桌面上的放到最后看：这边一个窗口都没有的应用才归到 others
+        let (away, here): (Vec<_>, Vec<_>) = self.wins.iter().filter(|w| w.away || self.lists(w)).partition(|w| w.away);
+        for w in here.into_iter().chain(away) {
+            let hit = v.iter_mut().chain(&mut running).chain(&mut others).find(|i: &&mut Item| i.k == K::App && i.key == w.key);
             match hit {
+                Some(_) if w.away => {}
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
                 None => {
                     let target = if !w.open.0.is_empty() { w.open.0.clone() } else if w.key.contains('|') { w.exe.clone() } else if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
+                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
                 }
             }
         }
@@ -435,10 +450,14 @@ impl App {
             }
         }
         // 新出现的应用排在后面，已有的保持顺序
-        running.sort_by_key(|r| old.iter().position(|o| o.key == r.key).unwrap_or(usize::MAX));
+        running.sort_by_key(|r| order.iter().position(|k| *k == r.key).unwrap_or(usize::MAX));
+        let all = || v.iter().chain(&running).chain(&others).filter(|i| i.k == K::App).map(|i| &i.key);
+        order.retain(|k| all().any(|a| a == k));
+        for k in all() { if !order.contains(k) { order.push(k.clone()); } }
+        self.dock.order = order;
         for r in v.iter().chain(running.iter()) { if (!r.wins.is_empty() || r.tray) && old.iter().any(|o| o.key == r.key && o.wins.is_empty() && !o.tray) { self.dock.bounce.remove(&r.key); } }
         // 任务栏按窗口列出时，每个窗口都要有归属
-        if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
+        if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { others.append(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
@@ -450,13 +469,13 @@ impl App {
             v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
         // 单独设过图标的；其次是图标文件夹里同名的图片
-        for i in v.iter_mut().filter(|i| i.k == K::App && i.icon.is_empty()) {
+        for i in v.iter_mut().chain(&mut others).filter(|i| i.k == K::App && i.icon.is_empty()) {
             let exe = if i.exe.is_empty() { &i.target } else { &i.exe };
             let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
-        self.dock.items = v;
+        (self.dock.items, self.dock.others) = (v, others);
         self.layout_dock();
     }
 
@@ -1201,6 +1220,21 @@ mod tests {
         }
         let (k, off) = magnify(&s, 100.0, 0.0, 1.6, 134.0);
         assert!(k.iter().all(|k| *k == 1.0) && off.abs() < 0.001);
+    }
+    #[test]
+    fn order_across_desktops() {
+        let s = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let was = s(&["a", "x", "c"]);
+        // 另一个桌面上只有 x：别的留在原位，切回来还是原来的先后
+        assert_eq!(keep_order(&was, &["x"]), was);
+        assert_eq!(keep_order(&was, &[]), was);
+        // 都列着时照拖动后的来
+        assert_eq!(keep_order(&was, &["c", "a", "x"]), s(&["c", "a", "x"]));
+        // 只在看得见的几个之间拖动：看不见的位置不变
+        assert_eq!(keep_order(&s(&["a", "x", "c", "y"]), &["y", "x"]), s(&["a", "y", "c", "x"]));
+        // 新出现的排在后面；两个固定项指向同一个程序时也不丢
+        assert_eq!(keep_order(&was, &["x", "n"]), s(&["a", "x", "c", "n"]));
+        assert_eq!(keep_order(&s(&["p", "a"]), &["p", "p", "a"]), s(&["p", "p", "a"]));
     }
     #[test]
     fn titles() {

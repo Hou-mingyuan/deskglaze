@@ -956,6 +956,7 @@ impl App {
         r.flip(t!("set.dim"), "dim");
         r.switch(t!("set.badges"), t!("set.badges.sub"), self.cfg.badges, Act::Toggle("badges"));
         r.flip(t!("set.running"), "show_running");
+        r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here"));
         r.flip(t!("set.bin"), "show_bin");
         r.note(t!("set.dock.note"));
     }

@@ -691,6 +691,7 @@ impl App {
         n.save();
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
+        if n.desk_here != old.desk_here { self.wins = self.scan(); }
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -778,9 +779,16 @@ impl App {
         if !self.pending { self.pending = true; self.timer(T_REFRESH, 60); }
     }
 
+    /// 现在的窗口。只显示当前虚拟桌面的窗口时，别的桌面上的不列出；正在闪烁提醒的照样列，系统任务栏也是这样
+    fn scan(&mut self) -> Vec<Win> {
+        let mut v = self.tasks.list();
+        for w in &mut v { w.away &= self.cfg.desk_here && !self.flash.contains(&w.hwnd); }
+        v
+    }
+
     fn refresh(&mut self) {
         self.pending = false;
-        let w = self.tasks.list();
+        let w = self.scan();
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
             let id = f.0 as isize;
@@ -791,7 +799,7 @@ impl App {
             self.flash.remove(&id);
         }
         self.check_full();
-        let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon)).collect::<Vec<_>>();
+        let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon, w.away)).collect::<Vec<_>>();
         let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
         let changed = ids(&w) != ids(&self.wins);
         let badge = changed || badges(&w) != badges(&self.wins);
@@ -829,7 +837,7 @@ impl App {
         }
         self.on_pop(|a| if let Some(Popup { kind: Kind::Preview(k), .. }) = &a.pop {
             let k = k.clone();
-            if !a.wins.iter().any(|w| w.key == k) { a.close_pop(); } else if changed { a.draw_pop(); }
+            if !a.wins.iter().any(|w| w.key == k && !w.away) { a.close_pop(); } else if changed { a.draw_pop(); }
         });
     }
 
@@ -1384,7 +1392,7 @@ impl App {
         self.mask();
         self.wall();
         taskbar::keep_hidden();
-        self.wins = self.tasks.list();
+        self.wins = self.scan();
         self.sync_dock();
         self.arrange();
         self.fit_arm();
