@@ -204,12 +204,16 @@ pub fn compute_apps_drop(kind: &AppsDragKind, pos: (f32, f32), geo: &AppsGeo, gr
             secs.sort_by_key(|s| s.group_idx);
             if secs.len() < 2 { return AppsDrop::None; }
             let sidebar = secs[0].sidebar;
+            let span_bot = |s: &GroupSecGeo| if s.sidebar || s.fold || s.body.h <= 0.0 { s.header.y + s.header.h } else { s.body.y + s.body.h };
             if sidebar {
-                if mx < secs[0].header.x - 24.0 || mx > secs[0].header.x + secs[0].header.w + 48.0 { return AppsDrop::None; }
+                let top = secs[0].header.y - 24.0;
+                let bot = span_bot(secs.last().unwrap()) + 24.0;
+                if mx < secs[0].header.x - 24.0 || mx > secs[0].header.x + secs[0].header.w + 48.0 || my < top || my > bot {
+                    return AppsDrop::None;
+                }
             } else if mx < geo.viewport.x || mx > geo.viewport.x + geo.viewport.w || my < geo.viewport.y - 24.0 || my > geo.viewport.y + geo.viewport.h + 24.0 {
                 return AppsDrop::None;
             }
-            let span_bot = |s: &GroupSecGeo| if s.sidebar || s.fold || s.body.h <= 0.0 { s.header.y + s.header.h } else { s.body.y + s.body.h };
             let slot_pos = secs.iter().position(|s| my < (s.header.y + span_bot(s)) * 0.5).unwrap_or(secs.len());
             let raw_idx = if slot_pos < secs.len() { secs[slot_pos].group_idx } else { secs.last().unwrap().group_idx + 1 };
             if raw_idx == src_idx || raw_idx == src_idx + 1 { return AppsDrop::None; }
@@ -1932,6 +1936,25 @@ mod tests {
         assert!(matches!(compute_apps_drop(&drag_g1, (80.0, 370.0), &geo, &groups), AppsDrop::GroupAt { idx: 2, .. }));
         // G1 留在原处 → None
         assert_eq!(compute_apps_drop(&drag_g1, (80.0, 100.0), &geo, &groups), AppsDrop::None);
+
+        // 分栏侧栏分组拖拽：首项前/末项后有效区允许放置，拖到面板外很远（纵向越界）取消
+        let side_geo = AppsGeo {
+            viewport: R::new(170.0, 50.0, 400.0, 400.0),
+            groups: vec![
+                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(12.0, 120.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 2, fold: false, sidebar: true },
+                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(12.0, 154.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 1, fold: false, sidebar: true },
+                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(12.0, 188.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 0, fold: false, sidebar: true },
+            ],
+            cells: vec![],
+            nav: vec![],
+            tip: None,
+            own_tab: true,
+        };
+        let drag_g3 = AppsDragKind::Group { name: "G3".into() };
+        assert!(matches!(compute_apps_drop(&drag_g3, (60.0, 106.0), &side_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: true, .. }));
+        assert!(matches!(compute_apps_drop(&drag_g1, (60.0, 228.0), &side_geo, &groups), AppsDrop::GroupAt { idx: 2, sidebar: true, .. }));
+        assert_eq!(compute_apps_drop(&drag_g1, (60.0, 450.0), &side_geo, &groups), AppsDrop::None);
+        assert_eq!(compute_apps_drop(&drag_g3, (60.0, 40.0), &side_geo, &groups), AppsDrop::None);
 
         // 方向键导航：第一行第 1 个 → 右到第 2 个 → 下到第二行最近的 C → 上回到 A
         assert_eq!(nav_step(&geo.nav, 0, VK_DOWN.0, false), Some(1));

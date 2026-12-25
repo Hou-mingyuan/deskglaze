@@ -347,6 +347,8 @@ pub struct App {
     pub born: Instant,
     /// 面板上的右键菜单：叠在 pop 之上，不抢焦点，面板保持打开
     pub sub: Option<Popup>,
+    /// 正在等待悬停展开级联子菜单的父菜单句柄（支持任意深度的级联链）
+    pub menu_sub_hwnd: isize,
     /// 右键菜单里启动了别的东西，面板随之关闭
     pub leave: bool,
     /// 这次点击只用来收起菜单，松开时不再触发
@@ -459,7 +461,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
@@ -1123,18 +1125,18 @@ impl App {
         };
         if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.sub.is_some() && h != 0 {
-            if self.is_sub_child(h) { return self.in_sub_child(|a| a.route(e)); }
+            if self.is_sub_child(h) { return self.in_sub_child(h, |a| a.route(e)); }
             if self.is_sub(h) { return self.in_sub(|a| a.route(e)); }
             match &e {
                 // 菜单开着时，键盘归菜单；点面板别处只收起菜单
                 Ev::Key(_, k) if self.is_pop(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
                 Ev::Char(..) if self.is_pop(h) => return,
-                Ev::Down(..) | Ev::Dbl(..) => { self.untimer(T_MENU_SUB); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
-                Ev::Wheel(..) => { self.untimer(T_MENU_SUB); self.sub = None; }
+                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
+                Ev::Wheel(..) => { self.cancel_menu_sub(); self.sub = None; }
                 _ => {}
             }
         } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
-            return self.in_pop_child(|a| a.route(e));
+            return self.in_pop_child(h, |a| a.route(e));
         }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
         self.route(e)
@@ -1228,8 +1230,16 @@ impl App {
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
             Ev::Timer(T_MENU_SUB) => {
-                self.untimer(T_MENU_SUB);
-                self.on_pop(|a| if a.sub.is_some() { a.in_sub(|a| a.menu_sub_fire()); } else { a.menu_sub_fire(); });
+                let target = self.menu_sub_hwnd;
+                self.cancel_menu_sub();
+                if target != 0 {
+                    self.on_pop(|a| {
+                        if a.is_sub_child(target) { a.in_sub_child(target, |a| a.menu_sub_fire()); }
+                        else if a.is_sub(target) { a.in_sub(|a| a.menu_sub_fire()); }
+                        else if a.is_pop_child(target) { a.in_pop_child(target, |a| a.menu_sub_fire()); }
+                        else if a.is_pop(target) { a.menu_sub_fire(); }
+                    });
+                }
             }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
@@ -1323,7 +1333,7 @@ impl App {
             }
             Ev::Key(h, k) => {
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.tray_drag.is_some() { self.tray_drag_cancel(); return; }
-                if VIRTUAL_KEY(k) == VK_ESCAPE && self.apps_drag_cancel() { return; }
+                if VIRTUAL_KEY(k) == VK_ESCAPE && self.apps_drag_cancel(true) { return; }
                 if self.is_pop(h) { self.pop_key(k) }
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
@@ -1336,7 +1346,7 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
-                else if self.is_pop(h) && self.apps_drag_cancel() {}
+                else if self.is_pop(h) && self.apps_drag_cancel(false) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
@@ -1542,8 +1552,13 @@ impl App {
     }
 
     pub fn is_sub(&self, h: isize) -> bool { self.sub.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
-    pub fn is_sub_child(&self, h: isize) -> bool { self.sub.as_ref().and_then(|p| p.child.as_deref()).is_some_and(|c| c.surf.hwnd.0 as isize == h) }
-    pub fn is_pop_child(&self, h: isize) -> bool { self.pop.as_ref().and_then(|p| p.child.as_deref()).is_some_and(|c| c.surf.hwnd.0 as isize == h) }
+    pub fn is_sub_child(&self, h: isize) -> bool { self.sub.as_ref().is_some_and(|p| p.has_child_hwnd(h)) }
+    pub fn is_pop_child(&self, h: isize) -> bool { self.pop.as_ref().is_some_and(|p| p.has_child_hwnd(h)) }
+    pub fn cancel_menu_sub(&mut self) { self.untimer(T_MENU_SUB); self.menu_sub_hwnd = 0; }
+    pub fn arm_menu_sub(&mut self) {
+        self.menu_sub_hwnd = self.pop.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize);
+        if self.menu_sub_hwnd != 0 { self.timer(T_MENU_SUB, 110); } else { self.untimer(T_MENU_SUB); }
+    }
     /// 在右键菜单的上下文中执行，做法与 in_prefs 相同
     pub fn in_sub(&mut self, f: impl FnOnce(&mut Self)) {
         std::mem::swap(&mut self.pop, &mut self.sub);
@@ -1551,38 +1566,46 @@ impl App {
         std::mem::swap(&mut self.pop, &mut self.sub);
         if std::mem::take(&mut self.leave) { self.sub = None; self.close_pop(); } else if self.sub.is_none() { self.draw_pop(); self.apps_focus(); }
     }
-    /// 在面板右键菜单的级联二级菜单上下文中执行；二级菜单动作触发收起时连同父菜单一并关闭
-    pub fn in_sub_child(&mut self, f: impl FnOnce(&mut Self)) {
-        let Some(mut parent) = self.sub.take() else { return };
-        let Some(child) = parent.child.take() else { self.sub = Some(parent); return; };
+    /// 在面板右键菜单的任意层级联子菜单上下文中执行；子菜单动作触发收起时连同整条父链一并关闭
+    pub fn in_sub_child(&mut self, h: isize, f: impl FnOnce(&mut Self)) {
+        let Some((stack, target)) = Popup::take_descendant(&mut self.sub, h) else { return };
         let host = self.pop.take();
-        self.pop = Some(*child);
+        self.pop = Some(target);
         self.sub = host;
         f(self);
         let after_child = self.pop.take();
         let after_host = self.sub.take();
         self.pop = after_host;
         if let Some(c) = after_child {
-            parent.child = Some(Box::new(c));
-            self.sub = Some(parent);
+            if c.surf.hwnd.0 as isize == h {
+                self.sub = Some(Popup::restore_chain(stack, c));
+            } else {
+                self.cancel_menu_sub();
+                drop(stack);
+                self.sub = Some(c);
+            }
         } else {
-            self.untimer(T_MENU_SUB);
-            drop(parent);
+            self.cancel_menu_sub();
+            drop(stack);
             if std::mem::take(&mut self.leave) { self.close_pop(); } else { self.draw_pop(); self.apps_focus(); }
         }
     }
-    /// 在独立顶层菜单的级联二级菜单上下文中执行
-    pub fn in_pop_child(&mut self, f: impl FnOnce(&mut Self)) {
-        let Some(mut parent) = self.pop.take() else { return };
-        let Some(child) = parent.child.take() else { self.pop = Some(parent); return; };
-        self.pop = Some(*child);
+    /// 在独立顶层菜单的任意层级联子菜单上下文中执行
+    pub fn in_pop_child(&mut self, h: isize, f: impl FnOnce(&mut Self)) {
+        let Some((stack, target)) = Popup::take_descendant(&mut self.pop, h) else { return };
+        self.pop = Some(target);
         f(self);
         if let Some(c) = self.pop.take() {
-            parent.child = Some(Box::new(c));
-            self.pop = Some(parent);
+            if c.surf.hwnd.0 as isize == h {
+                self.pop = Some(Popup::restore_chain(stack, c));
+            } else {
+                self.cancel_menu_sub();
+                drop(stack);
+                self.pop = Some(c);
+            }
         } else {
-            self.untimer(T_MENU_SUB);
-            drop(parent);
+            self.cancel_menu_sub();
+            drop(stack);
         }
     }
     /// 在鼠标处打开右键菜单，面板不关闭

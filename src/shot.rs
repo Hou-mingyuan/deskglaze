@@ -1187,6 +1187,28 @@ pub fn run() {
                     with(|a| say(format!("分组重排后顺序: {:?}", a.cfg.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>())));
                 }
 
+                // 7b) Esc 取消拖拽后再在分组标题上松手，验证不会误折叠该分组
+                let mut esc_pt = None;
+                let mut fold_before = false;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(s0) = a.apps_geo.borrow().groups.first() {
+                        let sc = a.scale;
+                        fold_before = a.cfg.groups.first().is_some_and(|g| g.fold);
+                        esc_pt = Some((p.surf.hwnd.0 as isize, ((s0.header.x + 60.0) * sc) as i32, ((s0.header.y + s0.header.h / 2.0) * sc) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = esc_pt {
+                    emit(Ev::Down(h, 0, x, y));
+                    emit(Ev::Move(h, x, y + 36));
+                    emit(Ev::Key(h, VK_ESCAPE.0));
+                    emit(Ev::Up(h, 0, x, y));
+                    pump(40);
+                    with(|a| {
+                        let fold_after = a.cfg.groups.first().is_some_and(|g| g.fold);
+                        say(format!("Esc 取消拖拽后松手未误折叠: {}", fold_before == fold_after));
+                    });
+                }
+
                 // 8) 滚动到下方分组并原地重命名（验证不跳回顶部、搜索栏保持待机、打字/退格均不回弹）
                 with(|a| {
                     if let Some(p) = &mut a.pop { p.scroll = p.max; }
@@ -1264,6 +1286,13 @@ pub fn run() {
                 });
                 pump(100);
                 save("appsux-split-light");
+                // 验证分栏模式移动未选中分组后，当前选中分组仍保持为「AI 与 Agent」
+                with(|a| {
+                    a.run(popup::Act::Group(launcher::Do::Shift("影音与系统".into(), -1)));
+                    let cur = a.pop.as_ref().and_then(|p| p.tab.checked_sub(2)).and_then(|i| a.cfg.groups.get(i)).map(|g| g.name.clone());
+                    say(format!("分栏移动未选中分组后当前分组仍为 AI 与 Agent: {}", cur.as_deref() == Some("AI 与 Agent")));
+                    a.run(popup::Act::Group(launcher::Do::Shift("影音与系统".into(), 1)));
+                });
                 with(|a| a.run(popup::Act::Group(launcher::Do::Rename("影音与系统".into()))));
                 pump(60);
                 save("appsux-split-rename");
