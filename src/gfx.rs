@@ -856,11 +856,11 @@ impl Surface {
         if !self.shown.get() { self.show(true); }
     }
 
-    /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图时返回假
+    /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图，或者换大小时新的没建成、手里还是旧的，返回假
     fn bits(&self, f: impl FnOnce(&mut [u8], (i32, i32))) -> bool {
         let mut bm = BITMAP::default();
         unsafe {
-            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() { return false; }
+            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() || (bm.bmWidth, bm.bmHeight) != (self.w, self.h) { return false; }
             let _ = GdiFlush();
             f(std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize), (self.w, self.h));
         }
@@ -1103,6 +1103,22 @@ mod tests {
         lay(&mut px, (4, 3), (3, 2, 9), 2, &src);
         lay(&mut px, (4, 3), (9, 9, 4), 2, &src);
         lay(&mut px, (4, 3), (0, 0, 0), 2, &src);
+    }
+
+    /// 换大小时新位图没建成，手里还是旧的：照新的大小读写就越界了
+    #[test]
+    fn stale_bitmap() {
+        let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+        let got = |s: &Surface| { let mut n = None; assert_eq!(s.bits(|px, size| n = Some((px.len(), size))), n.is_some()); n };
+        assert_eq!(got(&s), None);
+        s.place(0, 0, 8, 4);
+        assert_eq!(got(&s), Some((8 * 4 * 4, (8, 4))));
+        for wrong in [(16, 4), (8, 40), (4, 4)] {
+            (s.w, s.h) = wrong;
+            assert_eq!(got(&s), None, "{wrong:?}");
+        }
+        s.place(0, 0, 16, 40);
+        assert_eq!(got(&s), Some((16 * 40 * 4, (16, 40))));
     }
 
     /// 要有桌面、开着透明效果，只手动运行：cargo test live_glass -- --ignored
