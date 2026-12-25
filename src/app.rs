@@ -41,6 +41,7 @@ pub const T_SHOP: usize = 21;
 pub const T_PANEL: usize = 22;
 pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
+pub const T_BIN: usize = 90;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
 pub const T_UPDATE: usize = 40;
@@ -454,6 +455,7 @@ impl App {
         a.bar_status();
         a.isle_output();
         sys::watch_net(ctl);
+        tasks::watch_bin(ctl);
         sys::watch_desktops(ctl);
         notify::start(ctl);
         notify::own(a.cfg.own_toasts);
@@ -1069,6 +1071,7 @@ impl App {
                 self.dirty();
             }
             Ev::FullScreen => self.dirty(),
+            Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
             Ev::Timer(T_CLOCK) => {
                 self.arm_clock();

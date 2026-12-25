@@ -370,16 +370,21 @@ fn user_sid() -> Option<&'static str> {
     }).as_deref()
 }
 
-fn has_bin_entry(pat: &str) -> bool {
+/// 这个回收站目录里有没有删掉的东西。每一项是一对文件：$I 记着原来的位置，$R 是内容本身；
+/// 只剩 $I 的是残留，资源管理器不算它，这里也不算
+fn has_bin_entry(dir: &str) -> bool {
     use windows::Win32::Storage::FileSystem::*;
     unsafe {
         let mut fd = WIN32_FIND_DATAW::default();
-        let Ok(h) = FindFirstFileExW(&HSTRING::from(pat), FindExInfoBasic, &mut fd as *mut _ as _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) else {
+        let Ok(h) = FindFirstFileExW(&HSTRING::from(format!("{dir}\\$I*")), FindExInfoBasic, &mut fd as *mut _ as _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) else {
             return false;
         };
         let mut found = false;
         loop {
-            if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            let n = fd.cFileName.iter().position(|c| *c == 0).unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..n]);
+            let body = || GetFileAttributesW(&HSTRING::from(format!("{dir}\\$R{}", name.get(2..).unwrap_or("")))) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND;
+            if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && body() {
                 found = true;
                 break;
             }
@@ -390,7 +395,7 @@ fn has_bin_entry(pat: &str) -> bool {
     }
 }
 
-/// 快速判断回收站是否非空：只探测本地卷 `$Recycle.Bin` 是否存在任意 `$I*` 条目，找到第 1 个即停。
+/// 快速判断回收站是否非空：只探测本地卷 `$Recycle.Bin` 是否存在任意一对 `$I*` / `$R*`，找到第 1 对即停。
 /// 避免 `SHQueryRecycleBinW` 全量遍历所有条目（文件多或被安全软件 Hook `CreateFileW` 时会耗时数分钟）。
 pub fn bin_full() -> bool {
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
@@ -409,14 +414,53 @@ pub fn bin_full() -> bool {
             let dt = GetDriveTypeW(&root);
             if dt != 3 && dt != 2 { continue; }
             if let Some(sid) = sid {
-                if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\{sid}\\$I*")) { full = true; break; }
+                if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\{sid}")) { full = true; break; }
             }
             // FAT32 / exFAT 等无 SID 子目录的卷直接将 `$I*` 放在 `$Recycle.Bin` 下
-            if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\$I*")) { full = true; break; }
+            if has_bin_entry(&format!("{drive}:\\$Recycle.Bin")) { full = true; break; }
         }
         if changed { let _ = SetThreadErrorMode(prev, None); }
         full
     }
+}
+
+/// 能不能一直盯着这个盘：盯着的时候盘弹不出来，所以 USB、存储卡、虚拟磁盘都不盯，问不出来的也不盯
+fn stays(drive: char) -> bool {
+    use windows::Win32::Storage::FileSystem::*;
+    const QUERY: u32 = 0x002D_1400; // IOCTL_STORAGE_QUERY_PROPERTY
+    unsafe {
+        let Ok(h) = CreateFileW(&HSTRING::from(format!("\\\\.\\{drive}:")), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None) else { return false };
+        // STORAGE_PROPERTY_QUERY 全 0 就是查询设备描述；STORAGE_DEVICE_DESCRIPTOR 的 BusType 在第 28 字节
+        let (q, mut o, mut n) = ([0u32; 3], [0u32; 256], 0u32);
+        let ok = windows::Win32::System::IO::DeviceIoControl(h, QUERY, Some(q.as_ptr() as _), 12, Some(o.as_mut_ptr() as _), 1024, Some(&mut n), None).is_ok();
+        let _ = CloseHandle(h);
+        // 4 火线 7 USB 12 SD 13 MMC 14、15 虚拟磁盘
+        ok && n >= 32 && ![4, 7, 12, 13, 14, 15].contains(&o[7])
+    }
+}
+
+/// 回收站里一有东西进出就发 WM_BIN。线程平时睡着，不占 CPU；没盯着的盘由每分钟的检查兜底。
+/// 不用 SHChangeNotifyRegister：实测有的电脑上一条通知都收不到
+pub fn watch_bin(ui: HWND) {
+    use windows::Win32::Storage::FileSystem::*;
+    let ui = ui.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || unsafe {
+        let Some(sid) = user_sid() else { return };
+        let mask = GetLogicalDrives();
+        let mut v: Vec<HANDLE> = (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char)
+            // 3 = DRIVE_FIXED
+            .filter(|d| GetDriveTypeW(&HSTRING::from(format!("{d}:\\"))) == 3 && stays(*d))
+            .filter_map(|d| FindFirstChangeNotificationW(&HSTRING::from(format!("{d}:\\$Recycle.Bin\\{sid}")), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME).ok()).collect();
+        while !v.is_empty() {
+            let i = WaitForMultipleObjects(&v, false, INFINITE).0 as usize;
+            if i >= v.len() { return crate::config::log("回收站监听中断，改为每分钟检查"); }
+            if PostMessageW(Some(HWND(ui as _)), crate::WM_BIN, WPARAM(0), LPARAM(0)).is_err() { return; }
+            // 一次删很多时别跟着忙
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // 目录没了之类：不再盯这个盘
+            if FindNextChangeNotification(v[i]).is_err() { let _ = FindCloseChangeNotification(v.remove(i)); }
+        }
+    });
 }
 
 /// 后台核对回收站状态，避免阻塞界面线程；查询期间又有请求则结束后再查一次
@@ -780,15 +824,63 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskglaze_bin_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let pat = format!("{}\\$I*", dir.display());
-        assert!(!has_bin_entry(&pat));
+        let at = &dir.display().to_string();
+        assert!(!has_bin_entry(at));
         std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
         std::fs::write(dir.join("$R123456.txt"), b"data").unwrap();
         std::fs::create_dir(dir.join("$Isubdir")).unwrap();
-        assert!(!has_bin_entry(&pat));
-        std::fs::write(dir.join("$I123456.txt"), b"meta").unwrap();
-        assert!(has_bin_entry(&pat));
+        assert!(!has_bin_entry(at));
+        // 只剩信息、没有内容的是残留，不算
+        std::fs::write(dir.join("$I999999.txt"), b"meta").unwrap();
+        assert!(!has_bin_entry(at));
+        std::fs::write(dir.join("$I777777"), b"meta").unwrap();
+        std::fs::create_dir(dir.join("$R777777")).unwrap();
+        assert!(has_bin_entry(at));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真的往回收站放一个小文件，看通知多久到；之后只删掉自己放的这一个。只手动运行
+    #[test]
+    #[ignore]
+    fn bin_watch_live() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+            let wait = |ms: u64| {
+                let t = Instant::now();
+                let mut m = MSG::default();
+                while t.elapsed() < Duration::from_millis(ms) {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { if m.message == crate::WM_BIN { return Some(t.elapsed()); } let _ = DispatchMessageW(&m); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None
+            };
+            watch_bin(h);
+            while wait(1000).is_some() {}
+            let ext = format!("dgtest{}", std::process::id());
+            let f = std::env::temp_dir().join(format!("a.{ext}"));
+            std::fs::write(&f, b"x").unwrap();
+            recycle(&[f.to_string_lossy().to_string()], HWND::default());
+            let put = wait(8000);
+            while wait(500).is_some() {}
+            let full = bin_full();
+            let dir = format!("{}\\$Recycle.Bin\\{}", &f.to_string_lossy()[..2], user_sid().unwrap());
+            let mine: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| *x == *ext)).collect();
+            for p in &mine { std::fs::remove_file(p).unwrap(); }
+            let out = wait(8000);
+            println!("放进去 {put:?} 移走 {out:?}，清掉自己的 {} 个文件", mine.len());
+            assert!(put.is_some() && out.is_some() && full && mine.len() == 2);
+        }
+    }
+
+    /// 与系统自己的统计对一遍；回收站东西多时很慢，只手动运行
+    #[test]
+    #[ignore]
+    fn bin_full_matches_system() {
+        let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        unsafe { SHQueryRecycleBinW(None, &mut i).unwrap(); }
+        assert_eq!(bin_full(), { i.i64NumItems } > 0);
     }
 
     #[test]

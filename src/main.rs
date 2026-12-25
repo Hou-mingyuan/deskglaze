@@ -63,6 +63,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_APPBAR: u32 = WM_APP + 1;
 pub const WM_NOTE: u32 = WM_APP + 2;
 pub const WM_OPEN: u32 = WM_APP + 3;
+/// 回收站里的东西变了，见 tasks::watch_bin
+pub const WM_BIN: u32 = WM_APP + 4;
 pub const NOTE_TRAY: usize = 1;
 pub const NOTE_TASKS: usize = 2;
 pub const NOTE_EXPLORER: usize = 3;
@@ -198,6 +200,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        // 一次删很多文件会连着来，停下来再查
+        WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
