@@ -3,6 +3,7 @@
 use crate::app::*;
 use crate::config::*;
 use crate::gfx::*;
+use crate::glide::rubber;
 use crate::plugin::Ctl;
 use crate::popup::*;
 use crate::*;
@@ -96,7 +97,7 @@ impl Found {
 /// 逐行排版；滚出可视区的部分不接收点击。
 /// 卡片要先知道高度才能画底色：测量那一遍记下各组高度，正式绘制时取用
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry> }
 impl Rows<'_> {
     fn x(&self) -> f32 { self.cx + 30.0 }
     /// 控件的左、右边缘
@@ -179,6 +180,17 @@ impl Rows<'_> {
         g.knob(R::new(b.x + 2.0 + 13.0 * k, b.y + 2.0, 23.0, 17.0));
         self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, h), a);
         self.y += h;
+    }
+    /// 单选的一行，选中的在右边打勾
+    fn radio(&mut self, t: &str, sub: &str, on: bool, a: Act) {
+        self.row();
+        self.seen(t, sub);
+        let g = self.g;
+        g.text(t, R::new(self.x(), self.y + 7.0, self.w - 120.0, 20.0), 13.0, false, Al::L, g.fg());
+        g.text(sub, R::new(self.x(), self.y + 26.0, self.w - 120.0, 16.0), 11.0, false, Al::L, g.fg2());
+        if on { g.glyph(0xE73E, R::new(self.e() - 28.0, self.y + 11.0, 28.0, 28.0), 14.0, g.accent); }
+        self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, 50.0), a);
+        self.y += 50.0;
     }
     fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, "", v, Act::Toggle(k)); }
     fn slide_at(&mut self, t: &str, v: f32, show: &str, a: Act) {
@@ -404,7 +416,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log) };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -584,7 +596,7 @@ impl App {
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll + drop;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None };
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref() };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
@@ -1130,24 +1142,55 @@ impl App {
     }
 
     fn tab_plug(&self, r: &mut Rows) {
+        // 插件每行的高度
+        const LINE: f32 = 50.0;
         let g = r.g;
         r.y += 4.0;
         r.btns(vec![(t!("set.store"), g.accent, Act::PlugPage(crate::store::PAGE.into())), (t!("set.plugins.folder"), g.fg(), Act::PlugDir), (t!("set.reload"), g.fg(), Act::PlugReload)]);
         for (w, t) in [(plugin::Place::Bar, t!("set.plugins.bar")), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
-            let v: Vec<_> = if w == plugin::Place::Bar { self.plugins.lineup(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).collect() } else { self.plugins.list.iter().filter(|p| p.place == w).collect() };
+            let v: Vec<_> = self.plugins.lineup(&self.cfg.plugins, w).into_iter().map(|i| &self.plugins.list[i]).collect();
             let on = v.iter().filter(|p| p.on).count();
             if v.is_empty() { continue; }
             r.head(t);
-            for (n, p) in v.into_iter().enumerate() {
+            // 底板和分隔线先画好，内容再盖上去：换了先后各行滑到新位置，拿着的跟着鼠标、最后画，压在别的上面
+            let (top, len, name) = (r.y, v.len(), r.gi);
+            for n in 0..len { r.y = top + n as f32 * LINE; r.row(); }
+            let area = R::new(r.cx, top - 18.0, r.w, len as f32 * LINE + 36.0);
+            let held = r.carry.and_then(|c| v.iter().position(|p| p.id == c.key).map(|i| (i, c)));
+            for n in (0..len).filter(|n| held.is_none_or(|h| h.0 != *n)).chain(held.map(|h| h.0)) {
+                let (p, own) = (v[n], n as f32 * LINE);
+                r.y = top + own;
+                if !g.dry.get() {
+                    // 拿着的也要记下新位置，放下后才不会从老地方再滑一次
+                    r.y = top + self.glide.at_in(&format!("{name}行{}", p.id), own, area);
+                    if let Some((_, c)) = held.filter(|h| h.0 == n) {
+                        let q = R::new(r.cx + 18.0, top + own, r.w - 36.0, LINE);
+                        c.see(top, q);
+                        r.y = c.xy((0.0, rubber(c.want(q).1, top, top + (on.max(1) - 1) as f32 * LINE)), (0.0, q.y)).1;
+                        g.lifted(R { y: r.y, ..q }, 10.0, c.lift());
+                        self.glide.mark(area);
+                    }
+                }
+                // 这一行的底板已经有了
+                r.last = r.y;
                 let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { t!("set.plugins.run", p.desc, p.run) };
                 let q = R::new(r.e() - 78.0, r.y + 11.0, 28.0, 28.0);
-                r.switch_in(&p.name, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if w == plugin::Place::Bar && p.on { r.w - 204.0 } else { r.w - 150.0 }, p.on, Act::Plug(p.id.clone()));
-                if !p.fields.is_empty() {
+                // 灵动岛只有一个，不用排
+                let sort = w != plugin::Place::Island && p.on && on > 1;
+                let grip = R::new(r.cx + 18.0, r.y, 14.0, LINE);
+                if sort {
+                    let hot = held.is_some_and(|h| h.0 == n) || r.over(grip);
+                    for k in 0..6 { g.circle(grip.x + 4.0 + (k % 2) as f32 * 4.0, grip.y + 20.0 + (k / 2) as f32 * 5.0, 1.1, if hot { g.fg() } else { g.fg2() }); }
+                }
+                r.switch_in(&p.name, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { r.w - 204.0 } else { r.w - 150.0 }, p.on, Act::Plug(p.id.clone()));
+                r.shut();
+                if p.has_prefs() {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
                 }
-                if w != plugin::Place::Bar || !p.on { continue; }
+                if !sort { continue; }
+                r.hit(grip, Act::PlugGrip(p.id.clone()));
                 for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
                     if if d < 0 { n == 0 } else { n + 1 >= on } { continue; }
                     let q = R { x: q.x - 60.0 + k as f32 * 28.0, ..q };
@@ -1156,6 +1199,7 @@ impl App {
                     r.hit(q, Act::PlugShift(p.id.clone(), d));
                 }
             }
+            r.y = top + len as f32 * LINE;
         }
         if self.plugins.list.is_empty() { r.note(t!("set.plugins.none")); }
         r.note(t!("set.plugins.note"));
@@ -1182,6 +1226,16 @@ impl App {
         }
         r.end();
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
+        if let Some(cur) = &x.nic {
+            let set = |n: &str| Act::PlugSet(plugin::NIC.into(), n.into());
+            let all = sys::NICS.lock().unwrap();
+            r.head(t!("set.nic"));
+            r.radio(t!("set.nic.auto"), t!("set.nic.auto.sub"), cur.is_empty(), set(""));
+            for n in all.iter() { r.radio(&n.name, &if n.up { n.desc.clone() } else { t!("set.nic.off", n.desc) }, n.name == *cur, set(&n.name)); }
+            // 选的那块不在了：仍然列出来，看得出现在选的是什么
+            if !cur.is_empty() && !all.is_empty() && !all.iter().any(|n| n.name == *cur) { r.radio(cur, t!("set.nic.gone"), true, set(cur)); }
+            r.end();
+        }
         if !x.err.is_empty() { r.note(&x.err); }
         r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
         r.note(t!("set.uninstall.note"));
@@ -1330,6 +1384,8 @@ impl App {
         f(self);
         std::mem::swap(&mut self.pop, &mut self.prefs);
     }
+    /// 设置窗口里有东西在动，要逐帧重画
+    pub fn prefs_moving(&self) -> bool { self.glide.moving() || self.prefs.as_ref().is_some_and(|p| p.carry.as_ref().is_some_and(|c| c.moving())) }
     pub fn is_prefs(&self, h: isize) -> bool { self.prefs.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
     pub fn prefs_mut(&mut self) -> Option<&mut Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_mut() } else { self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Settings)) } }
 
@@ -1462,6 +1518,7 @@ impl App {
             Act::PlugPage(id) => {
                 if id == crate::store::PAGE { crate::store::scan(); self.store_list(false); }
                 self.plugins.load(&old, false);
+                if self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); p.unfind(); }
                 return self.draw_pop();
             }
@@ -1544,7 +1601,7 @@ impl App {
             Act::Place(m, z) => self.cfg.place(m, z),
             Act::Shift(m, d) => self.cfg.shift(m, d),
             Act::PlugShift(id, d) => {
-                let row: Vec<String> = self.plugins.list.iter().filter(|p| p.place == plugin::Place::Bar).map(|p| p.id.clone()).collect();
+                let row = self.plugins.row(&id);
                 self.cfg.plug_shift(&id, d, &row);
             }
             Act::Plug(id) => { if old.plugins.contains(&id) { self.cfg.plugins.retain(|p| *p != id) } else { self.cfg.plugins.push(id) } }

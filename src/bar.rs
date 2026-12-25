@@ -2,6 +2,7 @@
 use crate::app::App;
 use crate::dock::K;
 use crate::gfx::*;
+use crate::glide::{rubber, Carry};
 use crate::popup::*;
 use crate::tasks;
 use crate::*;
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
-/// 正按着的任务按钮或托盘图标：松开才算点击，移动超过几像素算拖动
+/// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -61,6 +62,8 @@ pub struct Bar {
     pub ink: u8,
     minute: u16,
     pub hold: Option<Hold>,
+    /// 正在拖动排序，或松手后还没停稳
+    pub carry: Option<Carry>,
     /// 鼠标正停在哪个托盘图标上
     pub on_tray: Option<(isize, u32)>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
@@ -73,13 +76,14 @@ pub struct Bar {
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
         let m = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMinute;
         std::mem::replace(&mut self.minute, m) != m
     }
+    pub fn moving(&self) -> bool { self.carry.as_ref().is_some_and(|c| c.moving()) }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
 }
 
@@ -120,9 +124,18 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
     }
 }
 
+/// 拖动时认出某一块
+fn name(h: &Hit) -> String { format!("{h:?}") }
+
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
 enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
+
+/// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
+/// 它的前沿过了谁的中点就越过谁。各项有宽有窄，所以按「把它抽走、后面的往前补齐」来比：结果只取决于 x，不会来回跳
+fn slot(rs: &[R], from: usize, x: f32) -> usize {
+    rs.iter().enumerate().filter(|(i, r)| *i != from && x > r.x + r.w / 2.0 - if *i > from { rs[from].w } else { 0.0 }).count()
+}
 
 /// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
 /// 托盘、时钟等留在原位，不拆散
@@ -192,7 +205,7 @@ impl App {
                 if v.is_empty() { return vec![text(t!("bar.edit").into(), false, 260.0, Hit::Edit), text(t!("bar.window").into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.lineup(&c.plugins).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
+            "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
                 let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
                 let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
@@ -248,6 +261,8 @@ impl App {
     }
 
     pub fn draw_bar(&mut self) {
+        // 不显示时没有东西可滑，留着会一直以为还在动
+        if self.full || !self.cfg.bar_on() || self.bar.tucked { self.bar.carry = None; }
         if self.full { return; }
         if !self.cfg.bar_on() {
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
@@ -337,29 +352,54 @@ impl App {
             let fg = g.fg();
             // 分组胶囊：每个区域一块，或每个模块一块
             let pill = |x: f32, w: f32| if w > 4.0 { g.fill(R::new(x, y + 2.0, w, bh - 4.0), (bh - 4.0) / 2.0, if g.lit() { rgba(0x1E1E20, 0.46) } else { rgba(0xFFFFFF, 0.58) }); };
-            for (z, (mut x, from, to)) in pos.into_iter().enumerate() {
-                let v = &zones[z][from..to];
+            // 每一块：(内容, 自己的位置, 现在画在哪)
+            let mut row: Vec<(&Piece, f32, f32)> = vec![];
+            for (z, &(mut x, from, to)) in pos.iter().enumerate() { for p in &zones[z][from..to] { row.push((p, x, x)); x += p.w; } }
+            // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
+            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
+            // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
+            let mut held = None;
+            if let Some(k) = &b.carry {
+                let kind = |i: usize| std::mem::discriminant(&row[i].0.hit);
+                held = row.iter().position(|p| name(&p.0.hit) == k.key);
+                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h))).collect();
+                for &i in &same {
+                    let (p, x, _) = row[i];
+                    row[i].2 = if held == Some(i) {
+                        let (a, z) = (row[same[0]], row[same[same.len() - 1]]);
+                        k.xy((rubber(k.want(R::new(x, 0.0, p.w, h)).0, a.1, z.1 + z.0.w - p.w), 0.0), (x, 0.0)).0
+                    } else { x + k.off(&name(&p.hit), x) };
+                }
+            }
+            let mut n = 0;
+            for &(x, from, to) in &pos {
+                let v = &row[n..n + to - from];
+                n += to - from;
                 let solo = |p: &Piece| matches!(p.d, D::Gap | D::Line | D::Win(..));
-                if c.bar_pill == 1 && !v.is_empty() && !v.iter().any(|p| matches!(p.d, D::Gap)) { pill(x, v.iter().map(|p| p.w).sum()); }
+                if c.bar_pill == 1 && !v.is_empty() && !v.iter().any(|p| matches!(p.0.d, D::Gap)) { pill(x, v.iter().map(|p| p.0.w).sum()); }
                 if c.bar_pill == 2 {
                     // 连着的任务图标、托盘图标算一块
                     let kind = |p: &Piece| match p.d { D::Task(_) => 1, D::Tray(_) => 2, _ => 0 };
-                    let (mut k, mut px) = (0, x);
+                    let mut k = 0;
                     while k < v.len() {
+                        let (p, own, now) = v[k];
                         let mut n = 1;
-                        while kind(&v[k]) != 0 && k + n < v.len() && kind(&v[k + n]) == kind(&v[k]) { n += 1; }
-                        let w: f32 = v[k..k + n].iter().map(|p| p.w).sum();
-                        if !solo(&v[k]) { pill(px + 1.5, w - 3.0); }
-                        px += w;
+                        while kind(p) != 0 && k + n < v.len() && kind(v[k + n].0) == kind(p) { n += 1; }
+                        let w: f32 = v[k..k + n].iter().map(|p| p.0.w).sum();
+                        if !solo(p) { pill(if kind(p) == 0 { now } else { own } + 1.5, w - 3.0); }
                         k += n;
                     }
                 }
-                for p in &zones[z][from..to] {
+            }
+            // 分两遍：拿着的最后画，压在别的上面
+            for last in [false, true] {
+                for &(p, _, x) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last).map(|r| r.1) {
                     let r = R::new(x, y, p.w, bh);
-                    if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); x += p.w; continue; }
+                    if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
                     if b.hover.as_ref() == Some(&p.hit) { g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()); }
+                    if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
                     match &p.d {
-                        D::Gap | D::Line => { x += p.w; continue; }
+                        D::Gap | D::Line => continue,
                         D::Logo => match &pics[0] { Some(b) => { let n = bh.min(22.0) - 2.0; g.image(b, R::new(x + 18.0 - n / 2.0, mid - n / 2.0, n, n), 1.0) } None => logo(g, c.logo, x + 18.0, mid, fg, 1.0) },
                         D::User => {
                             let (name, pic) = crate::user::get();
@@ -393,7 +433,7 @@ impl App {
                                 Some(b) => g.image(&b, ir, 1.0),
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             }
-                            if list { hits.push((R::new(x, 0.0, p.w, h), p.hit.clone())); x += p.w; continue; }
+                            if list { continue; }
                             let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
                             if let Some(t) = state { gauge(g, q, t); }
                             else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true); }
@@ -467,9 +507,6 @@ impl App {
                             }
                         }
                     }
-                    // 点击范围延伸到屏幕边缘
-                    hits.push((R::new(x, 0.0, p.w, h), p.hit.clone()));
-                    x += p.w;
                 }
             }
             if let Some(d) = drag {
@@ -486,6 +523,7 @@ impl App {
             *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
         }
         self.bar.hits = hits;
+        if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
         // 动画层跟着内容移动；出现或消失时才需要重新安排
         if !away && self.bar.eq != eq { self.bar.eq = eq; self.anim(); }
@@ -515,7 +553,8 @@ impl App {
                 return;
             }
         }
-        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
+        // 插件只有左键能拖，右键照旧按下就出菜单
+        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
             self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
@@ -530,14 +569,19 @@ impl App {
         let Some(d) = self.bar.hold.take() else { return };
         unsafe { let _ = ReleaseCapture(); }
         if d.on {
+            if let Some(c) = &mut self.bar.carry { c.release(); }
             if matches!(d.hit, Hit::Task(_)) { self.save_pins(); self.cfg.save(); self.sync_dock(); }
+            if matches!(d.hit, Hit::Plug(_)) { self.cfg.save(); self.home(|a| a.draw_prefs()); }
+            self.bar.hover = self.bar_hit(x, y);
             return self.draw_bar();
         }
         // 移到别处再松开：取消
         if d.b != b || self.bar_hit(x, y).as_ref() != Some(&d.hit) { return; }
         if let Hit::Tray(hw, u) = d.hit { self.tray_send(hw, u, b, tray::Phase::Up); } else { self.bar_click(b, x, y); }
     }
-    /// 按住任务按钮拖动：越过哪个就排到哪里。返回是否正在按住
+    /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
+    pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
+    /// 按住任务按钮或插件拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
         let Some(d) = &mut self.bar.hold else { return false };
@@ -545,22 +589,42 @@ impl App {
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
-            self.bar.hover = self.bar.hold.as_ref().map(|d| d.hit.clone());
+            let hit = d.hit.clone();
             self.untimer(crate::app::T_HOVER);
             self.close_pop();
+            self.bar.carry = Some(Carry::new(&name(&hit), (lx, 0.0)));
+            self.bar.hover = Some(hit);
+            // 先按原来的先后画一次，记下各自从哪里出发
+            self.draw_bar();
         }
-        let from = self.bar.hold.as_ref().map(|d| d.hit.clone());
-        let to = self.bar.hits.iter().find(|h| lx >= h.0.x && lx < h.0.x + h.0.w).map(|h| h.1.clone());
-        match (from, to) {
-            (Some(a @ Hit::Task(_)), Some(b @ Hit::Task(_))) if a != b => if let (Some(i), Some(j)) = (self.bar_item(&a), self.bar_item(&b)) { self.shift_item(i, j); self.dock.dirty = true; self.draw_bar(); },
-            (Some(Hit::Win(a)), Some(Hit::Win(b))) if a != b => {
-                let at = |h| self.win_order.iter().position(|x| *x == h);
+        let (Some(hit), Some(c)) = (self.bar.hold.as_ref().map(|d| d.hit.clone()), &mut self.bar.carry) else { return true };
+        c.nudge((lx, 0.0));
+        // 只在同类之间排
+        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit)).cloned().unzip();
+        let Some(from) = hs.iter().position(|h| *h == hit) else { return true };
+        let to = slot(&rs, from, c.want(rs[from]).0);
+        if to == from { return true; }
+        match (&hit, &hs[to]) {
+            (a @ Hit::Task(_), b @ Hit::Task(_)) => if let (Some(i), Some(j)) = (self.bar_item(a), self.bar_item(b)) {
+                self.shift_item(i, j);
+                // 固定的和没固定的不能混排，这时没有换成
+                if self.bar_item(a) != Some(i) { self.dock.dirty = true; self.draw_bar(); }
+            },
+            (Hit::Win(a), Hit::Win(b)) => {
+                let at = |h: &isize| self.win_order.iter().position(|x| x == h);
                 if let (Some(i), Some(j)) = (at(a), at(b)) { let h = self.win_order.remove(i); self.win_order.insert(j, h); self.draw_bars(); }
+            }
+            (Hit::Plug(a), Hit::Plug(b)) => {
+                // 拖动途中插件可能被重新载入，序号不一定还有效
+                let id = |k: &usize| self.plugins.list.get(*k).map(|p| p.id.clone());
+                if let (Some(a), Some(b)) = (id(a), id(b)) { self.plug_move(&a, &b); self.draw_bars(); }
             }
             _ => {}
         }
         true
     }
+    /// 把启用的插件排到同一处的另一个插件那里；拖动时连续调用，松手后才保存
+    pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
 
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
@@ -991,8 +1055,35 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{arrange, balance, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
+    #[test]
+    fn drag_slots() {
+        // 按给定宽度从 100 起排开，把 id 的左边依次拖到 xs，记下 (到哪里时, 换成的先后)
+        let run = |ws: &[f32], id: usize, xs: &mut dyn Iterator<Item = i32>| {
+            let mut v: Vec<usize> = (0..ws.len()).collect();
+            let mut seen = vec![];
+            for x in xs {
+                let mut l = 100.0;
+                let rs: Vec<R> = v.iter().map(|k| { let r = R::new(l, 0.0, ws[*k], 30.0); l += ws[*k]; r }).collect();
+                let from = v.iter().position(|k| *k == id).unwrap();
+                let to = slot(&rs, from, x as f32);
+                if to != from { let k = v.remove(from); v.insert(to, k); seen.push((x, v.clone())); }
+            }
+            seen
+        };
+        // 窄的越过宽的：前沿过了中点就换，只换一次，不来回跳；往回拖在同一处换回来
+        let ws = [40.0, 200.0, 60.0];
+        assert_eq!(run(&ws, 0, &mut (100..600)), [(201, vec![1, 0, 2]), (331, vec![1, 2, 0])]);
+        assert_eq!(run(&ws, 0, &mut (100..600).chain((0..600).rev())), [(201, vec![1, 0, 2]), (331, vec![1, 2, 0]), (330, vec![1, 0, 2]), (200, vec![0, 1, 2])]);
+        // 宽的越过窄的：盖住窄的一半就换，不用整个拖过去
+        assert_eq!(run(&ws, 1, &mut (140..600)), [(171, vec![0, 2, 1])]);
+        assert_eq!(run(&ws, 1, &mut (0..140).rev()), [(120, vec![1, 0, 2])]);
+        // 一下甩到头也能到位；停在自己的位置上不变
+        assert_eq!(run(&ws, 0, &mut [900, 900].into_iter()), [(900, vec![1, 2, 0])]);
+        assert!(run(&ws, 1, &mut [140, 121, 170].into_iter()).is_empty());
+        assert!(run(&[50.0], 0, &mut [0, 900].into_iter()).is_empty());
+    }
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右

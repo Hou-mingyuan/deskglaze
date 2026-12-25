@@ -983,19 +983,20 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool { self.beating || self.glide.moving() || self.lift.borrow().iter().any(|l| l.moving()) || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving()) }
+    pub fn animating(&self) -> bool { self.beating || self.prefs_moving() || self.bar.moving() || self.rest.iter().any(|v| v.bar.moving()) || self.lift.borrow().iter().any(|l| l.moving()) || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving()) }
 
     pub fn tick(&mut self) {
         if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
         if self.beating { self.beat_tick(); }
         self.on_pop(|a| a.lift_tick());
-        if self.glide.moving() {
+        if self.prefs_moving() {
             if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.wheel.set(None); }
             self.glide.frame();
             self.draw_prefs();
             self.glide.part.set(None);
         }
         for i in std::iter::once(None).chain((0..self.rest.len()).map(Some)) {
+            if match i { Some(i) => &self.rest[i].bar, None => &self.bar }.moving() { self.at_view(i, |a| a.draw_bar()); }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.dirty && !d.moving(&self.cfg) { continue; }
             self.at_view(i, |a| { let was = a.dock.hidden(); a.dock.step(&a.cfg.o); if was != a.dock.hidden() { a.plug_tick(); } a.draw_dock(); });
@@ -1222,7 +1223,11 @@ impl App {
                 self.close_pop();
                 self.closed_at = Some((k, Instant::now()));
             },
-            Ev::Cancel(h) => if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); },
+            Ev::Cancel(h) => {
+                if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
+                else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
+                else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
+            }
             Ev::Drop(h, f, x, y) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x, y) } else { self.isle_drop(f) },
         }
     }
@@ -1322,6 +1327,7 @@ impl App {
                 let n = *sys::NET.lock().unwrap();
                 if n != self.st.net { self.st.net = n; self.draw_bars(); self.isle_net(n); }
             }
+            NOTE_NICS => self.draw_prefs(),
             NOTE_VOLUME => {
                 let old = std::mem::replace(&mut self.st.vol, self.audio.as_ref().and_then(|a| a.get()));
                 self.draw_bars();

@@ -317,6 +317,46 @@ pub fn watch_net(ui: HWND) {
     unsafe { let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_changed), Some(ui.0 as _), false, &mut h); }
 }
 
+/// 可以单独看网速的网卡。用名字认：VPN 每次连接都会换一块新网卡，名字不变
+pub struct Nic { pub name: String, pub desc: String, pub up: bool }
+/// 最近一次后台列出的网卡，连着的在前
+pub static NICS: std::sync::Mutex<Vec<Nic>> = std::sync::Mutex::new(vec![]);
+/// 在后台列出网卡（可能要等驱动），列好后通知界面
+pub fn nics_async(ui: HWND) {
+    let ui = ui.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+        let v = nics();
+        *NICS.lock().unwrap() = v;
+        unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NICS), LPARAM(0)); }
+    });
+}
+fn nics() -> Vec<Nic> {
+    let mut v = vec![];
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() { return v; }
+        for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) {
+            let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(&[]));
+            let name = text(&r.Alias);
+            if nic_ok(&name, r.Type, r.InterfaceAndOperStatusFlags._bitfield, r.OperStatus.0) { v.push(Nic { name, desc: text(&r.Description), up: r.OperStatus.0 == 1 }); }
+        }
+        FreeMibTable(t as _);
+    }
+    v.sort_by(|a, b| (!a.up, &a.name).cmp(&(!b.up, &b.name)));
+    v
+}
+/// 只留「网络连接」里看得到的：去掉筛选器、回环、隧道、已经不在的，以及系统隐藏的（名字带 *，主人起不了这样的名字）
+fn nic_ok(name: &str, kind: u32, flags: u8, oper: i32) -> bool { flags & 2 == 0 && !matches!(kind, 24 | 131) && oper != 6 && !name.is_empty() && !name.contains('*') }
+/// 网卡的 (标识, 收到, 发出) 字节数；名字为空时取正在上网的那块
+pub fn octets(nic: &str) -> Option<(u64, u64, u64)> {
+    let mut r = MIB_IF_ROW2::default();
+    unsafe {
+        let e = if nic.is_empty() { GetBestInterface(0x0808_0808, &mut r.InterfaceIndex) } else { ConvertInterfaceAliasToLuid(&HSTRING::from(nic), &mut r.InterfaceLuid).0 };
+        if e != 0 || GetIfEntry2(&mut r).is_err() { return None; }
+        Some((r.InterfaceLuid.Value, r.InOctets, r.OutOctets))
+    }
+}
+
 /// 在工作线程（MTA）调用：(Wi-Fi 开, 蓝牙开)；None 表示没有该硬件
 pub fn radios() -> (Option<bool>, Option<bool>) {
     let mut r = (None, None);
@@ -454,7 +494,20 @@ fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hotkey;
+    use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn adapters() {
+        assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));
+        // 筛选器、回环、隧道、不在的、系统隐藏的
+        for (n, k, f, o) in [("以太网-QoS-0000", 6, 7, 1), ("Loopback", 24, 0, 1), ("Teredo", 131, 0, 1), ("本地连接", 53, 0, 6), ("本地连接* 9", 6, 0, 1), ("", 6, 5, 1)] { assert!(!nic_ok(n, k, f, o), "{n}"); }
+        // 列出来的按名字都能读到流量，不同的网卡标识不同
+        let mut v: Vec<u64> = nics().iter().map(|n| octets(&n.name).unwrap_or_else(|| panic!("{}", n.name)).0).collect();
+        let n = v.len();
+        v.sort();
+        v.dedup();
+        assert_eq!(v.len(), n);
+        assert!(octets("没有这块网卡").is_none());
+    }
     #[test]
     fn hotkeys() {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
