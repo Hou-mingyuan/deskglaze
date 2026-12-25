@@ -197,9 +197,20 @@ fn veiled(h: HWND) -> bool {
 static SHY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 fn shy(h: HWND) -> bool { SHY.lock().unwrap().contains(&(h.0 as isize)) }
 fn mark_shy(h: HWND) {
+    // 头一回只记一笔：也可能是别的原因碰巧改了透明度，不该为一次意外就永远不给这个窗口做动画
+    static ONCE: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    let mut o = ONCE.lock().unwrap();
+    o.retain(|x| unsafe { IsWindow(Some(hw(*x))) }.as_bool());
+    if !o.contains(&(h.0 as isize)) { o.push(h.0 as isize); return; }
     let mut v = SHY.lock().unwrap();
     v.retain(|x| *x != h.0 as isize && unsafe { IsWindow(Some(hw(*x))) }.as_bool());
     v.push(h.0 as isize);
+}
+/// 透明度现在的样子，记日志用
+fn veil_note(h: HWND) -> String {
+    let (mut a, mut f) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    let ok = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f)) }.is_ok();
+    format!("样式 {:08X} 标记 {} 属性 {} 透明度 {a} 标志 {}", style(h) as u32, is_faded(h), ok, f.0)
 }
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
@@ -901,7 +912,7 @@ pub mod probe {
 // ---------- 线程 ----------
 
 /// queue：动画期间收到、还没轮到的命令；cur：正在做的那条的（窗口, 种类）
-struct Fx { rx: Receiver<Cmd>, gpu: Option<Gpu>, queue: std::collections::VecDeque<Cmd>, cur: (isize, u8) }
+struct Fx { rx: Receiver<Cmd>, gpu: Option<Gpu>, queue: std::collections::VecDeque<Cmd>, cur: (isize, u8), /** 这条命令何时轮到 */ began: Instant }
 /// 显卡资源空闲这么久才释放：留久一点，隔一会儿再点标题栏按钮时不必重建，赶得上手速
 const IDLE: Duration = Duration::from_secs(12);
 
@@ -914,7 +925,7 @@ fn plain(c: &Cmd) {
 
 fn run(rx: Receiver<Cmd>) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-    let mut f = Fx { rx, gpu: None, queue: Default::default(), cur: (0, 0) };
+    let mut f = Fx { rx, gpu: None, queue: Default::default(), cur: (0, 0), began: Instant::now() };
     let mut idle = Instant::now();
     loop {
         f.cur = (0, 0);
@@ -934,6 +945,7 @@ fn run(rx: Receiver<Cmd>) {
         };
         if matches!(c, Cmd::Quit) { return; }
         f.cur = (c.win(), c.kind());
+        f.began = Instant::now();
         // 屏幕布局变了：重建覆盖层
         if f.gpu.as_ref().is_some_and(|g| g.area != screen()) { f.gpu = None; }
         if f.gpu.is_none() {
@@ -989,7 +1001,7 @@ impl Fx {
             let g = self.gpu.as_ref().unwrap();
             // 最小化收起动画期间窗口已离屏，冻结最后一帧供动画结束存作预览，避免被空帧覆盖
             if back || !gone(h) { let _ = cap.poll(g); }
-            if back && !veiled(h) { mark_shy(h); return Ok(()); }
+            if back && !veiled(h) { miss("展开", h, &format!("动画途中透明度被改了（{}）", veil_note(h))); mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
             // 收起：由慢到快；展开：由快到慢
             let t = if end { if back { 0.0 } else { 1.0 } } else if back { (1.0 - k).powf(1.6) } else { k.powf(1.25) };
@@ -1008,6 +1020,9 @@ impl Fx {
         if !cap.wait(g, 250)? { return skip(c, "250 毫秒内没拿到窗口画面"); }
         if !quiet(h, true) { return skip(c, "关不掉系统动画"); }
         let _q = Quiet(h);
+        // 点标题栏按钮时窗口何时收起由应用决定。备好之前它就收起了：系统动画已经播了一段，
+        // 这时再盖上完整的画面播我们的，看起来就是先缩了一下又闪回来，所以不播
+        if gone(h) { return skip(c, &format!("备好画面用了 {} 毫秒，窗口已先一步收起", self.began.elapsed().as_millis())); }
         // 画面先垫在真窗口正下方，窗口消失的瞬间不会露出空档
         g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
         if there(h) { g.show(Some(h)); }
@@ -1017,8 +1032,20 @@ impl Fx {
         // 从松开鼠标（或发出命令）起最多等 1.2 秒
         let mut free = t;
         let mut rival: Option<Instant> = None;
+        // 点标题栏按钮松手后，有的应用（Chrome）先把窗口清成一片空白，过一两帧才真正收起。
+        // 所以松手的那一刻把画面定格、盖到真窗口上面；盖 150 毫秒它还在（点的不是最小化 / 关闭），就退回下面接着等。
+        // 0 = 还按着，画面垫在下面；1 = 刚松手，盖在上面；2 = 退回下面
+        let (mut stage, mut lid) = (0u8, t);
         loop {
             if gone(h) { break; }
+            if press && stage == 0 && !held() {
+                (stage, lid) = (1, Instant::now());
+                // 紧贴在它上方：它自己弹出的菜单、对话框仍在更上面
+                self.gpu.as_ref().unwrap().show(Some(unsafe { GetWindow(h, GW_HWNDPREV) }.ok().filter(|p| unsafe { GetWindowLongW(*p, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0).unwrap_or(HWND_TOP)));
+            } else if stage == 1 && lid.elapsed() > Duration::from_millis(150) {
+                stage = 2;
+                self.gpu.as_ref().unwrap().show(Some(h));
+            }
             // 弹出「是否保存」、取消点击、移动了窗口：都不做动画。按标题栏却没点按钮是常事，不记日志
             if press && held() { free = Instant::now(); }
             if free.elapsed() > Duration::from_millis(1200) || t.elapsed() > Duration::from_secs(5) { return if press { Ok(()) } else { skip(c, "窗口迟迟没有消失") }; }
@@ -1030,7 +1057,7 @@ impl Fx {
                 _ => return if press { Ok(()) } else { skip(c, "窗口还没消失，先让给新的操作") },
             }
             let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
+            if stage != 1 { let _ = cap.poll(g); }
             pump();
             g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
         }
@@ -1066,7 +1093,7 @@ impl Fx {
         if !cap.wait(g, 300)? { return skip(c, "300 毫秒内没拿到窗口画面"); }
         let Some(b) = frame(h) else { return skip(c, "取不到窗口边框") };
         let rad = Self::radius(h);
-        if !veiled(h) { mark_shy(h); return skip(c, "透明度被窗口自己改了，以后只用系统动画"); }
+        if !veiled(h) { mark_shy(h); return skip(c, &format!("开始前透明度被改了（{}）", veil_note(h))); }
         g.draw(&cap, (3, 100), 2.0, rad, 0.0, 0.0, |u, v| genie(b, s, 1.0, u, v))?;
         g.show(None);
         self.genie(&mut cap, h, b, s, rad, true)?;
@@ -1137,7 +1164,7 @@ mod tests {
 
     #[test]
     fn sifts_repeats() {
-        let f = Fx { rx: channel().1, gpu: None, queue: Default::default(), cur: (7, Cmd::Min(7, S).kind()) };
+        let f = Fx { rx: channel().1, gpu: None, queue: Default::default(), cur: (7, Cmd::Min(7, S).kind()), began: Instant::now() };
         // 同一个窗口：重复的最小化、途中又按到标题栏，都不要；还原、关闭要
         assert!(f.sift(Cmd::Min(7, S)).is_none() && f.sift(Cmd::Press(7, S)).is_none());
         assert!(f.sift(Cmd::Restore(7, S)).is_some() && f.sift(Cmd::Close(7, S)).is_some());
