@@ -364,6 +364,7 @@ impl Plugin {
         if p.every > 0 { p.every = p.every.clamp(if p.run.is_empty() { 1 } else { 5 }, 86400); }
         // 两种都写了听 JS 的：以前的版本不认识 js=，会用 run=
         if !p.js.is_empty() { p.run.clear(); }
+        p.ui_t = crate::panel::tidy(std::mem::take(&mut p.ui_t));
         p.src = src;
         p
     }
@@ -896,6 +897,13 @@ impl Host {
         // 先解析再代入：歌名之类的外部文字不会变成选项
         p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text, nic), right: s.expand(&e.right, nic), sub: s.expand(&e.sub, nic), value: s.expand(&e.value, nic), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
         p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{'))).then_some(1000)
+    }
+    /// 能边拖边告诉插件（JS 插件）；脚本插件每次都要新开进程，只在松手时说
+    pub fn quick(&self, id: &str) -> bool { self.live.has(id) }
+    /// 滑块松手：先停在这里，等插件给出新内容
+    pub fn slid(&mut self, id: &str, act: &str, v: f32) {
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { return };
+        for e in p.ui.iter_mut().chain(&mut p.raw_ui).chain(&mut p.live).filter(|e| e.tag == crate::panel::Tag::Slider && e.act == act) { e.slid(v); }
     }
     /// 面板里点了按钮或按了回车：带着动作重新运行脚本
     pub fn act(&mut self, ui: HWND, id: &str, act: &str, text: &str) {

@@ -65,12 +65,36 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 18] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh"];
+const KEYS: [&str; 24] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw"];
+/// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
+fn ops(v: &IJsonValue) -> Option<String> {
+    let Ok(a) = v.GetArray() else { return text(v) };
+    Some((0..a.Size().ok()?.min(crate::canvas::MAX as u32)).filter_map(|i| Some(a.GetStringAt(i).ok()?.to_string().replace(';', "；"))).collect::<Vec<_>>().join(";"))
+}
+/// 面板内容。{tag:'columns', items:[[…],[…]]} 摊平成和文字写法一样的 columns … col … end
+fn els(v: &IJsonValue) -> Vec<El> {
+    let one = |o: &JsonObject| Some(el(o, panel::tag(&word(o, "tag"))?));
+    let mut out = vec![];
+    for o in list(v, panel::MAX) {
+        out.extend(one(&o));
+        let Some(a) = get(&o, "items").filter(|_| word(&o, "tag") == "columns").and_then(|v| v.GetArray().ok()) else { continue };
+        for i in 0..a.Size().unwrap_or(0).min(panel::MAX as u32) {
+            let Ok(c) = a.GetArrayAt(i) else { continue };
+            if i > 0 { out.push(panel::blank(panel::Tag::Col, "")); }
+            for j in 0..c.Size().unwrap_or(0).min(panel::MAX as u32) { if let Ok(o) = c.GetObjectAt(j) { out.extend(one(&o).filter(|e| !matches!(e.tag, panel::Tag::Columns | panel::Tag::Col | panel::Tag::End))); } }
+            if out.len() > panel::MAX { break; }
+        }
+        out.push(panel::blank(panel::Tag::End, ""));
+        if out.len() > panel::MAX { break; }
+    }
+    out.truncate(panel::MAX);
+    panel::tidy(out)
+}
 /// 元素的选项和 plugin.ini 里同名同义，由 panel.rs 逐个校验；不认识的键略过，旧版本也能显示新插件
 fn el(o: &JsonObject, tag: panel::Tag) -> El {
     let mut e = panel::blank(tag, &word(o, "text"));
     for k in KEYS {
-        let Some(v) = get(o, k).and_then(|v| text(&v)) else { continue };
+        let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
         if matches!(k, "dim" | "bold" | "fit" | "refresh") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
@@ -92,7 +116,7 @@ pub fn parse(s: &str) -> Option<Msg> {
             bar: get(&o, "bar").map(|v| v.GetObject().map(|o| line(&o)).unwrap_or_default()),
             sub: get(&o, "sub").map(|_| short("sub", 80)),
             menu: get(&o, "menu").map(|v| list(&v, crate::plugin::MENU).iter().map(line).collect()),
-            ui: get(&o, "ui").map(|v| list(&v, panel::MAX).iter().filter_map(|o| Some(el(o, panel::tag(&word(o, "tag"))?))).collect()),
+            ui: get(&o, "ui").map(|v| els(&v)),
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
             ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
@@ -207,6 +231,17 @@ mod tests {
     use super::*;
     use crate::panel::Tag;
     fn out(s: &str) -> Out { match parse(s).unwrap().what { What::Out(o) => *o, x => panic!("{x:?}") } }
+    /// 分栏摊平成文字写法的顺序，画布指令可以一条一个
+    #[test]
+    fn widgets() {
+        let ui = |s: &str| match parse(&format!(r#"{{"t":"out","id":"a","ui":{s}}}"#)).unwrap().what { What::Out(o) => o.ui.unwrap(), _ => unreachable!() };
+        let v = ui(r#"[{"tag":"columns","items":[[{"tag":"switch","text":"a","check":true}],[{"tag":"columns","items":[[{"tag":"row","text":"b"}]]}]]},{"tag":"slider","min":5,"max":"60","value":7}]"#);
+        use crate::panel::Tag::*;
+        assert_eq!(v.iter().map(|e| e.tag).collect::<Vec<_>>(), [Columns, Switch, Col, End, Slider]);
+        assert_eq!((v[1].on, v[4].lo, v[4].hi, v[4].value.as_str()), (Some(true), 5.0, 60.0, "7"));
+        let v = ui(r#"[{"tag":"canvas","draw":["circle 1 1 1 fg","text 0 0 9 9 9 l fg a;circle 1 1 1 fg",5]},{"tag":"canvas","draw":"circle 1 1 1 fg;circle 1 1 1 fg"},{"tag":"select","options":["天","周"]}]"#);
+        assert_eq!((v[0].draw.len(), v[1].draw.len(), v[2].labels.len()), (2, 2, 2));
+    }
     #[test]
     fn reading() {
         let o = out(r##"{"t":"out","id":"a","bar":{"text":"3 项","icon":"E9D5","color":"#FF0000","value":140},"ui":[{"tag":"row","text":"买菜 | open=calc.exe","check":true,"act":"t:1","dim":false},{"tag":"以后才有"},{"tag":"chart","data":[1,-2.5,3],"labels":["a,b","c"]},{"tag":"cell","value":40,"icon":"w63n"}]}"##);
