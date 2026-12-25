@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
-| 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
+| 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone (when it takes over notification banners it changes each app's banner switch, and restores it on exit). The system taskbar comes back automatically after a crash |
 
 ## ✨ Features
 
@@ -138,11 +138,13 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 - With multiple monitors, tray icons, the dynamic island, notification banners and the settings window appear on one screen only (you choose which): apps can look up just one position for a tray icon
 - Desktop WeChat, Feishu and similar apps draw their own popups instead of sending system notifications: when their icon blinks, the notification center can only record "new message" without the content, and their own popups still appear
 - Notification banners do not support buttons or quick replies; use the system notification center for those
+- While DeskGlaze shows its own banners, it turns off each app's "Show notification banners" switch in Windows Settings (only the ones that were on; notifications still reach the system notification center) and puts them back when you quit or turn the option off. After a crash the watchdog restores them, or run `deskglaze.exe --restore`
+- Clicking a notification: if the app put a link in it (QQ does), the link is opened, which takes you to that conversation; otherwise the app is opened
 - The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation
 - Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
 - Minimizing, maximizing, restoring and closing windows that run as administrator requires 允许控制管理员窗口 (Allow controlling administrator windows). Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click 移除管理员助手 (Remove administrator helper). Standard (non-administrator) accounts are not supported
 - Explorer keeps running (the desktop and file management need it), so its memory use does not go away
-- The tray, progress bars, jump lists and notification detection rely on undocumented system behavior and may need updates after major Windows releases
+- The tray, progress bars, jump lists, notification detection and notification links rely on undocumented system behavior and may need updates after major Windows releases
 
 </details>
 

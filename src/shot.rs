@@ -588,6 +588,8 @@ pub fn run() {
                     n(4, "示例邮件", "Microsoft.Office.WINWORD.EXE.15", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！", 42),
                     n(5, "旧程序", "", "下载完成", "", 130),
                 ];
+                // 通知自带的头像：DG_AVATAR 指向一张图片时，第一条裁圆、第四条保持方形
+                if let Ok(f) = std::env::var("DG_AVATAR") { notify::fake_logo(1, &f, true); notify::fake_logo(4, &f, false); }
                 with(|a| { a.wraps.borrow_mut().clear(); if v == "open" { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });
                 pump(500);
             }

@@ -95,7 +95,8 @@ impl Icons {
                     "bin:0" => tasks::stock_icon(SIID_RECYCLER),
                     "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
                     "" => None,
-                    t if tasks::is_image(t) => tasks::image_icon(t, size),
+                    // 指明是图片的（通知头像等）不看扩展名：应用存的头像常常没有
+                    t if key.starts_with(PIC) || tasks::is_image(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
                 }.or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
                 let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
@@ -187,6 +188,11 @@ impl Icons {
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
         let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
         self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
+    }
+    /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
+    pub fn note(&self, id: u32) -> Option<(ID2D1Bitmap, bool)> {
+        let (f, round) = crate::notify::logo(id)?;
+        Some((self.pic(&f, 64)?, round))
     }
     /// 面板关了：释放它的图片；商店还开着时那一页会自己管理
     pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); } }
@@ -402,6 +408,7 @@ impl App {
         sys::watch_net(ctl);
         sys::watch_desktops(ctl);
         notify::start(ctl);
+        notify::own(a.cfg.own_toasts);
         a.arm_clock();
         a.timer(T_IME, 1000);
         a.timer(T_TRIM, 8000);
@@ -548,6 +555,7 @@ impl App {
         let n = self.cfg.clone();
         if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
+        if n.own_toasts != old.own_toasts { notify::own(n.own_toasts); }
         if n.hide_taskbar != old.hide_taskbar {
             crate::desk::before_change();
             self.timer(T_DESK, 3000);
@@ -1026,7 +1034,7 @@ impl App {
             Ev::Toast(h) => {
                 notify::send(notify::Cmd::Sync);
                 if self.cfg.own_toasts && notify::allowed() {
-                    // 仅移出屏幕，通知本身仍保留在通知中心
+                    // 系统横幅已按应用关掉（见 notify::banners）。头一回发通知的应用还没来得及关，这里把它的横幅移出屏幕，尽力而为
                     unsafe { let _ = SetWindowPos(tasks::hw(h), None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS); }
                 }
             }

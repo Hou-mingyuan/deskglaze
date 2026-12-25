@@ -226,6 +226,7 @@ fn shutdown_clean() {
     lens::set(false, HWND::default());
     fx::stop();
     tray::stop();
+    notify::quit();
     taskbar::restore(false);
 }
 
@@ -283,6 +284,7 @@ fn main() {
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
             taskbar::restore(true);
             fx::rescue();
+            notify::quit();
             return;
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }

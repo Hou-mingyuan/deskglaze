@@ -635,9 +635,10 @@ impl App {
                 hits.push((r, Act::NoteOpen(n.id, n.aumid.clone())));
                 let q = R::new(M + 14.0, M + 17.0, 40.0, 40.0);
                 let t = notify::target(&n.aumid);
-                match if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) } {
-                    Some(b) => g.image(&b, q, 1.0),
-                    None => { g.fill(q, 10.0, g.accent); g.glyph(0xEA8F, q, 19.0, white); }
+                match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                    (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
+                    (_, Some(b)) => g.image(&b, q, 1.0),
+                    _ => { g.fill(q, 10.0, g.accent); g.glyph(0xEA8F, q, 19.0, white); }
                 }
                 g.text(&n.app, R::new(M + 66.0, M + 9.0, 230.0, 16.0), 11.0, false, Al::L, fg2);
                 g.text(&n.title, R::new(M + 66.0, M + 25.0, 258.0, 20.0), 13.0, true, Al::L, fg);
@@ -1170,8 +1171,13 @@ impl App {
             Act::EmptyBin => { std::thread::spawn(|| unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); let _ = SHEmptyRecycleBinW(None, None, 0); }); }
             Act::NoteOpen(id, m) => {
                 self.leave = self.sub.is_some();
+                // 应用给了链接就打开链接（比如直接到那个会话），没给才只是打开应用
+                let go = notify::link(id);
+                // 人已经过去了：这个应用排着队的、正显示着的横幅都收掉，不然点完会接着弹下一条
+                notify::opened(&m);
+                if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.aumid == m) { self.toast = None; self.untimer(T_TOAST); }
                 notify::send(notify::Cmd::Remove(id));
-                if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
+                if let Some(u) = go { notify::follow(u, m); } else if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
             }
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),

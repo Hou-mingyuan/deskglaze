@@ -184,6 +184,8 @@ pub fn watchdog(pid: u32) {
         }
     }
     crate::fx::rescue();
+    // 主进程没来得及还的系统横幅
+    crate::notify::quit();
     // Explorer 可能正在重启，多试几次
     for _ in 0..40 {
         if !state_file().exists() { return; }
