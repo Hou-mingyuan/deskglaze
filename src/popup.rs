@@ -132,6 +132,7 @@ impl Popup {
         p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h + 12
     }
     fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
+    pub fn hit_act(&self) -> Option<Act> { self.hit().map(|i| self.hits[i].1.clone()) }
 }
 
 pub fn edit_menu() -> Vec<Mi> {
@@ -316,7 +317,7 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
         self.draw_pop();
-        if !passive && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(h); } }
+        if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
         self.apps_focus();
         self.dock.dirty = true;
     }
@@ -604,18 +605,55 @@ impl App {
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
                 let ic = tray::snap(|_| true);
-                let (show, rest) = self.cfg.tray_split(&ic);
+                let (show, rest) = self.cfg.tray_view(&ic);
                 let edit = p.tab == 1;
                 let v: Vec<usize> = if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
+                let drag = (!edit).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
                 let cell = |k: usize| R::new(M + 10.0 + (k % 6) as f32 * 42.0, M + 10.0 + (k / 6) as f32 * 42.0, 40.0, 40.0);
-                let mut tip = if edit { "点图标切换：打勾的常驻顶栏".to_string() } else if v.is_empty() { "没有收起的图标".into() } else { "收起的图标".into() };
+                let mut tip = if edit {
+                    "点图标切换：打勾的常驻顶栏".to_string()
+                } else if let Some(d) = drag {
+                    match (d.from, d.drop) {
+                        (crate::bar::TrayFrom::Bar, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Collapse) => "松手收进「更多」",
+                        (crate::bar::TrayFrom::Pop, crate::bar::TrayDrop::Bar(..)) => "松手常驻顶栏",
+                        (_, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Bar(..)) => "松手调整位置",
+                        _ => "拖动图标调整位置",
+                    }.into()
+                } else if v.is_empty() {
+                    "没有收起的图标".into()
+                } else if self.cfg.tray_drag {
+                    "拖动可排序或移至顶栏".into()
+                } else {
+                    "收起的图标".into()
+                };
                 for (k, &n) in v.iter().enumerate() {
                     let (r, i) = (cell(k), &ic[n]);
                     let on = show.contains(&n);
-                    if r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
-                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { g.image(b, r.inset(10.0), if edit && !on { 0.45 } else { 1.0 }); }
+                    let dim = drag.is_some_and(|d| (d.hwnd, d.uid) == (i.hwnd, i.uid));
+                    if drag.is_none() && r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
+                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { g.image(b, r.inset(10.0), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 }); }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
                     hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));
+                }
+                if let Some(d) = drag {
+                    if let crate::bar::TrayDrop::Pop(idx) = d.drop {
+                        let src = (d.from == crate::bar::TrayFrom::Pop).then(|| v.iter().position(|&n| (ic[n].hwnd, ic[n].uid) == (d.hwnd, d.uid))).flatten();
+                        if src != Some(idx) {
+                            if v.is_empty() {
+                                g.stroke(cell(0).inset(1.0), 9.0, g.accent, 1.6);
+                            } else if d.from == crate::bar::TrayFrom::Pop {
+                                let c = cell(idx.min(v.len() - 1));
+                                let x = if src.is_some_and(|s| idx > s) { c.x + c.w - 1.5 } else { c.x - 1.5 };
+                                g.fill(R::new(x, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            } else if idx < v.len() {
+                                let c = cell(idx);
+                                g.fill(R::new(c.x - 1.5, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            } else {
+                                let c = cell(v.len() - 1);
+                                g.fill(R::new(c.x + c.w - 1.5, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            }
+                        }
+                    }
                 }
                 let h = 14.0 + v.len().max(1).div_ceil(6) as f32 * 42.0;
                 let w = 18.0 + 6.0 * 42.0;
@@ -816,6 +854,7 @@ impl App {
     fn is_toast(&self, h: isize) -> bool { self.toast.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
+        if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
@@ -892,10 +931,15 @@ impl App {
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
         if self.is_isle(h) { return self.island_down(b, x, y); }
+        let mut tray_start = None;
         if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
             p.mouse = p.surf.to_logical(x, y);
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
-                if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove) {
+                if b == 0 && self.cfg.tray_drag && self.at.is_none() && matches!(p.kind, Kind::Tray) && p.tab == 0 {
+                    if let Act::Tray(hw, u) = a {
+                        tray_start = Some((hw, u, p.surf.hwnd, p.surf.x + x, p.surf.y + y));
+                    }
+                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
@@ -905,9 +949,13 @@ impl App {
                 }
             }
         }
+        if let Some((hw, u, cap, sx, sy)) = tray_start {
+            self.tray_drag_start(hw, u, crate::bar::TrayFrom::Pop, cap, sx, sy);
+        }
     }
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
         if self.is_isle(h) { return self.island_up(b, x, y); }
@@ -1075,9 +1123,11 @@ impl App {
             }
             Act::TrayEdit => { if let Some(p) = &mut self.pop { p.tab ^= 1; } return self.draw_pop(); }
             Act::TrayKeep(..) | Act::TrayAuto => {
-                if let Act::TrayKeep(k, on) = &a { self.cfg.trays.retain(|t| t.0 != *k); self.cfg.trays.push((k.clone(), *on)); } else { self.cfg.trays.clear(); }
+                if let Act::TrayKeep(k, on) = &a { self.cfg.set_tray_keep(k, *on); } else { self.cfg.trays.clear(); self.cfg.tray_order.clear(); }
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 self.cfg.save();
                 self.draw_bars();
+                self.draw_prefs();
                 return self.draw_pop();
             }
             Act::AppsJump(y) => { if let Some(p) = &mut self.pop { p.scroll = *y; } return self.draw_pop(); }

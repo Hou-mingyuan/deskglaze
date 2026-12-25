@@ -41,6 +41,7 @@ pub const T_SHOP: usize = 21;
 pub const T_PANEL: usize = 22;
 pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
+pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["无", "应用面板", "控制中心", "通知中心", "任务视图", "显示桌面", "锁屏", "资源监视", "搜索"];
@@ -269,6 +270,8 @@ pub struct App {
     pub tray_at: Option<Instant>,
     /// 从溢出面板右键托盘图标后，盯着它的右键菜单何时关闭
     pub tray_menu: Option<crate::popup::TrayMenu>,
+    /// 正在按住或拖动的托盘图标
+    pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
     /// 前台窗口的位置与最大化状态，变化时才重新判断
     fit: (isize, bool, [i32; 4]),
@@ -389,7 +392,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
@@ -572,6 +575,7 @@ impl App {
         self.corner_arm();
         let n = self.cfg.clone();
         if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
+        if !n.tray_drag { self.tray_drag_cancel(); }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
         if n.own_toasts != old.own_toasts { notify::own(n.own_toasts); }
         if n.hide_taskbar != old.hide_taskbar {
@@ -591,6 +595,7 @@ impl App {
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
+            self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
             if let Ok(i) = crate::island::Island::new(self.scale) { if self.island.is_some() { self.island = Some(i); self.island_update(); } }
@@ -755,8 +760,8 @@ impl App {
     /// 收起后鼠标移到屏幕边缘也不出来，否则会挡住窗口自己的最小化、关闭按钮
     fn tuck(&mut self) {
         if self.full || !self.cfg.bar_on() { return; }
-        // 菜单、面板还开着，或正按着图标时先不收
-        let busy = !self.bar.tucked && (self.pop.is_some() || self.bar.hold.is_some());
+        // 菜单、面板还开着，或正按着/拖动图标时先不收
+        let busy = !self.bar.tucked && (self.pop.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some());
         let on = !busy && self.maxed();
         if on == self.bar.tucked { return; }
         self.bar.tucked = on;
@@ -905,7 +910,7 @@ impl App {
         crate::shot::trace(&e);
         // 先找到事件属于哪块屏；不属于任何界面的（定时器、系统通知）在主位处理
         let to = match &e {
-            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Drop(h, ..) => self.view_of(*h),
+            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::Drop(h, ..) => self.view_of(*h),
             // 用快捷键或命令行打开的面板，出现在鼠标所在的屏
             Ev::Hotkey(_) | Ev::Open(1..=10) => self.mouse_view(),
             _ => None,
@@ -917,7 +922,7 @@ impl App {
     }
     fn handle_here(&mut self, e: Ev) {
         let h = match &e {
-            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) => *h,
+            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) => *h,
             _ => 0,
         };
         if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
@@ -997,6 +1002,7 @@ impl App {
             Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
+            Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
@@ -1046,7 +1052,7 @@ impl App {
             Ev::Timer(_) => {}
             Ev::Hotkey(i) => self.hotkey(i),
             Ev::Note(n) => self.note(n),
-            Ev::Display => self.timer(T_DISPLAY, 600),
+            Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, self.ctl);
                 self.redraw_all();
@@ -1083,15 +1089,19 @@ impl App {
                 else if self.is_isle(h) { self.island_wheel(d); }
                 else if self.is_pop(h) { self.pop_wheel(d); }
             }
-            Ev::Key(h, k) => if self.is_pop(h) { self.pop_key(k) },
+            Ev::Key(h, k) => {
+                if VIRTUAL_KEY(k) == VK_ESCAPE && self.tray_drag.is_some() { self.tray_drag_cancel(); return; }
+                if self.is_pop(h) { self.pop_key(k) }
+            }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.commit(),
             Ev::Blur(h) => if self.is_pop(h) {
-                if self.tray_menu.is_some() && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
+                if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
                 self.close_pop();
                 self.closed_at = Some((k, Instant::now()));
             },
+            Ev::Cancel(h) => if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); },
             Ev::Drop(h, f, x, y) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x, y) } else { self.isle_drop(f) },
         }
     }
