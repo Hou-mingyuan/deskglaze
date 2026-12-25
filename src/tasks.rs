@@ -365,11 +365,24 @@ pub fn shell_icon(target: &str, size: i32) -> Option<Pixels> {
     if let Some(p) = crate::uwp::icon(target, size) { return Some(p); }
     unsafe {
         let it: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
-        let hb = it.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
-        let p = crate::gfx::hbitmap_pixels(hb);
-        let _ = DeleteObject(hb.into());
-        p.filter(|p| p.1.chunks_exact(4).any(|c| c[3] != 0))
+        let get = |n: i32| {
+            let hb = it.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+            let p = crate::gfx::hbitmap_pixels(hb);
+            let _ = DeleteObject(hb.into());
+            p.filter(|p| p.1.chunks_exact(4).any(|c| c[3] != 0))
+        };
+        let p = get(size)?;
+        // 只有小图标的程序：按小尺寸取就没有边框，也不会缩在中间
+        if framed(&p) { get(48).or(Some(p)) } else { Some(p) }
     }
+}
+/// 应用只有小图标、要的又大时，系统会把它原样放在中间，外面再加一圈半透明细框
+fn framed((n, px): &Pixels) -> bool {
+    let n = *n as usize;
+    if n < 72 { return false; }
+    // 离边 d 的一圈，去掉四个圆角
+    let ring = |d: usize| (8..n - 8).flat_map(move |i| [(i, d), (i, n - 1 - d), (d, i), (n - 1 - d, i)]).map(|(x, y)| px[(y * n + x) * 4 + 3]);
+    ring(0).all(|a| (1..160).contains(&a)) && ring(5).all(|a| a == 0)
 }
 
 /// 应用自己没有图标，系统给的是「空白文档」或通用窗口图标
@@ -1744,6 +1757,35 @@ mod prog_tests {
         assert!(!l.differs(1, "a", 13, || true) && !l.differs(1, "a", 13, || false));
         // 句柄给了别的应用
         assert!(!l.differs(1, "b", 14, || false));
+    }
+
+    #[test]
+    fn spots_the_frame_around_small_icons() {
+        let make = |n: usize, f: &dyn Fn(usize, usize) -> u8| -> Pixels { (n as u32, (0..n * n).flat_map(|i| [0, 0, 0, f(i % n, i / n)]).collect()) };
+        let edge = |n: usize, x: usize, y: usize| x.min(y).min(n - 1 - x).min(n - 1 - y);
+        for n in [96, 128, 256] {
+            let mid = |x: usize, y: usize| (n / 2 - 24..n / 2 + 24).contains(&x) && (n / 2 - 24..n / 2 + 24).contains(&y);
+            assert!(framed(&make(n, &|x, y| if mid(x, y) { 255 } else { [48, 36, 0][edge(n, x, y).min(2)] })), "{n}");
+            // 铺满的、四周留白的、边缘柔化的、自己画了实线框的都不算
+            assert!(!framed(&make(n, &|_, _| 255)) && !framed(&make(n, &|x, y| if mid(x, y) { 255 } else { 0 })));
+            assert!(!framed(&make(n, &|x, y| [60, 200, 255][edge(n, x, y).min(2)])));
+            assert!(!framed(&make(n, &|x, y| if edge(n, x, y) < 2 { 255 } else { 0 })));
+        }
+        assert!(!framed(&make(48, &|_, _| 48)));
+    }
+
+    /// 真的让系统取一次：拿只有 32 像素图标的文件
+    #[test]
+    fn small_icon_fills_the_picture() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let f = std::env::temp_dir().join(format!("deskglaze-small-{}.ico", std::process::id()));
+        std::fs::write(&f, ico(32, &[10u8, 20, 200, 255].repeat(32 * 32)).unwrap()).unwrap();
+        let p = shell_icon(f.to_str().unwrap(), 128);
+        let _ = std::fs::remove_file(&f);
+        let (n, px) = p.unwrap();
+        let n = n as usize;
+        let solid = (0..n).filter(|x| px[(n / 2 * n + x) * 4 + 3] > 200).count();
+        assert!(solid * 10 >= n * 9, "{solid} / {n}");
     }
 
     #[test]
