@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -602,6 +603,70 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
     v
 }
 
+const SHOT_W: u32 = 416;
+const SHOT_H: u32 = 260;
+
+fn fit_shot(w: u32, h: u32) -> (u32, u32) {
+    let k = (SHOT_W as f32 / w as f32).min(SHOT_H as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+}
+fn near_black(px: &[u8]) -> bool {
+    let n = px.len() / 4;
+    n == 0 || px.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() * 100 / n > 95
+}
+fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut o = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = y * sh / dh;
+        for x in 0..dw {
+            let sx = x * sw / dw;
+            let s = ((sy * sw + sx) * 4) as usize;
+            let d = ((y * dw + x) * 4) as usize;
+            o[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    o
+}
+
+/// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
+pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let w = hw(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 { return None; }
+        let mut wr = RECT::default();
+        if GetWindowRect(w, &mut wr).is_err() { return None; }
+        let (mut width, mut height) = (wr.right - wr.left, wr.bottom - wr.top);
+        // 最小化窗口的 GetWindowRect 只是标题栏大小，改用还原后的普通位置
+        if IsIconic(w).as_bool() || width < 16 || height < 16 || width > 8192 || height > 8192 {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(w, &mut p).is_ok() {
+                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
+                if nw >= 16 && nh >= 16 { (width, height) = (nw, nh); }
+            }
+        }
+        if width < 16 || height < 16 || width > 8192 || height > 8192 { return None; }
+        let mem = CreateCompatibleDC(None);
+        if mem.is_invalid() { return None; }
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let Ok(hb) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(mem); return None; };
+        let old = SelectObject(mem, hb.into());
+        // 2 = PW_RENDERFULLCONTENT，这个 crate 版本没有导出这个常量
+        let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+        if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
+        let raw = if ok && !bits.is_null() { Some(std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec()) } else { None };
+        SelectObject(mem, old);
+        let _ = DeleteObject(hb.into());
+        let _ = DeleteDC(mem);
+        let mut px = raw?;
+        for p in px.chunks_exact_mut(4) { if p[3] == 0 { p[3] = 255; } }
+        if near_black(&px) { return None; }
+        let (dw, dh) = fit_shot(width as u32, height as u32);
+        let px = if (dw, dh) == (width as u32, height as u32) { px } else { scale_shot(&px, width as u32, height as u32, dw, dh) };
+        Some((dw, dh, px))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +692,35 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = bin_full();
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "bin_full took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn preview_frames_stay_small_and_reject_black() {
+        assert_eq!(fit_shot(1920, 1080), (416, 234));
+        assert_eq!(fit_shot(200, 100), (200, 100));
+        assert!(near_black(&[0, 0, 0, 255].repeat(20)));
+        assert!(!near_black(&[40, 80, 120, 255].repeat(20)));
+        let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn snapshot_keeps_a_frame_after_minimize() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazePreviewFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let id = hwnd.0 as isize;
+            let shot = snapshot(id);
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            let after = snapshot(id);
+            let _ = DestroyWindow(hwnd);
+            let (w, h, px) = shot.expect("visible window should yield a preview frame");
+            assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
+            // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
+            if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
+        }
     }
 }

@@ -315,6 +315,7 @@ impl App {
         // 玻璃的第一帧画好前先用系统模糊，画好后收到通知再换上。控制中心的高度会随设备信息改变，每次都等
         if matches!(p.kind, Kind::Control) { p.surf.defer_lens(crate::NOTE_INFO, false); } else { p.surf.defer_lens(crate::NOTE_GLASS, true); }
         if toast { self.toast = Some(p); self.draw_toast(); return; }
+        if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
         self.draw_pop();
         if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
@@ -685,7 +686,13 @@ impl App {
                     let t = R::new(r.x + 8.0, r.y + 30.0, cw - 16.0, ch - 38.0);
                     if unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool() {
                         g.fill(t, 7.0, g.card());
-                        g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2);
+                        if let Some((_, pw, ph, px)) = self.shots.get(&w.hwnd) {
+                            if let Some(b) = g.bitmap_wh(*pw, *ph, px) {
+                                let k = (t.w / *pw as f32).min(t.h / *ph as f32);
+                                let (tw, th) = (*pw as f32 * k, *ph as f32 * k);
+                                g.image_round(&b, R::new(t.x + (t.w - tw) / 2.0, t.y + (t.h - th) / 2.0, tw, th), 7.0);
+                            } else { g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2); }
+                        } else { g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2); }
                     } else { thumbs.push((w.hwnd, t)); }
                 }
                 (10.0 + v.len().max(1) as f32 * (cw + 6.0), ch + 16.0, 0.0)
