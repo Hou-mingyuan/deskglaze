@@ -24,6 +24,13 @@ pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等自己画弹窗）闪烁图标时，我们代记的一条；aumid 里放程序路径
 static LOCAL: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
+/// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
+pub const PLUG: u32 = u32::MAX - 2;
+impl Note {
+    pub fn plug(&self) -> Option<&str> { (self.id == PLUG).then_some(&self.aumid) }
+    /// 点了之后做什么
+    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
+}
 /// 每个程序只留最新一条
 pub fn local(app: &str, exe: &str) {
     static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
@@ -31,7 +38,7 @@ pub fn local(app: &str, exe: &str) {
     let time = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
     let mut l = LOCAL.lock().unwrap();
     l.retain(|n| n.aumid != exe);
-    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: "有新消息".into(), body: "点击打开查看".into(), time });
+    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time });
     drop(l);
     send(Cmd::Sync);
 }
@@ -62,7 +69,8 @@ pub fn poll() {
     static LAST: Mutex<[u8; 48]> = Mutex::new([0; 48]);
     static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !allowed() { return; }
-    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm");
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let p = PATH.get_or_init(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm"));
     let mut b = [0u8; 48];
     if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() { return; }
     let mut l = LAST.lock().unwrap();
@@ -86,7 +94,7 @@ fn read(n: &UserNotification) -> Option<Note> {
     // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
     let mut t = t.into_iter();
-    let title = t.next().unwrap_or_else(|| "新通知".into());
+    let title = t.next().unwrap_or_else(|| t!("notify.untitled").into());
     let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
     Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
 }
@@ -123,17 +131,27 @@ fn set_banner(app: &str, v: Option<u32>) {
     }
 }
 /// 发过通知的应用：系统在应用第一次发通知时建它的键，键名由系统决定，所以只枚举、不自己拼
-fn apps() -> Vec<String> {
-    let (mut root, mut v) = (HKEY::default(), vec![]);
-    unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(SETTINGS), None, KEY_READ, &mut root).is_err() { return v; }
-        for i in 0..5000 {
-            let mut name = [0u16; 256];
-            let mut n = name.len() as u32;
-            if RegEnumKeyExW(root, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
-            v.push(String::from_utf16_lossy(&name[..n as usize]));
+fn apps() -> Vec<String> { apps_in(SETTINGS) }
+/// 标识里带反斜杠的（{已知文件夹}\a\b.exe）会被系统建成一层套一层的键，设置在最里面那层；中间几层是空的，不算应用
+fn apps_in(base: &str) -> Vec<String> {
+    let (mut todo, mut v) = (vec![String::new()], vec![]);
+    while let Some(at) = todo.pop() {
+        let path = if at.is_empty() { base.to_string() } else { format!("{base}\\{at}") };
+        let (mut k, mut values, mut subs) = (HKEY::default(), 0u32, vec![]);
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() { continue; }
+            let _ = RegQueryInfoKeyW(k, None, None, None, None, None, None, Some(&mut values), None, None, None, None);
+            for i in 0..5000 {
+                let mut name = [0u16; 256];
+                let mut n = name.len() as u32;
+                if RegEnumKeyExW(k, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
+                let name = String::from_utf16_lossy(&name[..n as usize]);
+                subs.push(if at.is_empty() { name } else { format!("{at}\\{name}") });
+            }
+            let _ = RegCloseKey(k);
         }
-        let _ = RegCloseKey(root);
+        if !at.is_empty() && (subs.is_empty() || values > 0) { v.push(at); }
+        todo.extend(subs);
     }
     v
 }
@@ -398,6 +416,18 @@ pub fn start(ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_apps() {
+        let base = format!("Software\\DeskGlazeTest{}", std::process::id());
+        let put = |k: &str| unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{base}\\{k}")), w!("T"), REG_DWORD.0, Some(&1u32 as *const _ as _), 4); };
+        for k in ["MSEdge", "{1AC1}\\WindowsPowerShell\\v1.0\\powershell.exe", "{1AC1}\\charmap.exe"] { put(k); }
+        let mut v = apps_in(&base);
+        unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&base)); }
+        v.sort();
+        assert_eq!(v, ["MSEdge", "{1AC1}\\WindowsPowerShell\\v1.0\\powershell.exe", "{1AC1}\\charmap.exe"]);
+        assert!(apps_in(&base).is_empty());
+    }
 
     #[test]
     fn links() {

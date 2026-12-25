@@ -6,17 +6,17 @@ use crate::popup::*;
 
 /// 一个面板最多的元素数
 pub const MAX: usize = 200;
-const PAD: f32 = 12.0;
+pub const PAD: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap }
+pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap, /** 灵动岛上的活动，不在面板里 */ Isle }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct El {
     pub tag: Tag, pub text: String, pub right: String, pub sub: String, /** 0..100，可含变量 */ pub value: String,
     pub icon: u32, /** 自绘的天气图标：(天气代码, 白天) */ pub wx: Option<(u32, bool)>, pub color: Option<u32>,
     pub open: String, pub args: String, pub act: String, /** 勾选状态 */ pub on: Option<bool>, pub dim: bool, pub bold: bool, pub fit: bool,
-    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>,
+    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>, /** 只有灵动岛的活动用 */ pub level: crate::plugin::Level,
 }
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
@@ -30,7 +30,12 @@ pub fn el(s: &str) -> Option<El> {
         "title" => Tag::Title, "big" => Tag::Big, "text" => Tag::Text, "row" => Tag::Row, "bar" => Tag::Bar, "chart" => Tag::Chart, "button" => Tag::Button,
         "cell" => Tag::Cell, "image" => Tag::Image, "input" => Tag::Input, "line" => Tag::Line, "gap" => Tag::Gap, _ => return None,
     };
-    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![] };
+    read(tag, r)
+}
+/// 灵动岛的活动「文字 | icon=E916 level=active value=40」，写法和面板元素一样
+pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
+fn read(tag: Tag, r: &str) -> Option<El> {
+    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default() };
     let plain = e.clone();
     // 只认最后一个竖线：写在前面的外部文字不会被当成选项
     let Some((t, o)) = r.rsplit_once('|') else { return Some(e) };
@@ -54,6 +59,7 @@ pub fn el(s: &str) -> Option<El> {
             "dim" => e.dim = true,
             "bold" => e.bold = true,
             "fit" => e.fit = true,
+            "level" if tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
             "cols" => e.cols = v.parse::<usize>().unwrap_or(0).min(8),
             "data" => e.data = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).filter(|x| x.is_finite()).take(60).collect(),
@@ -68,17 +74,17 @@ pub fn el(s: &str) -> Option<El> {
 pub fn parse<'a>(l: impl Iterator<Item = &'a str>) -> Vec<El> { l.filter_map(el).take(MAX).collect() }
 
 impl El {
-    fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
-    fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
-    fn click(&self) -> Option<Act> {
+    pub fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
+    pub fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
+    pub fn click(&self) -> Option<Act> {
         let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == self.open);
         if let Some(c) = media { Some(Act::Media(c as u8)) } else if !self.act.is_empty() { Some(Act::Ui(self.act.clone())) } else if !self.open.is_empty() { Some(Act::Launch(self.open.clone(), self.args.clone())) } else { None }
     }
 }
 
 /// 排版结果：每个元素的位置，和各张卡片的位置（y 从 0 开始）
-struct Lay { at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
-fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
+pub struct Lay { pub at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
+pub fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
     let (mut at, mut cards, mut y) = (vec![], vec![], 0.0f32);
     let (x, w) = (x0 + PAD, cw - 2.0 * PAD);
     let mut top: Option<f32> = None;
@@ -146,6 +152,8 @@ fn cell_h(s: &[El]) -> f32 {
 
 impl App {
     pub fn open_panel(&mut self, id: &str, at: At) {
+        // 倒计时先走到现在，第一帧就是对的
+        self.plugins.view(id);
         self.toggle(Kind::Panel(id.into()), at);
         if self.panel_id().is_none() { return; }
         self.plugins.show(id);
@@ -157,7 +165,7 @@ impl App {
     pub fn panel_tick(&mut self) {
         let Some(id) = self.panel_id() else { return self.untimer(T_PANEL) };
         if !self.plugins.list.iter().any(|p| p.id == id && p.on) { self.untimer(T_PANEL); return self.close_pop(); }
-        if self.plugins.view(&id) { self.timer(T_PANEL, 1000); } else { self.untimer(T_PANEL); }
+        match self.plugins.view(&id) { Some(ms) => self.timer(T_PANEL, ms), None => self.untimer(T_PANEL) }
         self.draw_pop();
         // 有输入框才加载输入法
         let typing = self.panel_input().is_some();
@@ -188,7 +196,7 @@ impl App {
         let (x0, cw) = (M + 10.0, w - 20.0);
         let (fg, fg2) = (g.fg(), g.fg2());
         if v.is_empty() {
-            let (t, c) = if !q.err.is_empty() { (q.err.as_str(), rgba(0xFF9F0A, 1.0)) } else if q.waiting() { ("正在载入…", fg2) } else { ("这个插件没有返回面板内容", fg2) };
+            let (t, c) = if !q.err.is_empty() { (q.err.as_str(), rgba(0xFF9F0A, 1.0)) } else if q.waiting() { (t!("panel.loading"), fg2) } else { (t!("panel.empty"), fg2) };
             g.text(&q.name, R::new(x0 + 6.0, M + 10.0, cw - 12.0, 22.0), 14.0, true, Al::L, fg);
             let l = wrap(g, t, 12.0, cw - 12.0, 4);
             for (i, t) in l.iter().enumerate() { g.text(t, R::new(x0 + 6.0, M + 36.0 + i as f32 * 18.0, cw - 8.0, 18.0), 12.0, false, Al::L, c); }
@@ -335,7 +343,7 @@ impl App {
                     self.caret.set((cx, q.y + 6.0));
                 }
                 Tag::Line => g.fill(R::new(r.x, r.y + 4.0, r.w, 1.0), 0.0, g.line()),
-                Tag::Input | Tag::Gap => {}
+                Tag::Input | Tag::Gap | Tag::Isle => {}
             }
             if let Some(a) = e.click().filter(|_| e.tag != Tag::Input) {
                 let (a0, a1) = (hit.y.max(view.y), (hit.y + hit.h).min(view.y + view.h));
@@ -353,18 +361,29 @@ impl App {
 fn q_dir(a: &App, id: &str) -> std::path::PathBuf { a.plugins.list.iter().find(|p| p.id == id).map(|p| p.dir.clone()).unwrap_or_default() }
 
 /// 按宽度折行，最多 max 行，放不下时末尾加省略号
-pub fn wrap(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> Vec<String> {
+pub fn wrap(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> Vec<String> { fold(s, w, max, |t| g.width(t, size, false)) }
+fn fold(s: &str, w: f32, max: usize, width: impl Fn(&str) -> f32) -> Vec<String> {
+    // 英文单词、数字、网址这类连着写的字；中日韩文字可以在任意处断开
+    let word = |c: char| !c.is_whitespace() && (c as u32) < 0x2E80;
     let mut v = vec![String::new()];
-    for c in s.chars() {
+    for c in s.trim_end().chars() {
         let n = v.len();
         let l = v.last_mut().unwrap();
+        if n > 1 && l.is_empty() && c.is_whitespace() { continue; }
         l.push(c);
-        if g.width(l, size, false) <= w { continue; }
+        if width(l) <= w { continue; }
         l.pop();
-        // 标点不放在行首：把前一个字一起带到下一行
-        if n < max && "，。、；：！？）」』”’…》,.;:!?)".contains(c) && l.chars().count() > 1 { let k = l.pop().unwrap(); v.push([k, c].iter().collect()); continue; }
-        if v.len() == max { let l = v.last_mut().unwrap(); l.pop(); l.push('…'); break; }
-        v.push(c.into());
+        if n == max { l.pop(); l.truncate(l.trim_end().len()); l.push('…'); break; }
+        if c.is_whitespace() { v.push(String::new()); continue; }
+        // 单词没写完、标点不放在行首：把前面连着的一起带到下一行；整行就是一个长单词时只能从中间断
+        let mark = "，。、；：！？）」』”’…》,.;:!?)".contains(c);
+        let mut k = if word(c) || mark { l.len() - l.trim_end_matches(word).len() } else { 0 };
+        if k == l.len() { k = 0; }
+        if k == 0 && mark && l.chars().count() > 1 { k = l.chars().last().map_or(0, char::len_utf8); }
+        let mut next = l.split_off(l.len() - k);
+        l.truncate(l.trim_end().len());
+        next.push(c);
+        v.push(next);
     }
     v
 }
@@ -372,6 +391,21 @@ pub fn wrap(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folding() {
+        let f = |s: &str, w: usize, max| fold(s, w as f32, max, |t| t.chars().count() as f32);
+        assert_eq!(f("it is just text", 8, 9), ["it is", "just", "text"]);
+        assert_eq!(f("one two ", 3, 9), ["one", "two"]);
+        assert_eq!(f("打开 just 看看", 5, 9), ["打开", "just", "看看"]);
+        assert_eq!(f("一二abc，三", 5, 9), ["一二", "abc，三"]);
+        // 中文照旧随处断开，标点不在行首
+        assert_eq!(f("一二三四，五", 4, 9), ["一二三", "四，五"]);
+        // 比一行还长的单词从中间断，一个字都放不下也不会死循环
+        assert_eq!(f("abcdefgh", 3, 9), ["abc", "def", "gh"]);
+        assert_eq!(f("一二", 0, 9), ["", "一", "二"]);
+        assert_eq!(f("one two three", 5, 2), ["one", "two…"]);
+        assert_eq!(f("", 5, 2), [""]);
+    }
     #[test]
     fn elements() {
         let e = el("row 买菜 | right=\"明天\" check=1 act=toggle:3 color=#FF0000").unwrap();

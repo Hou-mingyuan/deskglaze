@@ -7,8 +7,14 @@ use std::time::{Duration, Instant};
 /// 真正显示窗口（只在验证系统合成效果时短暂打开）
 pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 插件定时器、面板定时器各响了几次
+static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// 假装每块屏都有全屏程序
+pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 记录悬停相关事件的先后
 pub fn trace(e: &Ev) {
+    if let Ev::Timer(t @ (app::T_PLUG | app::T_PANEL)) = e { TICKS[(*t == app::T_PANEL) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
     if matches!(e, Ev::Move(..) | Ev::Leave(_) | Ev::Timer(app::T_HOVER | app::T_LEAVE) | Ev::FullScreen) { config::log(&format!("{:?} {e:?}", START.elapsed())); }
 }
@@ -65,7 +71,13 @@ pub fn run() {
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
-        if let Some(p) = &a.sub { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
+        // 横幅和右键菜单不会同时出现，存在同一层；若有级联二级菜单一并保存
+        if let Some(p) = a.sub.as_ref().or(a.toast.as_ref()) {
+            p.surf.save(&out.join(format!("{n}-sub.bmp")));
+            if let Some(c) = p.child.as_deref() { c.surf.save(&out.join(format!("{n}-child.bmp"))); }
+        } else if let Some(c) = a.pop.as_ref().and_then(|p| p.child.as_deref()) {
+            c.surf.save(&out.join(format!("{n}-child.bmp")));
+        }
     });
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
@@ -230,6 +242,28 @@ pub fn run() {
                 with(|a| say(format!("悬浮动画 {n} 帧，每帧中位 {:.1} ms 最慢 {:.1} ms，停稳后格子 {:?}", t.get(n / 2).unwrap_or(&0.0), t.last().unwrap_or(&0.0), a.lift.borrow().iter().map(|l| l.x).collect::<Vec<_>>())));
             }
             "userflip" => { with(|a| a.flip("user")); pump(500); }
+            // 给所有窗口报告进度，job:状态/百分比，隔一会儿存两张
+            "job" => {
+                let (st, p) = v.split_once('/').unwrap_or((v, "0"));
+                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, overlay: false }); } });
+                emit(Ev::Note(NOTE_TASKS));
+                for n in 0..2 { pump(350); save(&format!("job{st}-{n}")); with(|a| { a.dock.sweep.save(&out.join(format!("job{st}-{n}-sweep.bmp"))); a.bar.sweep.save(&out.join(format!("job{st}-{n}-barsweep.bmp"))); }); }
+                let c = cpu();
+                pump(2000);
+                say(format!("状态 {st}：2 秒里用了 {} ms CPU", (cpu() - c).as_millis()));
+            }
+            // hosted 列出 Java / Python 程序；hosted:pin 先把能固定的都固定
+            "hosted" => {
+                if v == "pin" { with(|a| { let k: Vec<String> = a.dock.items.iter().filter(|i| i.hosted() && !i.pinned && i.can_open()).map(|i| i.key.clone()).collect(); for k in k { a.run(popup::Act::Pin(k)); } }); }
+                if v == "open" { with(|a| for i in a.dock.items.clone().iter().filter(|i| i.hosted() && i.pinned) { a.start_app(i); }); pump(2500); }
+                pump(1500);
+                with(|a| for i in a.dock.items.iter().filter(|i| i.hosted()) { say(format!("{} 名称={} 目标={} 参数={} 固定={} 窗口={} 可固定={} 图标={}", i.key, i.name, i.target, i.args, i.pinned, i.wins.len(), i.can_open(), i.icon)); });
+                save(&format!("hosted-{v}"));
+            }
+            // 数字变化时插件的宽度
+            "barw" => for t in ["↓0K/s  ↑0K/s", "↓9K/s  ↑1K/s", "↓120K/s  ↑35K/s", "↓88.8M/s  ↑12.5M/s"] {
+                with(|a| { for p in a.plugins.list.iter_mut().filter(|p| p.on && !p.wide.is_empty()) { p.bar.text = t.into(); } a.draw_bar(); say(format!("{t}: {:?}", a.plugins.list.iter().enumerate().filter(|p| p.1.on && !p.1.wide.is_empty()).map(|(i, _)| a.bar.rect(&bar::Hit::Plug(i)).w).collect::<Vec<_>>())); });
+            },
             "usermenu" => { with(|a| { let r = a.bar.rect(&bar::Hit::User); a.bar_click(0, ((r.x + 4.0) * a.scale) as i32, 10); }); pump(300); }
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
@@ -242,6 +276,42 @@ pub fn run() {
             "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
             "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
+            // 插件的倒计时、唤醒、提醒：盯着 v 毫秒，记下变化和定时器次数
+            "plugrun" => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let t = Instant::now();
+                for k in &TICKS { k.store(0, Relaxed); }
+                let (mut was, c0) = (String::new(), cpu());
+                while t.elapsed() < Duration::from_millis(v.parse().unwrap_or(3000)) {
+                    pump(40);
+                    let mut s = String::new();
+                    with(|a| {
+                        for p in a.plugins.list.iter().filter(|p| p.on) { s += &format!("{}=「{}」{} ", p.id, p.bar.text, p.err); }
+                        if let Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) = &a.toast { s += &format!("横幅[{} | {} | {}]", n.app, n.title, n.body); }
+                        if let Some(island::Flash::Msg(_, _, t, b, _)) = a.island.as_ref().and_then(|i| i.flash.as_ref()).map(|f| &f.0) { s += &format!("岛[{t} | {b}]"); }
+                    });
+                    if s != was { say(format!("  {:>5} ms {s}", t.elapsed().as_millis())); was = s; }
+                }
+                say(format!("盯了 {} ms：插件定时器 {} 次，面板定时器 {} 次，处理器 {:?}", t.elapsed().as_millis(), TICKS[0].load(Relaxed), TICKS[1].load(Relaxed), cpu() - c0));
+            }
+            "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
+            "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
+            "tuck" => { with(|a| { a.bar.tucked = v == "1"; a.draw_bar(); a.plug_tick(); }); pump(50); }
+            "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
+            "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
+            // 应用通知排队，再看插件的提醒会不会影响它们
+            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
+            // 真实点击横幅：0 正文 1 关闭
+            "toastclick" => {
+                let mut p = None;
+                with(|a| if let Some(w) = &mut a.toast { w.mouse = (popup::M + 50.0, popup::M + 30.0); });
+                with(|a| { a.draw_toast(); if let Some(w) = &a.toast { let (x, y) = if v == "1" { (322.0, 16.0) } else { (100.0, 40.0) }; p = Some((w.surf.hwnd.0 as isize, ((popup::M + x) * a.scale) as i32, ((popup::M + y) * a.scale) as i32)); } });
+                let Some((h, x, y)) = p else { say("没有横幅".into()); continue };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                pump(100);
+                with(|a| say(format!("点横幅后: 横幅={} 面板={:?}", a.toast.is_some(), a.panel_id())));
+            }
+            "isleclick" => { with(|a| a.isle_do(island::Do::Go)); pump(100); with(|a| say(format!("点岛后: 面板={:?}", a.panel_id()))); }
             // 音乐条停在好看的高度
             "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
             // 在线更新：0 检查 1 下载，等到结束；假的新版本（1 有校验值）和它的横幅；点横幅
@@ -342,7 +412,7 @@ pub fn run() {
                 }
             }),
             // 上次 cut 以来被裁掉的文字
-            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
+            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(6000).collect()); }
             // 面板里每个应用的图标状态
             "icons" => with(|a| {
                 let all = app::APPS.lock().unwrap();
@@ -366,6 +436,41 @@ pub fn run() {
                 say(format!("真玻璃={} 自然变化 {}% 显示 Dock 后截图变化 {}%", lens::on(), diff(&a0, &a1), diff(&a1, &b)));
             }
             "state" => with(|a| say(format!("面板={:?} 子菜单={} 设置={:?} 样式={} 可撤销={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some(), a.prefs.as_ref().map(|p| p.tab), a.cfg.apps_view, a.undo.is_some()))),
+            // 拖顶栏模块：mod:第几个/横,竖（逻辑像素，都是 0 就是点一下）
+            "mod" => {
+                let (m, d) = v.split_once('/').unwrap_or((v, "0,0"));
+                let (m, d): (u8, Vec<f32>) = (m.parse().unwrap_or(0), d.split(',').filter_map(|x| x.parse().ok()).collect());
+                let mut q = None;
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|x| matches!(x, popup::Act::ModGrip(k) if *k == m)) { q = Some((w.surf.hwnd.0 as isize, r.x + r.w / 2.0, r.y + r.h / 2.0, a.scale)); } });
+                let Some((h, x, y, k)) = q else { say("没有这个模块".into()); continue };
+                let at = |t: f32| (((x + d[0] * t) * k) as i32, ((y + d[1] * t) * k) as i32);
+                let p = at(0.0);
+                emit(Ev::Move(h, p.0, p.1)); emit(Ev::Down(h, 0, p.0, p.1));
+                let zones = || { let mut z = Default::default(); with(|a| z = a.cfg.zones.clone()); z };
+                let mut seen: Vec<[Vec<u8>; 3]> = vec![zones()];
+                if d != [0.0, 0.0] { for i in 1..=30 {
+                    let p = at(i as f32 / 30.0);
+                    emit(Ev::Move(h, p.0, p.1));
+                    with(|a| if a.animating() { a.tick(); });
+                    pump(10);
+                    let z = zones();
+                    if seen.last() != Some(&z) { seen.push(z); }
+                } }
+                pump(300); save(&format!("mod{m}-hold"));
+                let p = at(1.0);
+                emit(Ev::Up(h, 0, p.0, p.1)); pump(600); save(&format!("mod{m}-end"));
+                with(|a| say(format!("拖模块 {m}: {seen:?} 已存盘={} 菜单={} 还在画={}", config::Config::load().zones == a.cfg.zones, matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })), a.animating())));
+            }
+            "place" => { let (m, z) = v.split_once(',').unwrap_or((v, "0")); with(|a| a.run(popup::Act::Place(m.parse().unwrap_or(0), z.parse().unwrap_or(0)))); pump(300); with(|a| say(format!("选位置后 {:?} 面板={}", a.cfg.zones, a.pop.is_some()))); }
+            // 往反馈的描述框里打字，| 是回车
+            "bug" => {
+                let mut h = 0;
+                with(|a| { a.in_prefs(|a| a.setting(popup::Act::PlugFocus(feedback::FOCUS.into()))); h = a.prefs.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize); });
+                for c in v.encode_utf16() { if c == '|' as u16 { emit(Ev::Key(h, 13)); emit(Ev::Char(h, 13)); } else { emit(Ev::Char(h, c)); } }
+                pump(200);
+                say(format!("反馈描述 {:?}", feedback::DRAFT.lock().unwrap().text));
+            }
+            "ctl" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Ctl(v.parse().unwrap_or(0))))); pump(400); }
             "goto" => { with(|a| a.run(popup::Act::Goto(v.parse().unwrap_or(0)))); pump(300); }
             "view" => { with(|a| a.run(popup::Act::AppsView(v.parse().unwrap_or(0)))); pump(300); }
             // 真实点击子菜单里的「分栏」
@@ -415,6 +520,97 @@ pub fn run() {
                 let n = list();
                 with(|x| say(format!("拖动: 原第1个 → 第 {:?} 个；原第2个 → 第 {:?} 个；面板={}；固定项={:?}", n.iter().position(|z| z.1 == l[0].1).map(|p| p + 1), n.iter().position(|z| z.1 == l[1].1).map(|p| p + 1), x.pop.is_some(), x.cfg.pins.iter().take(4).map(|p| p.name.clone()).collect::<Vec<_>>())));
             }
+            // 把第一个插件拖到最后：plugdrag:bar 顶栏（之后原地点一下最前面的） plugdrag:dock 小组件 plugdrag:pins Dock 上的应用 plugdrag:set 设置列表。
+            // 后面加 /2 在第二块屏上做，加 /lost 是拖到一半鼠标被抢走，加 /leave 是刚松手鼠标就离开
+            "plugdrag" => {
+                let (v, how) = v.split_once('/').unwrap_or((v, ""));
+                let on = |f: &mut dyn FnMut(&mut app::App)| with(|a| { let to = (how == "2" && !a.rest.is_empty()).then_some(0); a.at_view(to, |a| f(a)) });
+                // Dock 内部的坐标 → 窗口里的位置
+                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
+                let list = || { let mut l: Vec<(String, gfx::R)> = vec![]; on(&mut |a| l = match v {
+                    "dock" | "pins" => a.dock.items.iter().enumerate().filter(|i| i.1.k == if v == "pins" { dock::K::App } else { dock::K::Plug }).map(|(i, it)| { let p = flip(a, a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0); (it.name.clone(), gfx::R::new(p.0, p.1, 0.0, 0.0)) }).collect(),
+                    "set" => { let mut l: Vec<_> = a.cfg.plugins.iter().filter_map(|id| Some((id.clone(), a.prefs.as_ref()?.find(&|x| matches!(x, popup::Act::PlugGrip(p) if p == id))?))).collect(); l.sort_by(|a, b| a.1.y.total_cmp(&b.1.y)); l }
+                    _ => a.bar.hits.iter().filter_map(|(r, h)| match h { bar::Hit::Plug(i) => Some((a.plugins.list[*i].id.clone(), *r)), _ => None }).collect(),
+                }); l };
+                let names = |l: &[(String, gfx::R)]| l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(",");
+                let l = list();
+                if l.len() < 2 { say(format!("插件不够: {}", names(&l))); continue }
+                let (mut h, mut k) = (0, 1.0);
+                on(&mut |a| { h = match v { "dock" | "pins" => a.dock.surf.hwnd, "set" => a.prefs.as_ref().unwrap().surf.hwnd, _ => a.bar.surf.hwnd }.0 as isize; k = a.scale; });
+                let at = |r: &gfx::R| (((r.x + r.w / 2.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32);
+                let (a, b) = (at(&l[0].1), at(&l[l.len() - 1].1));
+                let mut seen = vec![names(&l)];
+                emit(Ev::Move(h, a.0, a.1)); emit(Ev::Down(h, 0, a.0, a.1));
+                let busy = || { let mut b = false; with(|a| b = a.animating()); b };
+                let mut cost = vec![];
+                for i in 1..=48 {
+                    emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 48, a.1 + (b.1 - a.1) * i / 48));
+                    // 一帧里又动了几次，也只该画一次
+                    for d in [1, 0] { emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 48 + d, a.1 + (b.1 - a.1) * i / 48)); }
+                    let t = Instant::now();
+                    with(|a| if a.animating() { a.tick(); });
+                    cost.push(t.elapsed().as_secs_f32() * 1000.0);
+                    pump(12);
+                    let n = names(&list());
+                    if seen.last() != Some(&n) { seen.push(n); }
+                    if i % 12 == 0 { save(&format!("plugdrag-{v}-{i}")); if how == "2" { on(&mut |a| a.bar.surf.save(&out.join(format!("plugdrag-{v}-{i}-bar2.bmp")))); } }
+                }
+                // 拿着不动：滑完以后不该再逐帧画
+                pump(500);
+                let still = busy();
+                if how == "lost" {
+                    emit(Ev::Cancel(h));
+                    let now = names(&list());
+                    // 放下了，鼠标再动也不跟着走
+                    for i in 1..=10 { emit(Ev::Move(h, b.0 + (a.0 - b.0) * i / 10, b.1 + (a.1 - b.1) * i / 10)); pump(8); }
+                    let same = names(&list()) == now;
+                    pump(300);
+                    on(&mut |a| say(format!("鼠标被抢走: 已放下={} 先后没再变={same}", a.bar.hold.is_none() && a.dock.drag.is_none() && a.bar.carry.is_none() && a.dock.carry.is_none())));
+                }
+                emit(Ev::Up(h, 0, b.0, b.1));
+                let t = Instant::now();
+                if how == "leave" { emit(Ev::Leave(h)); }
+                pump(50); save(&format!("plugdrag-{v}-drop"));
+                while busy() && t.elapsed() < Duration::from_secs(2) { pump(8); }
+                let rest = t.elapsed().as_millis();
+                pump(300); save(&format!("plugdrag-{v}-end"));
+                if how == "leave" { on(&mut |a| say(format!("刚松手就离开: 高亮还留着={}", a.bar.hover.is_some() || a.dock.mouse.is_some()))); }
+                let disk = config::Config::load().plugins;
+                cost.sort_by(f32::total_cmp);
+                say(format!("拖动插件 {v}: 每帧中位 {:.1} ms 最慢 {:.1} ms；拿着不动还在画={still}；松手 {rest} ms 后停稳，之后还在画={}", cost[cost.len() / 2], cost.last().unwrap(), busy()));
+                with(|a| say(format!("拖动插件 {v}: {} 配置={:?} 已存盘={} 面板={}", seen.join(" → "), a.cfg.plugins, disk == a.cfg.plugins, a.pop.is_some())));
+                if v == "bar" {
+                    let p = at(&list()[0].1);
+                    emit(Ev::Move(h, p.0, p.1)); emit(Ev::Down(h, 0, p.0, p.1));
+                    let mut s = (false, false);
+                    on(&mut |a| s.0 = a.pop.is_some());
+                    emit(Ev::Up(h, 0, p.0, p.1)); pump(300);
+                    on(&mut |a| { s.1 = a.pop.is_some(); say(format!("点插件: 按下时面板={} 松开后={} 先后没变={}", s.0, s.1, disk == a.cfg.plugins)); a.close_pop(); });
+                }
+            }
+            // 把 Dock 上第二个固定的应用向上拖出去：移除，旁边的滑过来补上
+            "dockout" => {
+                let (mut h, mut p, mut k) = (0, (0.0, 0.0), 1.0);
+                with(|a| if let Some(i) = (0..a.dock.items.len()).filter(|i| a.dock.items[*i].k == dock::K::App).nth(1) { (h, p, k) = (a.dock.surf.hwnd.0 as isize, (a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0), a.scale); });
+                let at = |up: f32| ((p.0 * k) as i32, ((p.1 - up) * k) as i32);
+                let pins = || { let mut v = vec![]; with(|a| v = a.cfg.pins.iter().map(|p| p.name.clone()).collect::<Vec<_>>()); v };
+                let was = pins();
+                emit(Ev::Move(h, at(0.0).0, at(0.0).1)); emit(Ev::Down(h, 0, at(0.0).0, at(0.0).1));
+                for i in 1..=20 { let q = at(i as f32 * 5.0); emit(Ev::Move(h, q.0, q.1)); pump(12); }
+                save("dockout-up");
+                let q = at(100.0);
+                emit(Ev::Up(h, 0, q.0, q.1));
+                for i in 1..=3 { pump(45); save(&format!("dockout-{i}")); }
+                pump(500); save("dockout-end");
+                let mut b = false; with(|a| b = a.animating());
+                say(format!("拖出 Dock: {was:?} → {:?}，之后还在画={b}", pins()));
+            }
+            // 给当前打开的插件设置页选网卡，等几次采样后看顶栏文字
+            "nic" => {
+                with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet(plugin::NIC.into(), v.into()))));
+                pump(3500);
+                with(|a| say(format!("网卡 {v:?}: {:?} 设置={:?}", a.plugins.list.iter().filter(|p| p.nic.is_some()).map(|p| (p.id.clone(), p.nic.clone(), p.bar.text.clone())).collect::<Vec<_>>(), a.cfg.sets)));
+            }
             // 岛与顶栏的上下关系
             "ztop" => with(|a| if let Some(i) = &a.island {
                 let mut h = i.surf.hwnd;
@@ -458,7 +654,7 @@ pub fn run() {
                 with(|a| {
                     a.cfg.autohide = true;
                     let (q, d) = (a.screen, a.dock_area());
-                    a.wins = vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), exe: String::new(), aumid: String::new(), title: "t".into(), mon: a.mon }];
+                    a.wins = vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), exe: String::new(), aumid: String::new(), title: "t".into(), mon: a.mon, ..Default::default() }];
                     for (n, r) in [("全屏", (q.left, q.top, q.right, q.bottom)), ("压住一角", (d.left - 200, d.top - 200, d.left + 60, d.top + 40)), ("在上方", (d.left, d.top - 300, d.right, d.top - 5))] {
                         let _ = SetWindowPos(h, None, r.0, r.1, r.2 - r.0, r.3 - r.1, SWP_NOACTIVATE | SWP_NOZORDER);
                         for m in 1..=2 { a.cfg.hide_when = m; a.fit(); s += &format!("{n}/{} {}；", if m == 1 { "最大化时" } else { "挡住时" }, a.dock.blocked); }
@@ -523,6 +719,35 @@ pub fn run() {
                     say(format!("无线线程 开着时 {was} 关闭 1 秒后 {}", n()));
                 } else { save(&format!("wifi-{k}")); }
             }
+            // 新建分组（名字在冒号后）：起名、建好、分组菜单各存一张图
+            "group" => {
+                use launcher::Do;
+                with(|a| { if a.pop.is_none() { a.open_by_code(3); } a.run(popup::Act::Group(Do::New(String::new()))); for c in v.encode_utf16() { a.pop_char(c); } });
+                pump(1500);
+                save("group-name");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-done");
+                with(|a| a.run(popup::Act::Group(Do::Menu(v.into()))));
+                pump(300);
+                save("group-menu");
+                // 勾选应用：点第二个，再搜 chrome 按回车
+                with(|a| { a.sub = None; a.run(popup::Act::Group(Do::Apps(v.into()))); });
+                pump(1200);
+                with(|a| { let t = a.pop.as_ref().and_then(|p| p.find(&|x| matches!(x, popup::Act::Group(Do::Put(..))))); say(format!("第一个可选的格子 {}", t.is_some())); });
+                with(|a| { for c in "chrome".encode_utf16() { a.pop_char(c); } });
+                pump(200);
+                save("group-find");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(200);
+                with(|a| if let Some(popup::Act::Group(d @ Do::Put(..))) = a.pick_first("").map(|t| popup::Act::Group(Do::Put(v.into(), t))) { a.run(popup::Act::Group(d)); });
+                pump(200);
+                save("group-pick");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-end");
+                with(|a| { say(format!("分组 {:?}", a.cfg.groups)); a.sub = None; a.close_pop(); });
+            }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
@@ -535,10 +760,30 @@ pub fn run() {
                 pump(5000);
                 say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
             }
+            // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动
+            "isleel" => { with(|a| a.isle_do(island::Do::El(v.parse().unwrap_or(0)))); pump(2500); }
+            // 按坐标点插件页里第几个按钮；-1 是标题
+            "isleclickel" => {
+                let mut p = None;
+                with(|a| if let Some(i) = &a.island { let n = v.parse::<usize>().ok(); p = i.hits.iter().find(|h| match h.1 { island::Do::El(k) => Some(k) == n, island::Do::Panel(_) => n.is_none(), _ => false }).map(|h| (i.surf.hwnd.0 as isize, ((h.0.x + 30.0) * a.scale) as i32, ((h.0.y + 10.0) * a.scale) as i32)); });
+                let Some((h, x, y)) = p else { say(format!("没有第 {v} 个按钮")); continue };
+                emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                pump(2500);
+            }
+            "islemenu" => { with(|a| if let Some(m) = a.isle_now().0.first().and_then(|k| a.isle_menu(*k)) { a.toggle(popup::Kind::Menu(m), popup::At::Point(500.0, 60.0)); }); pump(400); }
+            "isles" => with(|a| say(format!("岛 {v}: {:?} 面板={:?}", a.isle_now(), a.panel_id()))),
+            "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
             "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
+            // 点设置窗口的某处（逻辑坐标）：tap:580,165
+            "tap" => {
+                let (x, y) = v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))).unwrap_or_default();
+                let mut p = None;
+                with(|a| if let Some(q) = &a.prefs { p = Some((q.surf.hwnd.0 as isize, (x * a.scale) as i32, (y * a.scale) as i32)); });
+                if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); }
+            }
             "page" => { with(|a| a.run(popup::Act::PlugPage(v.into()))); pump(200); }
             "zoom" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Win(2)))); pump(200); }
             // 真实上屏约 1.5 秒，截取设置窗口与 Dock 所在区域，核对系统合成效果
@@ -583,7 +828,7 @@ pub fn run() {
                 with(|a| a.prefs_click());
                 say(format!("还原: {}", state()));
                 click(&|a| matches!(a, popup::Act::Win(2)));
-                say(format!("拉高: {}", state()));
+                say(format!("最大化: {}", state()));
                 emit(Ev::Blur(h));
                 say(format!("点别处: {}", state()));
                 click(&|a| matches!(a, popup::Act::Win(0)));
@@ -678,7 +923,33 @@ pub fn run() {
             "wait" => { pump(v.parse().unwrap_or(1000)); }
             "save" => save(v),
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
-            "tab" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
+            "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
+            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
+            // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
+            "pull" => {
+                let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                let mut q = None;
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h.min(6.0) / 2.0) * a.scale) as i32)); } });
+                let state = || { let mut s = String::new(); with(|a| if let Some(p) = &a.prefs { s = format!("位置 {},{} 大小 {}x{} 存 {:?} 最大化 {}", p.surf.x, p.surf.y, p.surf.w, p.surf.h, a.cfg.win, p.zoom); }); s };
+                let Some((h, x, y)) = q else { return say("没有这条边".into()) };
+                let was = state();
+                emit(Ev::Down(h, 0, x, y));
+                with(|a| if let Some(p) = &mut a.prefs { p.grab.0 -= n[1]; p.grab.1 -= n[2]; });
+                emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
+                say(format!("拖 {v}: {was} → {}", state()));
+            }
+            // 按键送到设置窗口：keys:^F abc 等。↓↑⏎⎋⌫ 是方向键、回车、Esc、退格，^ 是 Ctrl+F
+            "keys" => {
+                let mut h = 0;
+                with(|a| h = a.prefs.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize));
+                for c in v.chars() {
+                    match c { '↓' => emit(Ev::Key(h, 40)), '↑' => emit(Ev::Key(h, 38)), '⏎' => emit(Ev::Key(h, 13)), '⎋' => emit(Ev::Key(h, 27)), '⌫' => emit(Ev::Key(h, 8)), '^' => emit(Ev::Char(h, 6)), c => emit(Ev::Char(h, c as u32 as u16)) }
+                }
+                pump(150);
+                with(|a| if let Some(p) = &a.prefs { say(format!("按 {v}: 词 {:?} 焦点 {:?} 结果 {} 选中 {} 在看结果 {} 页 {}/{} 滚动 {:.0}", p.find, p.focus, p.found.len(), p.sel, p.finding, p.tab, p.sec, p.scroll)); });
+            }
+            "jump" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Jump(v.parse().unwrap_or(0))))); pump(300); }
+            "size" => { let (w, h) = v.split_once('x').unwrap_or(("960", "720")); with(|a| { a.cfg.win = (w.parse().unwrap_or(960.0), h.parse().unwrap_or(720.0)); a.draw_prefs(); }); pump(100); }
             "scroll" => { with(|a| if a.prefs.is_some() { a.in_prefs(|a| a.pop_wheel(-v.parse::<i32>().unwrap_or(0))) } else { a.pop_wheel(-v.parse::<i32>().unwrap_or(0)) }); }
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }
@@ -733,6 +1004,310 @@ pub fn run() {
                 pump(700);
                 with(|a| { say(format!("移开后: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); a.dock.surf.show(false); });
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 应用面板交互自检：分组标题栏、加号/更多菜单、长名悬停气泡、组内/跨组/分组拖拽、重命名全选、方向键、分栏与浅色模式
+            "appsux" => {
+                use launcher::Item;
+                // 先打开一次等真实应用列表扫描结束，再追加一条超长名样例，避免中途被异步扫描覆盖
+                with(|a| {
+                    a.cfg.theme = 2; // 深色
+                    a.cfg.apps_view = 0;
+                    a.cfg.apps_tab = 4;
+                    a.apply(&a.cfg.clone());
+                    a.open_by_code(3);
+                });
+                pump(2200);
+                let mut picked: Vec<String> = {
+                    let mut list = app::APPS.lock().unwrap();
+                    let long_demo = Item::new("Cheat Engine (64-bit) — Full Name Tooltip Verification", "demo.ce64!App", "", "");
+                    if !list.iter().any(|i| i.target == long_demo.target) { list.push(long_demo.clone()); }
+                    let mut v: Vec<String> = list.iter().filter(|i| i.tier == 0 && i.target != long_demo.target).take(17).map(|i| i.target.clone()).collect();
+                    if v.len() >= 2 { v.insert(2, long_demo.target); } else { v.push(long_demo.target); }
+                    v
+                };
+                while picked.len() < 18 {
+                    let idx = picked.len();
+                    let extra = Item::new(&format!("Demo App {idx}"), &format!("demo.app{idx}!App"), "", "");
+                    picked.push(extra.target.clone());
+                    app::APPS.lock().unwrap().push(extra);
+                }
+                with(|a| {
+                    a.cfg.groups = vec![
+                        config::Group { name: "AI 与 Agent".into(), items: picked[0..8].to_vec(), fold: false },
+                        config::Group { name: "娱乐".into(), items: picked[8..14].to_vec(), fold: false },
+                        config::Group { name: "工具".into(), items: vec![picked[14].clone()], fold: true },
+                        config::Group { name: "影音与系统".into(), items: picked[15..18].to_vec(), fold: false },
+                    ];
+                    a.draw_pop();
+                });
+                pump(400);
+                // 1) 分组正常视图（展开 + 折叠 + 真实图标）
+                save("appsux-groups");
+
+                // 2) 悬停长名称条目，等气泡弹出
+                let mut pt = None;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(c) = a.apps_geo.borrow().cells.get(2) {
+                        let s = a.scale;
+                        pt = Some((p.surf.hwnd.0 as isize, ((c.rect.x + c.rect.w / 2.0) * s) as i32, ((c.rect.y + c.rect.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = pt {
+                    emit(Ev::Move(h, x, y));
+                    pump(320);
+                    save("appsux-tip-name");
+                }
+
+                // 3) 悬停 ＋ 按钮气泡，再点开 ＋ 添加菜单
+                let mut add_pt = None;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(r) = p.find(&|act| matches!(act, popup::Act::Group(launcher::Do::AddMenu(n)) if n == "娱乐")) {
+                        let s = a.scale;
+                        add_pt = Some((p.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = add_pt {
+                    emit(Ev::Move(h, x, y));
+                    pump(80);
+                    save("appsux-tip-add");
+                    emit(Ev::Down(h, 0, x, y));
+                    emit(Ev::Up(h, 0, x, y));
+                    pump(80);
+                    save("appsux-addmenu");
+                    with(|a| { a.sub = None; a.draw_pop(); });
+                }
+
+                // 4) 点开 ··· 管理菜单 + 悬停「排序 ›」验证级联二级菜单在侧边展开且不覆盖父菜单
+                let mut more_pt = None;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(r) = p.find(&|act| matches!(act, popup::Act::Group(launcher::Do::ManageMenu(n)) if n == "娱乐")) {
+                        let s = a.scale;
+                        more_pt = Some((p.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = more_pt {
+                    emit(Ev::Move(h, x, y));
+                    emit(Ev::Down(h, 0, x, y));
+                    emit(Ev::Up(h, 0, x, y));
+                    pump(80);
+                    save("appsux-moremenu");
+                    // 悬停到「排序 ›」项，等待 110ms 级联展开二级菜单
+                    let mut sort_row = None;
+                    with(|a| if let Some(sub) = &a.sub {
+                        if let Some(r) = sub.find(&|act| matches!(act, popup::Act::Group(launcher::Do::SortMenu(_)))) {
+                            let s = a.scale;
+                            sort_row = Some((sub.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32));
+                        }
+                    });
+                    if let Some((sh, sx, sy)) = sort_row {
+                        emit(Ev::Move(sh, sx, sy));
+                        pump(180);
+                        with(|a| if let Some(sub) = &a.sub {
+                            let c = sub.child.as_deref().map(|c| (c.surf.x, c.surf.x + c.surf.w, c.surf.y));
+                            say(format!("级联二级菜单: 父菜单 x={}..{} y={} 子菜单={c:?}", sub.surf.x, sub.surf.x + sub.surf.w, sub.surf.y));
+                        });
+                        save("appsux-cascade");
+                        // 在二级菜单里点「按名称（Z → A）」，验证排序生效且父/子菜单一并收起、主面板保留
+                        let mut pick_pt = None;
+                        with(|a| if let Some(c) = a.sub.as_ref().and_then(|s| s.child.as_deref()) {
+                            if let Some(r) = c.find(&|act| matches!(act, popup::Act::Group(launcher::Do::Sort(_, launcher::Sort::NameDesc)))) {
+                                let s = a.scale;
+                                pick_pt = Some((c.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32));
+                            }
+                        });
+                        if let Some((ch, cx, cy)) = pick_pt {
+                            emit(Ev::Move(ch, cx, cy));
+                            emit(Ev::Down(ch, 0, cx, cy));
+                            emit(Ev::Up(ch, 0, cx, cy));
+                            pump(80);
+                            with(|a| say(format!("点击级联项后: 菜单已关={} 面板仍在={}", a.sub.is_none(), a.pop.is_some())));
+                        }
+                    }
+                    with(|a| { a.sub = None; a.draw_pop(); });
+                }
+
+                // 5) 组内拖拽：把 AI 与 Agent 第 1 项拖到第 4 项右侧
+                let mut drag_pts = None;
+                with(|a| if let Some(p) = &a.pop {
+                    let g = a.apps_geo.borrow();
+                    if let (Some(c0), Some(c3)) = (g.cells.get(0), g.cells.get(3)) {
+                        let s = a.scale;
+                        drag_pts = Some((p.surf.hwnd.0 as isize, ((c0.rect.x + c0.rect.w / 2.0) * s) as i32, ((c0.rect.y + c0.rect.h / 2.0) * s) as i32, ((c3.rect.x + c3.rect.w * 0.8) * s) as i32, ((c3.rect.y + c3.rect.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x0, y0, x1, y1)) = drag_pts {
+                    emit(Ev::Down(h, 0, x0, y0));
+                    emit(Ev::Move(h, x1, y1));
+                    pump(60);
+                    save("appsux-drag-item");
+                    emit(Ev::Up(h, 0, x1, y1));
+                    pump(60);
+                    with(|a| say(format!("组内拖拽后第0项变第3项: {:?}", a.cfg.groups[0].items.len())));
+                }
+
+                // 6) 跨组拖拽到已折叠的「工具」标题栏上
+                let mut cross_pts = None;
+                with(|a| if let Some(p) = &a.pop {
+                    let g = a.apps_geo.borrow();
+                    let src = g.cells.iter().find(|c| c.group == "AI 与 Agent");
+                    let dst = g.groups.iter().find(|s| s.name == "工具");
+                    if let (Some(c), Some(t)) = (src, dst) {
+                        let s = a.scale;
+                        cross_pts = Some((p.surf.hwnd.0 as isize, ((c.rect.x + c.rect.w / 2.0) * s) as i32, ((c.rect.y + c.rect.h / 2.0) * s) as i32, ((t.header.x + 80.0) * s) as i32, ((t.header.y + t.header.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x0, y0, x1, y1)) = cross_pts {
+                    emit(Ev::Down(h, 0, x0, y0));
+                    emit(Ev::Move(h, x1, y1));
+                    pump(60);
+                    save("appsux-drag-cross");
+                    emit(Ev::Up(h, 0, x1, y1));
+                    pump(60);
+                    with(|a| say(format!("跨组拖拽后工具组数量: {} (AI与Agent剩 {})", a.cfg.groups[2].items.len(), a.cfg.groups[0].items.len())));
+                }
+
+                // 7) 分组标题拖拽：把「工具」拖到最顶部
+                let mut gdrag_pts = None;
+                with(|a| if let Some(p) = &a.pop {
+                    let g = a.apps_geo.borrow();
+                    let src = g.groups.iter().find(|s| s.name == "工具");
+                    let top_g = g.groups.first();
+                    if let (Some(s0), Some(t0)) = (src, top_g) {
+                        let sc = a.scale;
+                        gdrag_pts = Some((p.surf.hwnd.0 as isize, ((s0.header.x + 60.0) * sc) as i32, ((s0.header.y + s0.header.h / 2.0) * sc) as i32, ((t0.header.x + 60.0) * sc) as i32, ((t0.header.y + 8.0) * sc) as i32));
+                    }
+                });
+                if let Some((h, x0, y0, x1, y1)) = gdrag_pts {
+                    emit(Ev::Down(h, 0, x0, y0));
+                    emit(Ev::Move(h, x1, y1));
+                    pump(60);
+                    save("appsux-drag-group");
+                    emit(Ev::Up(h, 0, x1, y1));
+                    pump(60);
+                    with(|a| say(format!("分组重排后顺序: {:?}", a.cfg.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>())));
+                }
+
+                // 7b) Esc 取消拖拽后再在分组标题上松手，验证不会误折叠该分组
+                let mut esc_pt = None;
+                let mut fold_before = false;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(s0) = a.apps_geo.borrow().groups.first() {
+                        let sc = a.scale;
+                        fold_before = a.cfg.groups.first().is_some_and(|g| g.fold);
+                        esc_pt = Some((p.surf.hwnd.0 as isize, ((s0.header.x + 60.0) * sc) as i32, ((s0.header.y + s0.header.h / 2.0) * sc) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = esc_pt {
+                    emit(Ev::Down(h, 0, x, y));
+                    emit(Ev::Move(h, x, y + 36));
+                    emit(Ev::Key(h, VK_ESCAPE.0));
+                    emit(Ev::Up(h, 0, x, y));
+                    pump(40);
+                    with(|a| {
+                        let fold_after = a.cfg.groups.first().is_some_and(|g| g.fold);
+                        say(format!("Esc 取消拖拽后松手未误折叠: {}", fold_before == fold_after));
+                    });
+                }
+
+                // 8) 滚动到下方分组并原地重命名（验证不跳回顶部、搜索栏保持待机、打字/退格均不回弹）
+                with(|a| {
+                    if let Some(p) = &mut a.pop { p.scroll = p.max; }
+                    a.draw_pop();
+                });
+                pump(60);
+                let mut scroll_before = 0.0f32;
+                let mut scroll_after_open = 0.0f32;
+                let mut scroll_after_type = 0.0f32;
+                with(|a| {
+                    scroll_before = a.pop.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+                    a.run(popup::Act::Group(launcher::Do::Rename("影音与系统".into())));
+                    scroll_after_open = a.pop.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+                });
+                pump(60);
+                save("appsux-rename");
+                // 验证打字和退格也不重置滚动位置
+                with(|a| {
+                    a.pop_char('新' as u16);
+                    a.pop_key(VK_BACK.0);
+                    scroll_after_type = a.pop.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+                    a.run(popup::Act::Group(launcher::Do::NameCancel));
+                });
+                say(format!("原地重命名滚动保持: 打开前={scroll_before:.1} 打开后={scroll_after_open:.1} 输入退格后={scroll_after_type:.1}"));
+
+                // 8b) 原地新建分组输入框
+                with(|a| a.run(popup::Act::Group(launcher::Do::New(String::new()))));
+                pump(60);
+                save("appsux-new-inline");
+                with(|a| {
+                    a.run(popup::Act::Group(launcher::Do::NameCancel));
+                    if let Some(p) = &mut a.pop { p.scroll = 0.0; }
+                    a.draw_pop();
+                });
+
+                // 9) 方向键选中高亮
+                let mut ph = 0isize;
+                with(|a| if let Some(p) = &a.pop { ph = p.surf.hwnd.0 as isize; });
+                emit(Ev::Key(ph, 0x28)); // VK_DOWN
+                emit(Ev::Key(ph, 0x27)); // VK_RIGHT
+                pump(60);
+                save("appsux-kb");
+
+                // 9b) 「全部」页排序栏 + 排序下拉菜单
+                with(|a| {
+                    a.run(popup::Act::AppsTab(1));
+                    a.run(popup::Act::AppsSort(2)); // 使用频率
+                });
+                pump(80);
+                let mut sort_pt = None;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some(r) = p.find(&|act| matches!(act, popup::Act::AppsSortMenu)) {
+                        let s = a.scale;
+                        sort_pt = Some((p.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32));
+                    }
+                });
+                if let Some((h, x, y)) = sort_pt {
+                    emit(Ev::Move(h, x, y));
+                    emit(Ev::Down(h, 0, x, y));
+                    emit(Ev::Up(h, 0, x, y));
+                    pump(80);
+                    save("appsux-all-sort");
+                    with(|a| { a.sub = None; a.draw_pop(); });
+                }
+
+                // 10) 分栏模式 + 浅色主题（选中 AI 与 Agent）+ 侧栏原地重命名 + 全部排序栏
+                with(|a| {
+                    a.cfg.theme = 1; // 浅色
+                    a.cfg.apps_view = 4;
+                    a.cfg.apps_tab = 4;
+                    a.apply(&a.cfg.clone());
+                    let idx = a.cfg.groups.iter().position(|g| g.name == "AI 与 Agent").unwrap_or(0);
+                    if let Some(p) = &mut a.pop { p.tab = 2 + idx; p.sel = 0; }
+                    a.draw_pop();
+                });
+                pump(100);
+                save("appsux-split-light");
+                // 验证分栏模式移动未选中分组后，当前选中分组仍保持为「AI 与 Agent」
+                with(|a| {
+                    a.run(popup::Act::Group(launcher::Do::Shift("影音与系统".into(), -1)));
+                    let cur = a.pop.as_ref().and_then(|p| p.tab.checked_sub(2)).and_then(|i| a.cfg.groups.get(i)).map(|g| g.name.clone());
+                    say(format!("分栏移动未选中分组后当前分组仍为 AI 与 Agent: {}", cur.as_deref() == Some("AI 与 Agent")));
+                    a.run(popup::Act::Group(launcher::Do::Shift("影音与系统".into(), 1)));
+                });
+                with(|a| a.run(popup::Act::Group(launcher::Do::Rename("影音与系统".into()))));
+                pump(60);
+                save("appsux-split-rename");
+                with(|a| {
+                    a.run(popup::Act::Group(launcher::Do::NameCancel));
+                    if let Some(p) = &mut a.pop { p.tab = 1; p.sel = 0; } // 切到分栏的「全部」
+                    a.draw_pop();
+                });
+                pump(80);
+                save("appsux-split-all");
+                let mem_open = private() as f64 / 1048576.0;
+                with(|a| a.close_pop());
+                pump(300);
+                let mem_closed = private() as f64 / 1048576.0;
+                say(format!("应用面板私有内存: 展开含全部/分组/排序={mem_open:.1} MB 关闭后={mem_closed:.1} MB"));
             }
             "idle" => {
                 let ms: u64 = v.parse().unwrap_or(15000);

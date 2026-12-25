@@ -11,25 +11,30 @@ pub struct Pin {
     pub icon: String,
 }
 
+/// 应用面板里的分组：名称、包含项以及是否折叠
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group { pub name: String, pub items: Vec<String>, pub fold: bool }
+/// 分组名去掉配置文件里有特殊含义的字符，过长的截短
+pub fn group_name(s: &str) -> String { s.replace(['|', '\n', '\r'], " ").trim().chars().take(24).collect::<String>().trim().into() }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
 pub const MODS: [(&str, &str); 13] = [
-    ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
-    ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
-    ("start", "开始按钮"), ("tasks", "任务图标"), ("user", "当前用户"),
+    ("logo", "mod.logo"), ("app", "mod.app"), ("menu", "mod.menu"), ("plugins", "mod.plugins"), ("tray", "mod.tray"),
+    ("desks", "mod.desks"), ("ime", "mod.ime"), ("status", "mod.status"), ("notif", "mod.notif"), ("clock", "mod.clock"),
+    ("start", "mod.start"), ("tasks", "mod.tasks"), ("user", "mod.user"),
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
 pub const CTLS: [(&str, &str, u32, u8); 30] = [
-    ("wifi", "无线局域网", 0xE701, 0), ("bt", "蓝牙", 0xE702, 0), ("dark", "深色模式", 0xE708, 0), ("net", "网络列表", 0xE968, 0),
-    ("dnd", "勿扰", 0xE7ED, 0), ("hide", "自动隐藏 Dock", 0xE90E, 0), ("genie", "窗口动画", 0xE81E, 0), ("lens", "真·液态玻璃", 0xEB42, 0),
-    ("media", "正在播放", 0xE8D6, 1), ("bright", "显示器亮度", 0xE706, 1), ("sound", "声音与输出设备", 0xE767, 1), ("stats", "处理器与内存", 0xE9D9, 1),
-    ("shot", "截屏", 0xE7C5, 2), ("cast", "投屏", 0xEBC6, 2), ("night", "夜览", 0xF08C, 2), ("power", "电源", 0xE945, 2), ("sys", "系统设置", 0xE713, 2),
-    ("lock", "锁屏", 0xE72E, 2), ("sleep", "睡眠", 0xE708, 2), ("record", "录屏", 0xE714, 2), ("clip", "剪贴板", 0xE77F, 2), ("calc", "计算器", 0xE8EF, 2),
-    ("task", "任务管理", 0xE9F5, 2), ("desk", "显示桌面", 0xE7F4, 2), ("term", "终端", 0xE756, 2), ("files", "文件", 0xE8B7, 2), ("emoji", "表情", 0xE76E, 2), ("shut", "关机", 0xE7E8, 2),
-    ("battery", "电池", 0xE83F, 1), ("monitor", "资源监视", 0xE9D9, 2),
+    ("wifi", "ctl.wifi", 0xE701, 0), ("bt", "ctl.bt", 0xE702, 0), ("dark", "ctl.dark", 0xE708, 0), ("net", "ctl.net", 0xE968, 0),
+    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0), ("lens", "ctl.lens", 0xEB42, 0),
+    ("media", "ctl.media", 0xE8D6, 1), ("bright", "ctl.bright", 0xE706, 1), ("sound", "ctl.sound", 0xE767, 1), ("stats", "ctl.stats", 0xE9D9, 1),
+    ("shot", "ctl.shot", 0xE7C5, 2), ("cast", "ctl.cast", 0xEBC6, 2), ("night", "ctl.night", 0xF08C, 2), ("power", "ctl.power", 0xE945, 2), ("sys", "ctl.sys", 0xE713, 2),
+    ("lock", "ctl.lock", 0xE72E, 2), ("sleep", "ctl.sleep", 0xE708, 2), ("record", "ctl.record", 0xE714, 2), ("clip", "ctl.clip", 0xE77F, 2), ("calc", "ctl.calc", 0xE8EF, 2),
+    ("task", "ctl.task", 0xE9F5, 2), ("desk", "ctl.desk", 0xE7F4, 2), ("term", "ctl.term", 0xE756, 2), ("files", "ctl.files", 0xE8B7, 2), ("emoji", "ctl.emoji", 0xE76E, 2), ("shut", "ctl.shut", 0xE7E8, 2),
+    ("battery", "ctl.battery", 0xE83F, 1), ("monitor", "ctl.monitor", 0xE9D9, 2),
 ];
 const CONTROL: &str = "wifi,bt,dark,net,battery,media,bright,sound,stats,shot,cast,night,power,sys";
 fn ctls(v: &str) -> Vec<u8> {
@@ -71,7 +76,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -85,9 +90,9 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
-        palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
+        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
     }
 }
@@ -96,7 +101,7 @@ opts! {
 pub struct Pal { pub name: &'static str, pub dark: (u32, u32), pub light: (u32, u32), pub accent: u32 }
 const fn pal(name: &'static str, dark: (u32, u32), light: (u32, u32), accent: u32) -> Pal { Pal { name, dark, light, accent } }
 pub const PALS: [Pal; 12] = [
-    pal("默认", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
+    pal("pal.default", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
     pal("Nord", (0x2E3440, 0xECEFF4), (0xECEFF4, 0x2E3440), 0x5E81AC),
     pal("Catppuccin", (0x1E1E2E, 0xCDD6F4), (0xEFF1F5, 0x4C4F69), 0x8839EF),
     pal("Dracula", (0x282A36, 0xF8F8F2), (0xF8F8F2, 0x282A36), 0xBD93F9),
@@ -106,8 +111,8 @@ pub const PALS: [Pal; 12] = [
     pal("Everforest", (0x2D353B, 0xD3C6AA), (0xFDF6E3, 0x5C6A72), 0x8DA101),
     pal("Solarized", (0x002B36, 0xEEE8D5), (0xFDF6E3, 0x586E75), 0x268BD2),
     pal("One Dark", (0x282C34, 0xD7DAE0), (0xFAFAFA, 0x383A42), 0x4078F2),
-    pal("樱花", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
-    pal("午夜", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
+    pal("pal.sakura", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
+    pal("pal.midnight", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
 ];
 
 impl Opts {
@@ -158,12 +163,16 @@ pub struct Config {
     pub hotkeys: Vec<Hotkey>,
     /// 已启用的插件
     pub plugins: Vec<String>,
+    /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
+    pub plug_order: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
     /// 应用面板里不显示的应用、改过的分类
     pub hidden: Vec<String>,
     pub kinds: Vec<(String, u8)>,
+    /// 应用面板里自己建的分组
+    pub groups: Vec<Group>,
     /// 不弹横幅的应用
     pub mutes: Vec<String>,
     /// 托盘图标：(程序，或「程序:第几个」单独指定其中一个, 常驻显示 / 收进「更多」)
@@ -172,50 +181,81 @@ pub struct Config {
     pub tray_order: Vec<String>,
     /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
     pub control: Vec<u8>,
+    /// 设置列表里这些模块的先后，没显示的也在内
+    pub ctl_order: Vec<u8>,
     /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
     pub icons: Vec<(String, String)>,
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 设置窗口的大小，没调过是 0
+    pub win: (f32, f32),
     pub first_run: bool,
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
 impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
 
+/// 配置目录。只在第一次调用时建目录：几乎所有读写状态文件的地方都先经过这里
 pub fn dir() -> PathBuf {
-    let p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("DeskGlaze");
-    let _ = std::fs::create_dir_all(&p);
-    p
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("DeskGlaze");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }).clone()
 }
 
 pub fn log(s: &str) {
     use std::io::Write;
     let p = dir().join("log.txt");
-    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(&p);
-    }
+    // 写满了留一份旧的，反馈问题时两份都看
+    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::rename(&p, dir().join("log.old.txt")); }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     }
 }
 
-const CLOCK: &str = "M月d日 ddd  HH:mm";
+
 
 pub fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().position(|m| m.0 == s.trim())).map(|i| i as u8).collect() }
+
+/// 列表里的先后：记着的顺序在前，没记过的启用项、其余的依次接上；启用的之间总是照 on 的先后
+fn line<T: Clone + PartialEq>(order: &[T], on: &[T], all: &[T]) -> Vec<T> {
+    let mut v: Vec<T> = vec![];
+    for x in order.iter().chain(on).chain(all) { if !v.contains(x) { v.push(x.clone()); } }
+    let mut next = on.iter();
+    for x in &mut v { if on.contains(x) { if let Some(n) = next.next() { *x = n.clone(); } } }
+    v
+}
 
 impl Default for Config {
     fn default() -> Config {
         Config {
-            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
+            o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
 impl Config {
     pub fn load() -> Self {
-        match std::fs::read_to_string(dir().join("config.ini")) { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+        // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
+        let s = std::fs::read_to_string(dir().join("config.ini"));
+        crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
+        match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+    }
+    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
+    /// 只取语言设置，给用完就退出的子进程用
+    pub fn pick_lang() -> u8 { std::fs::read_to_string(dir().join("config.ini")).map_or(0, |s| Self::lang_in(&s)) }
+    /// 时间格式若是别的语言的预设，换成当前语言对应的那个
+    pub fn localize(&mut self) {
+        let base = self.clock.replace(":ss", "").replace(" {lunar}", "");
+        let Some(f) = crate::lang::clock(&base) else { return };
+        let (s, l) = (self.secs(), self.clock_lunar());
+        self.clock = f.into();
+        self.set_secs(s);
+        self.set_clock_lunar(l);
     }
 
     pub fn parse(s: &str) -> Self {
@@ -244,6 +284,7 @@ impl Config {
                 "seconds" => secs = v == "1",
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
+                "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = v.splitn(3, '|');
                     if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a, b, x.into()); }
@@ -253,6 +294,9 @@ impl Config {
                     if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
                 }
                 "hide" => c.hidden.push(v.into()),
+                "group" => { c.group_new(v); }
+                "group_fold" => { c.group_new(v); c.group_fold(v, true); }
+                "group_item" => if let Some((g, t)) = v.split_once('|') { c.group_put(g, t.trim()); },
                 "mute" => c.mutes.push(v.into()),
                 "tray" => if let Some((k, on)) = v.rsplit_once('|') { c.trays.push((k.into(), on.trim() == "1")); },
                 "tray_order" => if !v.is_empty() && !c.tray_order.iter().any(|x| x == v) { c.tray_order.push(v.into()); },
@@ -266,9 +310,11 @@ impl Config {
                     if !c.control.contains(&id("stats")) { let b = c.control.iter().rposition(row).unwrap_or(a) + 1; c.control.insert(b, id("stats")); }
                 }
                 "control2" => c.control = ctls(v),
+                "control_order" => c.ctl_order = ctls(v),
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
                     let mut p = v.splitn(4, '|').map(|s| s.to_string());
@@ -280,6 +326,7 @@ impl Config {
             }
         }
         if secs && !clock { c.set_secs(true); }
+        c.localize();
         if solid && !styled { c.style = SOLID; c.alpha = 0.96; }
         // 同一模块只留第一次出现
         let mut seen = [false; MODS.len()];
@@ -294,16 +341,25 @@ impl Config {
         s += &format!("clock={}\nbar_left={}\nbar_center={}\nbar_right={}\n", self.clock, z(&self.zones[0]), z(&self.zones[1]), z(&self.zones[2]));
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
+        for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
+        for g in &self.groups {
+            s += &format!("group={}\n", g.name);
+            if g.fold { s += &format!("group_fold={}\n", g.name); }
+            for t in &g.items { s += &format!("group_item={}|{t}\n", g.name); }
+        }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
         for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
         for k in &self.tray_order { s += &format!("tray_order={k}\n"); }
-        s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
+        let ids = |v: &[u8]| v.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(",");
+        s += &format!("control2={}\n", ids(&self.control));
+        if !self.ctl_order.is_empty() { s += &format!("control_order={}\n", ids(&self.ctl_order)); }
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
@@ -316,9 +372,9 @@ impl Config {
     pub fn save(&self) {
         // 先写临时文件再替换，断电也不会丢配置
         let (tmp, dst) = (dir().join("config.tmp"), dir().join("config.ini"));
-        if std::fs::write(&tmp, self.text()).is_ok() {
-            let _ = std::fs::rename(tmp, dst);
-        }
+        // 运行途中目录被删掉了：重建再写
+        if std::fs::write(&tmp, self.text()).is_err() { let _ = std::fs::create_dir_all(dir()); if std::fs::write(&tmp, self.text()).is_err() { return; } }
+        let _ = std::fs::rename(tmp, dst);
     }
 
     pub fn val(&self, id: &str, k: &str) -> Option<&str> { self.sets.iter().find(|s| s.0 == id && s.1 == k).map(|s| s.2.as_str()) }
@@ -340,14 +396,36 @@ impl Config {
         let (u, logo) = (id("user"), id("logo"));
         if self.zone_of(u) < 3 { self.place(u, 3); } else { let at = self.zones[0].iter().position(|m| *m == logo).map(|i| i + 1).unwrap_or(0); self.zones[0].insert(at, u); }
     }
-    pub fn shift(&mut self, m: u8, d: i32) {
-        for z in &mut self.zones {
-            if let Some(i) = z.iter().position(|x| *x == m) {
-                let j = i as i32 + d;
-                if j >= 0 && (j as usize) < z.len() { z.swap(i, j as usize); }
-                return;
-            }
-        }
+    /// 拖到 to 区的第 at 个（不算它自己）；3 是隐藏
+    pub fn place_at(&mut self, m: u8, to: usize, at: usize) {
+        for z in &mut self.zones { z.retain(|x| *x != m); }
+        if let Some(z) = self.zones.get_mut(to) { z.insert(at.min(z.len()), m); }
+    }
+    /// 设置列表里插件的先后；没记过的由 Host::lineup 按标识排在后面
+    pub fn plug_line(&self) -> Vec<String> { line(&self.plug_order, &self.plugins, &[]) }
+    /// 开关一个插件，它在列表里的位置不变；all 是装着的全部插件
+    pub fn plug_flip(&mut self, id: &str, all: &[String]) {
+        self.plug_order = line(&self.plug_order, &self.plugins, all);
+        let on = self.plugins.iter().any(|p| p == id);
+        if !self.plug_order.iter().any(|p| p == id) { self.plug_order.push(id.into()); }
+        let v = self.plug_order.iter().filter(|p| if *p == id { !on } else { self.plugins.contains(p) }).cloned().collect();
+        self.plugins = v;
+    }
+    /// 插件在 row 里前移 / 后移一位；row 是同在一处的插件（含没启用的），中间隔着的别处插件不动
+    pub fn plug_shift(&mut self, id: &str, d: i32, row: &[String]) {
+        let v: Vec<String> = line(&self.plug_order, &self.plugins, row).into_iter().filter(|p| row.contains(p)).collect();
+        let to = v.iter().position(|p| p == id).and_then(|k| usize::try_from(k as i32 + d).ok()).and_then(|j| v.get(j));
+        if let Some(to) = to { self.plug_move(id, to, row); }
+    }
+    /// 插件排到 to 的位置，中间的依次让开；row 同上
+    pub fn plug_move(&mut self, id: &str, to: &str, row: &[String]) {
+        let mut l = line(&self.plug_order, &self.plugins, row);
+        let v: Vec<usize> = (0..l.len()).filter(|i| row.contains(&l[*i])).collect();
+        let at = |x: &str| v.iter().position(|i| l[*i] == x);
+        let (Some(mut a), Some(b)) = (at(id), at(to)) else { return };
+        while a != b { let n = if b > a { a + 1 } else { a - 1 }; l.swap(v[a], v[n]); a = n; }
+        self.plugins = l.iter().filter(|p| self.plugins.contains(p)).cloned().collect();
+        self.plug_order = l;
     }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
@@ -355,20 +433,120 @@ impl Config {
         self.icons.retain(|i| i.0 != k);
         if !file.is_empty() { self.icons.push((k.into(), file.into())); }
     }
-    /// 控制中心：开关一个模块；调整先后
-    pub fn ctl_flip(&mut self, i: u8) { if self.control.contains(&i) { self.control.retain(|x| *x != i) } else {
-        // 新加的排在同形状的最后，版面保持整齐
-        let kind = |x: u8| CTLS[x as usize].3;
-        let at = self.control.iter().rposition(|x| kind(*x) == kind(i)).map(|p| p + 1).unwrap_or(self.control.len());
-        self.control.insert(at, i);
-    } }
+    /// 控制中心里形状为 kind 的模块在设置列表里的先后，没显示的也在内
+    pub fn ctl_line(&self, kind: u8) -> Vec<u8> {
+        let of = |v: &[u8]| v.iter().copied().filter(|i| CTLS[*i as usize].3 == kind).collect::<Vec<_>>();
+        line(&of(&self.ctl_order), &of(&self.control), &of(&(0..CTLS.len() as u8).collect::<Vec<_>>()))
+    }
+    fn ctl_keep(&mut self) { self.ctl_order = (0..3).flat_map(|k| self.ctl_line(k)).collect(); }
+    /// 开关一个模块，它在列表里的位置不变
+    pub fn ctl_flip(&mut self, i: u8) {
+        self.ctl_keep();
+        if self.control.contains(&i) { return self.control.retain(|x| *x != i); }
+        // 挨着列表里前面那个已显示的，没有就在后面那个之前：同形状的总在一起，版面整齐
+        let l = self.ctl_line(CTLS[i as usize].3);
+        let k = l.iter().position(|x| *x == i).unwrap_or(l.len());
+        let at = |x: &u8| self.control.iter().position(|y| y == x);
+        let to = l[..k].iter().rev().find_map(at).map(|p| p + 1).or_else(|| l[k..].iter().find_map(at)).unwrap_or(self.control.len());
+        self.control.insert(to, i);
+    }
+    /// 在同形状的里面前移 / 后移一位
+    pub fn ctl_shift(&mut self, i: u8, d: i32) {
+        self.ctl_keep();
+        let mut l = self.ctl_line(CTLS[i as usize].3);
+        let Some(k) = l.iter().position(|x| *x == i) else { return };
+        let Some(j) = usize::try_from(k as i32 + d).ok().filter(|j| *j < l.len()) else { return };
+        let other = l[j];
+        l.swap(k, j);
+        let at = |c: &Config, x: u8| c.control.iter().position(|y| *y == x);
+        if let (Some(a), Some(b)) = (at(self, i), at(self, other)) { self.control.swap(a, b); }
+        let (a, b) = (self.ctl_order.iter().position(|x| *x == i), self.ctl_order.iter().position(|x| *x == other));
+        if let (Some(a), Some(b)) = (a, b) { self.ctl_order.swap(a, b); }
+    }
     pub fn ctl_on(&self, id: &str) -> bool { self.control.iter().any(|i| CTLS[*i as usize].0 == id) }
-    pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); }
+    pub fn ctl_reset(&mut self) { self.control = ctls(CONTROL); self.ctl_order.clear(); }
+    /// 时间里带不带农历：跟在日期后面（两个空格之前），没有日期就放最后
+    pub fn clock_lunar(&self) -> bool { self.clock.contains("{lunar}") }
+    pub fn set_clock_lunar(&mut self, on: bool) {
+        self.clock = self.clock.replace(" {lunar}", "").replace("{lunar}", "");
+        if !on { return; }
+        self.clock = if self.clock.contains("  ") { self.clock.replacen("  ", " {lunar}  ", 1) } else { format!("{} {{lunar}}", self.clock) };
+    }
     pub fn secs(&self) -> bool { self.clock.contains("ss") }
     pub fn set_secs(&mut self, on: bool) {
         self.clock = self.clock.replace(":ss", "");
         if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
     }
+    /// 建一个分组；已有同名的就用原来那个
+    pub fn group_new(&mut self, name: &str) {
+        let n = group_name(name);
+        if !n.is_empty() && !self.groups.iter().any(|g| g.name == n) { self.groups.push(Group { name: n, items: vec![], fold: false }); }
+    }
+    /// 设置或切换分组折叠状态
+    pub fn group_fold(&mut self, name: &str, fold: bool) {
+        let n = group_name(name);
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == n) { g.fold = fold; }
+    }
+    pub fn group_toggle_fold(&mut self, name: &str) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.name == name) else { return false };
+        g.fold = !g.fold;
+        true
+    }
+    pub fn group_fold_all(&mut self, fold: bool) -> bool {
+        let mut changed = false;
+        for g in &mut self.groups { if g.fold != fold { g.fold = fold; changed = true; } }
+        changed
+    }
+    /// 将分组移动到第 to_idx 位（0-based）
+    pub fn group_move(&mut self, name: &str, to_idx: usize) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.name == name) else { return false };
+        let to = to_idx.min(self.groups.len().saturating_sub(1));
+        if from == to { return false; }
+        let g = self.groups.remove(from);
+        self.groups.insert(to, g);
+        true
+    }
+    /// 分组上下移动一格
+    pub fn group_shift(&mut self, name: &str, delta: i32) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.name == name) else { return false };
+        let to = (from as isize + delta as isize).clamp(0, self.groups.len().saturating_sub(1) as isize) as usize;
+        self.group_move(name, to)
+    }
+    /// 将 target 按可见同伴顺序 peers（不含 target）排到目标分组的第 to_idx 位；允许跨分组移动并保留隐藏/离线项相对位置
+    pub fn group_transfer_item(&mut self, from: &str, to: &str, target: &str, peers: &[String], to_idx: Option<usize>) -> bool {
+        if target.is_empty() { return false; }
+        let Some(fi) = self.groups.iter().position(|g| g.name == from) else { return false };
+        let Some(ti) = self.groups.iter().position(|g| g.name == to) else { return false };
+        if !self.groups[fi].items.iter().any(|x| x == target) { return false; }
+        let old = self.groups.clone();
+        self.groups[fi].items.retain(|x| x != target);
+        if fi != ti { self.groups[ti].items.retain(|x| x != target); }
+        let dst = &mut self.groups[ti].items;
+        let at = match to_idx {
+            None => dst.len(),
+            Some(idx) => match idx.min(peers.len()).checked_sub(1) {
+                None => peers.first().and_then(|p| dst.iter().position(|x| x == p)).unwrap_or(0),
+                Some(prev) => peers.get(prev).and_then(|p| dst.iter().position(|x| x == p)).map(|i| i + 1).unwrap_or(dst.len()),
+            },
+        };
+        dst.insert(at, target.into());
+        self.groups != old
+    }
+    /// 改名；名字空着或与别的分组重复时不改
+    pub fn group_rename(&mut self, old: &str, name: &str) -> bool {
+        let n = group_name(name);
+        if n.is_empty() || n != old && self.groups.iter().any(|g| g.name == n) { return false; }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == old) { g.name = n; }
+        true
+    }
+    /// 放进分组。只记路径，不移动文件
+    pub fn group_put(&mut self, name: &str, t: &str) {
+        if t.is_empty() { return; }
+        self.group_new(name);
+        let n = group_name(name);
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == n) { if !g.items.iter().any(|x| x == t) { g.items.push(t.into()); } }
+    }
+    pub fn group_take(&mut self, name: &str, t: &str) { if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) { g.items.retain(|x| x != t); } }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
     pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
     /// 记下某个托盘图标常驻或收起
@@ -398,7 +576,7 @@ impl Config {
     }
 }
 
-/// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午)，其余字符原样输出
+/// yyyy yy MMM(月份名) MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午) {lunar}(农历)，其余字符原样输出
 pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
     let mut o = String::new();
     let mut it = f.chars().peekable();
@@ -408,13 +586,15 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
         while it.peek() == Some(&c) && n < 4 { it.next(); n += 1; }
         let h12 = (t.wHour + 11) % 12 + 1;
         let v = match c {
-            'y' if n >= 4 => t.wYear, 'y' => t.wYear % 100, 'M' => t.wMonth, 'H' => t.wHour, 'h' => h12, 'm' => t.wMinute, 's' => t.wSecond,
-            'd' if n >= 3 => { o += crate::bar::WEEK[t.wDayOfWeek as usize % 7]; continue; }
-            'd' => t.wDay,
-            _ => { o += if t.wHour < 12 { "上午" } else { "下午" }; continue; }
+            'y' if n >= 4 => t.wYear, 'y' => t.wYear % 100, 'H' => t.wHour, 'h' => h12, 'm' => t.wMinute, 's' => t.wSecond,
+            'M' if n >= 3 => { o += crate::lang::tr(crate::center::MONTHS[(t.wMonth as usize + 11) % 12]); continue; }
+            'd' if n >= 3 => { o += crate::lang::tr(crate::bar::WEEK[t.wDayOfWeek as usize % 7]); continue; }
+            'M' => t.wMonth, 'd' => t.wDay,
+            _ => { o += if t.wHour < 12 { t!("time.am") } else { t!("time.pm") }; continue; }
         };
         if n >= 2 { o += &format!("{v:02}"); } else { o += &v.to_string(); }
     }
+    if o.contains("{lunar}") { o = o.replace("{lunar}", &crate::lunar::of(t.wYear as i32, t.wMonth as i32, t.wDay as i32).map(|l| l.text()).unwrap_or_default()); }
     o
 }
 
@@ -448,14 +628,80 @@ mod tests {
         k.icons.remove(0);
         assert_eq!((k.control[3], k.image("x!y"), Config::parse(&k.text()) == k), (4, Some("D:\\图.png"), true));
         c.place(9, 0);
-        c.shift(9, -1);
+        c.place_at(9, 0, 2);
         assert_eq!(c.zones[0], [0, 1, 9, 2]);
+        c.place_at(9, 1, 7);
+        assert_eq!((c.zone_of(9), &c.zones[0][..]), (1, &[0, 1, 2][..]));
         c.place(9, 3);
         assert!(!c.has("clock"));
         c.set_secs(true);
         assert!(c.secs());
         c.set_secs(false);
-        assert_eq!(c.clock, CLOCK);
+        assert_eq!(c.clock, t!("clock.1"));
+        c.set_clock_lunar(true);
+        c.set_secs(true);
+        assert_eq!(c.clock, "M月d日 ddd {lunar}  HH:mm:ss");
+        c.set_secs(false);
+        c.set_clock_lunar(false);
+        assert_eq!(c.clock, t!("clock.1"));
+    }
+    #[test]
+    fn plugin_order() {
+        let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c");
+        let row = ["a".to_string(), "b".into(), "c".into()];
+        c.plug_shift("b", -1, &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        c.plug_shift("b", -1, &row);
+        c.plug_shift("c", 1, &row);
+        c.plug_shift("off", 1, &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        assert_eq!(Config::parse(&c.text()).plugins, c.plugins);
+        // 拖动：一次越过几个，别处的 isle 不动
+        c.plug_move("c", "b", &row);
+        assert_eq!(c.plugins, ["c", "isle", "b", "a"]);
+        c.plug_move("c", "a", &row);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        for (a, b) in [("a", "a"), ("a", "isle"), ("off", "a")] { c.plug_move(a, b, &row); }
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+    }
+    /// 开关时列表里的位置不变，没启用的也能排
+    #[test]
+    fn stay() {
+        let mut c = Config::parse("plugin=b\nplugin=isle\nplugin=a");
+        let all = ["a", "b", "c", "d", "isle"].map(String::from);
+        let row = ["a", "b", "c", "d"].map(String::from);
+        c.plug_flip("d", &all);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("b,isle,a,c,d".into(), "b,isle,a,d".into()));
+        c.plug_flip("b", &all);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("b,isle,a,c,d".into(), "isle,a,d".into()));
+        c.plug_flip("b", &all);
+        assert_eq!(c.plugins, ["b", "isle", "a", "d"]);
+        // 没启用的 c 拖到最前；d 前移越过 a
+        c.plug_move("c", "b", &row);
+        c.plug_shift("d", -1, &row);
+        assert_eq!((c.plug_line().join(","), c.plugins.join(",")), ("c,isle,b,d,a".into(), "isle,b,d,a".into()));
+        assert_eq!(Config::parse(&c.text()), c);
+        // 手改过配置文件：启用的以 plugin= 的先后为准，没启用的留在原处
+        c.plugins = ["a", "b", "isle"].map(String::from).to_vec();
+        assert_eq!(c.plug_line().join(","), "c,a,b,d,isle");
+        // 控制中心
+        let mut c = Config::parse("");
+        let (was, on) = (c.ctl_line(2), c.control.clone());
+        let last = *was.last().unwrap();
+        c.ctl_flip(last);
+        c.ctl_flip(was[1]);
+        assert_eq!(c.ctl_line(2), was);
+        c.ctl_flip(was[1]);
+        c.ctl_flip(last);
+        assert_eq!((c.ctl_line(2), &c.control), (was.clone(), &on));
+        c.ctl_shift(was[1], -1);
+        assert_eq!((c.ctl_line(2)[..2].to_vec(), Config::parse(&c.text()) == c), (vec![was[1], was[0]], true));
+        // 整类都关掉再打开，也回到原处
+        let tiles = c.ctl_line(0);
+        for i in &tiles { if c.control.contains(i) { c.ctl_flip(*i); } }
+        c.ctl_flip(tiles[2]);
+        c.ctl_flip(tiles[0]);
+        assert_eq!(c.ctl_line(0), tiles);
     }
     #[test]
     fn control_upgrade() {
@@ -468,9 +714,52 @@ mod tests {
         assert_eq!(ids(&Config::parse(&c.text())), "wifi,sound,stats,shot");
     }
     #[test]
+    fn groups() {
+        let mut c = Config::parse("group=空的\ngroup_fold=空的\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|shell:AppsFolder\\x!App\n");
+        assert_eq!(c.groups.iter().map(|g| (&g.name[..], g.items.len(), g.fold)).collect::<Vec<_>>(), [("空的", 0, true), ("工作", 2, false)]);
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+        assert!(!c.group_rename("空的", "工作") && !c.group_rename("空的", " | ") && c.group_rename("空的", "a|b"));
+        c.group_take("工作", "D:\\a b.docx");
+        assert_eq!((&c.groups[0].name[..], c.groups[1].items.len()), ("a b", 1));
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+
+        // 分组折叠与排序
+        assert!(c.group_toggle_fold("a b") && !c.groups[0].fold);
+        assert!(c.group_fold_all(true) && c.groups.iter().all(|g| g.fold));
+        assert!(c.group_move("工作", 0));
+        assert_eq!(c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["工作", "a b"]);
+        assert!(!c.group_shift("工作", -1) && c.group_shift("工作", 1));
+        assert_eq!(c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["a b", "工作"]);
+
+        // 组内排序（保留隐藏/离线项相对位置）与跨组移动去重
+        c.group_put("工作", "hidden_missing");
+        c.group_put("工作", "b");
+        c.group_put("工作", "c");
+        // 当前工作组：[x!App, hidden_missing, b, c]，可见项（不含 x!App）为 [b, c]
+        assert!(c.group_transfer_item("工作", "工作", "shell:AppsFolder\\x!App", &["b".into(), "c".into()], Some(1)));
+        assert_eq!(c.groups[1].items, ["hidden_missing", "b", "shell:AppsFolder\\x!App", "c"]);
+        // 移到「a b」开头（已有重复项也会去重）
+        c.group_put("a b", "d");
+        c.group_put("a b", "c");
+        assert!(c.group_transfer_item("工作", "a b", "c", &["d".into()], Some(0)));
+        assert_eq!(c.groups[0].items, ["c", "d"]);
+        assert_eq!(c.groups[1].items, ["hidden_missing", "b", "shell:AppsFolder\\x!App"]);
+        // 两分组仅含同一目标项时（排除自身后 peers 为空、to_idx > 0），截断后不得下溢
+        c.groups = vec![
+            Group { name: "G1".into(), items: vec!["only".into()], fold: false },
+            Group { name: "G2".into(), items: vec!["only".into()], fold: false },
+        ];
+        assert!(c.group_transfer_item("G1", "G2", "only", &[], Some(1)));
+        assert!(c.groups[0].items.is_empty());
+        assert_eq!(c.groups[1].items, ["only"]);
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+    }
+
+    #[test]
     fn time() {
         let t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 5, wDayOfWeek: 6, wHour: 0, wMinute: 7, wSecond: 9, wMilliseconds: 0 };
         assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
         assert_eq!(fmt_time("M月d日 tth:mm", &t), "12月5日 上午12:07");
+        assert_eq!(fmt_time("ddd {lunar}  HH:mm", &t), "周六 十月廿七  00:07");
     }
 }
