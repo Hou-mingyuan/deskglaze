@@ -1463,7 +1463,12 @@ impl App {
             r.end();
         }
         if !x.err.is_empty() { r.note(&x.err); }
-        if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); }
+        if x.too_new() { r.note(t!("set.plugins.old")); }
+        if !x.version.is_empty() { r.note(&t!("set.plugins.version", x.version)); }
+        if !x.perms.is_empty() { r.note(&t!("set.plugins.perms", plugin::perm_text(&x.perms))); } else if !x.js.is_empty() { r.note(t!("set.plugins.noperms")); }
+        if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }
+        let log = crate::plog::last(&x.id, 8);
+        if !log.is_empty() { r.note(t!("set.plugins.log")); for l in &log { r.note(l); } }
         r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
         r.note(t!("set.uninstall.note"));
     }
@@ -1583,6 +1588,12 @@ impl App {
             let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
             (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
         };
+        // 作者和版本
+        let by = |e: &store::Entry| { let n = if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }; if e.version.is_empty() { n.to_string() } else { format!("{n} · {}", e.version) } };
+        // 没装过或要更新，但这个程序太旧
+        let stuck = |e: &store::Entry| e.too_new() && e.have != Have::Same;
+        // 会运行脚本的什么都能做，不必再列权限
+        let may = |e: &store::Entry| if e.run { t!("set.store.script").to_string() } else { plugin::perm_text(&e.perms) };
         // 按钮：(文字, 是否显眼, 动作)
         let deed = |e: &store::Entry| match e.have {
             _ if s.busy.as_deref() == Some(e.id.as_str()) => (t!("set.store.busy"), false, Act::None),
@@ -1616,11 +1627,11 @@ impl App {
                 if icon_b.is_none() && m2 { hold(q, 9.0, true); }
                 match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 9.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 17.0, true, Al::C, g.fg2()); } }
                 g.text(&e.name, R::new(x + 50.0, q.y, w - 50.0, 22.0), 16.0, true, Al::L, g.fg());
-                g.text(if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }, R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), 11.0, false, Al::L, g.fg2());
+                g.text(&[by(e), may(e)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), 11.0, false, Al::L, g.fg2());
                 for (n, l) in crate::panel::wrap(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
                 let (t, main, act) = deed(e);
                 let bt = R::new(x, c.y + c.h - 40.0, w.min(110.0), 28.0);
-                if main {
+                if stuck(e) { g.text(t!("set.store.old"), R { w, ..bt }, 12.0, true, Al::L, rgba(0xFF9F0A, 1.0)); } else if main {
                     g.fill(bt, 14.0, g.accent);
                     if r.over(bt) { g.fill(bt, 14.0, rgba(0xFFFFFF, 0.14)); }
                     g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
@@ -1644,24 +1655,28 @@ impl App {
             let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
             if shot_k < 1.0 { hold(shot, 12.0, m1); }
             match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => { g.fill(shot, 12.0, g.track()); g.glyph(0xE8B9, shot, 24.0, g.fg2()); } _ => {} }
-            if e.run {
-                let q = R::new(c.x + c.w - 74.0, c.y + 8.0, 66.0, 20.0);
+            let tag = may(e);
+            if !tag.is_empty() {
+                let w = (g.width(&tag, 10.5, false) + 16.0).min(c.w - 16.0);
+                let q = R::new(c.x + c.w - 8.0 - w, c.y + 8.0, w, 20.0);
                 g.fill(q, 10.0, rgba(0, 0.55));
-                g.text(t!("set.store.script"), q, 10.5, false, Al::C, rgba(0xFFFFFF, 0.95));
+                g.text(&tag, q, 10.5, false, Al::C, rgba(0xFFFFFF, 0.95));
             }
             let q = R::new(c.x + 10.0, c.y + ph + 10.0, 34.0, 34.0);
             if icon_b.is_none() && m2 { hold(q, 8.0, true); }
             match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 8.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 15.0, true, Al::C, g.fg2()); } }
             g.text(&e.name, R::new(q.x + 42.0, q.y, cw - 126.0, 19.0), 13.0, true, Al::L, g.fg());
-            g.text(if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }, R::new(q.x + 42.0, q.y + 18.0, cw - 126.0, 15.0), 11.0, false, Al::L, g.fg2());
+            g.text(&by(e), R::new(q.x + 42.0, q.y + 18.0, cw - 126.0, 15.0), 11.0, false, Al::L, g.fg2());
             let bt = R::new(c.x + c.w - 66.0, q.y + 4.0, 56.0, 26.0);
-            if main {
+            // 按钮的位置写不下这句，放在说明的第二行
+            let stuck = stuck(e);
+            if stuck { g.text(t!("set.store.old"), R::new(c.x + 11.0, q.y + 56.0, cw - 18.0, 15.0), 11.0, true, Al::L, rgba(0xFF9F0A, 1.0)); } else if main {
                 g.fill(bt, 13.0, g.accent);
                 if r.over(bt) { g.fill(bt, 13.0, rgba(0xFFFFFF, 0.14)); }
                 g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
                 r.hit(bt, act);
             } else { r.btn(bt, t, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act); }
-            for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, 2).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
+            for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, if stuck { 1 } else { 2 }).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
         }
         r.y += found.len().div_ceil(cols) as f32 * (ch + 12.0);
         r.end();

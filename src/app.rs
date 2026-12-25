@@ -488,6 +488,7 @@ impl App {
         sys::watch_net(ctl);
         tasks::watch_bin(ctl);
         sys::watch_desktops(ctl);
+        if !cfg!(feature = "shot") { crate::hot::watch(ctl); }
         notify::start(ctl);
         notify::own(a.cfg.own_toasts);
         a.arm_clock();
@@ -1534,6 +1535,18 @@ impl App {
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件
             NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); }
+            NOTE_HOT => {
+                self.plug_reload(false);
+                for id in std::mem::take(&mut *crate::hot::CHANGED.lock().unwrap()) {
+                    if !self.plugins.list.iter().any(|p| p.id == id && p.on) { continue; }
+                    crate::plog::add(&id, "info", t!("plugin.reloaded"));
+                    // 清单没变时 load 会留着原来的状态，只改了脚本的要另外叫它重新运行
+                    self.plugins.refresh(&id);
+                    // TODO(JS)：在这里重启 js 插件
+                }
+                self.plug_tick();
+                self.draw_prefs();
+            }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {

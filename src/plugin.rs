@@ -21,6 +21,14 @@ const OUT: usize = 64 * 1024;
 const MENU: usize = 30;
 /// 提供给脚本的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}
 const API: &str = "3";
+/// 插件要的能力版本比这个程序的高
+pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
+/// 权限声明「net, run」；不认识的略过
+pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if ["net", "run", "window"].contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
+/// 权限的白话说法
+pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| match p.as_str() { "net" => t!("perm.net"), "run" => t!("perm.run"), _ => t!("perm.window") }).collect::<Vec<_>>().join(" · ") }
+/// 版本号只留能显示的一小段
+pub fn ver(s: &str) -> String { s.trim().trim_start_matches('v').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).take(16).collect() }
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 每个插件十分钟内最多弹几条提醒
@@ -206,6 +214,13 @@ pub struct Plugin {
     pub opts: Vec<(String, String)>,
     pub name: String,
     pub desc: String,
+    pub version: String,
+    /// 至少需要的能力版本，没写是 0
+    pub api: u32,
+    /// 声明的权限：net、run、window
+    pub perms: Vec<String>,
+    /// 常驻脚本的文件名
+    pub js: String,
     pub icon: u32,
     text: String,
     sub_t: String,
@@ -292,6 +307,11 @@ impl Plugin {
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
+                "version" => p.version = ver(v),
+                "api" => p.api = n,
+                "permissions" => p.perms = perms(v),
+                // 只能是插件文件夹里的文件
+                "js" => if v.ends_with(".js") && !v.starts_with('.') && !v.contains(['/', '\\', ':']) { p.js = v.into() },
                 "icon" => p.icon = hex(v).unwrap_or(0),
                 "text" => p.text = v.into(),
                 "sub" => p.sub_t = v.into(),
@@ -330,6 +350,8 @@ impl Plugin {
     pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
+    /// 这个程序太旧，满足不了它
+    pub fn too_new(&self) -> bool { above(self.api) }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
@@ -1053,6 +1075,15 @@ mod tests {
     fn manifest() {
         let p = Plugin::parse("x", "C:\\p".into(), "\u{feff}name=名\nrun=a.exe\nevery=1\nmemory=9999\nmenu=目录 | open=\"{dir}\\z\"\n#text=no".into(), &[]);
         assert_eq!((p.name.as_str(), p.every, p.memory, p.menu()[0].open.as_str()), ("名", 5, 512, "C:\\p\\z"));
+    }
+    #[test]
+    fn meta() {
+        let p = |s: &str| Plugin::parse("x", PathBuf::new(), s.into(), &[]);
+        let a = p("version= v1.2.0\napi=3\npermissions=net, 坏的 ,window,net\njs=main.js");
+        assert_eq!((a.version.as_str(), a.api, a.perms.join(","), a.js.as_str(), a.too_new()), ("1.2.0", 3, "net,window".into(), "main.js", false));
+        assert!(p("api=9999").too_new() && !p("name=旧的").too_new());
+        // 只能是自己文件夹里的脚本
+        for s in ["..\\a.js", "a/b.js", "C:a.js", ".js", "a.exe"] { assert_eq!(p(&format!("js={s}")).js, "", "{s}"); }
     }
     #[test]
     fn fields() {
