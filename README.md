@@ -32,7 +32,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 
 | | |
 | :---: | --- |
-| 🪶 **轻巧** | Rust + 纯 Win32，单个 exe，约 1 MB，无需安装 |
+| 🪶 **轻巧** | Rust + 纯 Win32，单个 exe，不到 4 MB，无需安装 |
 | 🫧 **通透** | 液态玻璃、毛玻璃、透明、纯色，自带 15 套风格、12 种布局 |
 | 🖥️ **多屏** | 每块屏都有自己的顶栏和 Dock，可分别开关；支持 x64 和 ARM64 |
 | 🧩 **可扩展** | 一个 `plugin.ini` 就是一个插件，可以在线安装 |
@@ -88,7 +88,9 @@ menu=任务管理器 | open=taskmgr.exe
 
 插件还能在有事情进行时出现在灵动岛上，比如番茄钟计时的时候：展开后可以直接点按钮，谁占住胶囊、哪些插件能上岛都由你决定。需要先启用「灵动岛」插件。
 
-📖 完整写法见 [插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)。写好的插件欢迎提交到[插件仓库](https://github.com/perfree/deskglaze-plugins)，分享给大家。
+想做得更多，可以写 JS 插件：主程序自带引擎，点击立刻有反应，能联网、保存数据，可以放到顶栏任意位置、代替内置模块、进控制中心、往应用搜索里加结果；面板有开关、滑块、分栏和自由绘制的画布。只写几行外观选项就是一个主题，停用后恢复原样。改了文件自动重新载入。写法见 [JS 插件、主题和界面扩展](docs/plugins-js.md)，例子在 [examples/plugins](examples/plugins)。
+
+📖 其他写法见 [插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)。写好的插件欢迎提交到[插件仓库](https://github.com/perfree/deskglaze-plugins)，分享给大家。
 
 ## 🎨 自定义
 

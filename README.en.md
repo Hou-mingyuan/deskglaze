@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 
 | | |
 | :---: | --- |
-| 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
+| 🪶 **Small** | Rust and plain Win32. A single exe under 4 MB, no installer |
 | 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
@@ -90,6 +90,8 @@ The program itself ships without plugins. The dynamic island, weather, lunar cal
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
 Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.
+
+For more, write a JS plugin. The engine is built in, clicks respond instantly, and a plugin can use the network, store data, sit anywhere on the top bar, replace built-in modules, join the control center and add results to app search. Panels have switches, sliders, columns and a free-form canvas. A few look options make a theme that is undone when turned off. Files reload as you save. See [JS plugins and themes](docs/plugins-js.md) (in Chinese) and the [examples](examples/plugins).
 
 📖 See the [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md) (in Chinese) for the full format. Pull requests with your own plugins are welcome in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
