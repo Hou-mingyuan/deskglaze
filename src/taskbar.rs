@@ -59,6 +59,33 @@ fn abm(msg: u32, h: HWND, lp: isize) -> usize {
     crate::tray::direct(|| unsafe { SHAppBarMessage(msg, &mut d) })
 }
 
+/// 打在变透明的任务栏上的标记，恢复时（可能是守护进程、下次启动）据此撤掉
+const VEIL: PCWSTR = w!("DeskGlaze.Veil");
+fn style(h: HWND) -> i32 { unsafe { GetWindowLongW(h, GWL_EXSTYLE) } }
+/// 藏起来的同时变成全透明：占位、显示器变化时 Explorer 会把任务栏重新显示出来，
+/// 等我们收到通知再藏总要慢一拍，透明了就不会闪一下
+fn veil(h: HWND) {
+    unsafe {
+        let (ex, mut a, mut f) = (style(h), 255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        let ours = !GetPropW(h, VEIL).0.is_null();
+        if ex & WS_EX_LAYERED.0 as i32 != 0 {
+            // 别的软件设的样式不碰
+            if !ours || GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut f)).is_ok() && a == 0 { return; }
+        }
+        if IsHungAppWindow(h).as_bool() || SetPropW(h, VEIL, Some(HANDLE(1 as _))).is_err() { return; }
+        SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
+        if SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_err() { unveil(h); }
+    }
+}
+fn unveil(h: HWND) {
+    unsafe {
+        if GetPropW(h, VEIL).0.is_null() { return; }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowLongW(h, GWL_EXSTYLE, style(h) & !(WS_EX_LAYERED.0 as i32));
+        let _ = RemovePropW(h, VEIL);
+    }
+}
+
 pub fn hide() {
     let Some(main) = explorer_tray() else { return };
     let st = abm(ABM_GETSTATE, main, 0) as isize;
@@ -71,6 +98,7 @@ pub fn hide() {
         abm(ABM_SETSTATE, main, st | AUTOHIDE);
     }
     for b in bars() {
+        veil(b);
         unsafe { let _ = ShowWindowAsync(b, SW_HIDE); }
     }
     HIDDEN.set(true);
@@ -90,6 +118,7 @@ pub fn restore(force: bool) {
     if h != 0 {
         unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
     }
+    for b in bars() { unveil(b); }
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
@@ -102,6 +131,8 @@ pub fn restore(force: bool) {
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj == 0 && HIDDEN.get() && bars().contains(&h) {
+        // 新接的显示器、重启后的 Explorer 会建新的任务栏
+        veil(h);
         let _ = ShowWindowAsync(h, SW_HIDE);
     }
 }
