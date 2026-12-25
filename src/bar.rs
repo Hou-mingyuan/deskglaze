@@ -52,8 +52,14 @@ pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desk
     pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: String, pub ime_pic: String }
 impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: String::new(), ime_pic: String::new() } } }
 
+/// 顶栏自动隐藏的目标值：1.0 收起，0.0 展开
+pub fn bar_hide_to(bar_on: bool, autohide: bool, hide_when: u8, blocked: bool, mouse: bool, busy: bool) -> f32 {
+    if bar_on && autohide && (hide_when == 0 || blocked) && !mouse && !busy { 1.0 } else { 0.0 }
+}
+
 pub struct Bar {
     pub surf: Surface,
+    pub sensor: Surface,
     pub hits: Vec<(R, Hit)>,
     pub hover: Option<Hit>,
     /// 音乐动画的位置
@@ -72,28 +78,54 @@ pub struct Bar {
     pub on_tray: Option<(isize, u32)>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
     pub plate: bool,
-    /// 自动隐藏时已经收起
-    pub tucked: bool,
+    /// 自动隐藏时鼠标是否正在顶栏/边缘感应区上
+    pub mouse: bool,
+    /// 自动隐藏进度：0.0 完全显示，1.0 完全收起
+    pub hide: f32,
+    /// 下一帧需要重画顶栏（例如隐藏/唤出状态刚变化）
+    pub dirty: bool,
+    /// 有窗口最大化或挡在顶栏位置上
+    pub blocked: bool,
+    /// 顶栏底板的物理像素水平范围 (left, right)
+    pub span: (i32, i32),
+    last: std::time::Instant,
     pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
 }
 
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, sensor: Surface::bare(SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
         let m = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMinute;
         std::mem::replace(&mut self.minute, m) != m
     }
-    pub fn moving(&self) -> bool { self.carry.as_ref().is_some_and(|c| c.moving()) }
+    /// 自动隐藏，已经完全收起
+    pub fn hidden(&self) -> bool { self.hide > 0.98 }
+    pub fn hide_to(&self, c: &crate::config::Opts, busy: bool) -> f32 {
+        bar_hide_to(c.bar_on(), c.bar_autohide, c.bar_hide_when, self.blocked, self.mouse, busy)
+    }
+    pub fn moving(&self, c: &crate::config::Opts, busy: bool) -> bool {
+        self.hide != self.hide_to(c, busy) || self.carry.as_ref().is_some_and(|c| c.moving())
+    }
+    pub fn step(&mut self, c: &crate::config::Opts, busy: bool) {
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = std::time::Instant::now();
+        let to = self.hide_to(c, busy);
+        let t = 0.07 / c.speed;
+        let n = self.hide + (to - self.hide) * (1.0 - (-dt / t).exp());
+        self.hide = if (n - to).abs() < 0.004 { to } else { n };
+        self.dirty = false;
+    }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
     pub fn cursor_over(&self) -> bool {
         if !self.surf.shown.get() { return false; }
         let p = crate::dock::cursor_pt();
         let s = &self.surf;
-        p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h
+        let (l, r) = if self.span.1 > self.span.0 { self.span } else { (s.x, s.x + s.w) };
+        p.0 >= l && p.0 < r && p.1 >= s.y && p.1 < s.y + s.h
     }
 }
 
@@ -297,30 +329,72 @@ impl App {
         self.shows("plugins") || self.plugins.list.iter().any(|p| p.on && p.place == crate::plugin::Place::Bar && (self.shows(&format!("@{}", p.id)) || p.replaces.iter().any(|m| self.shows(m))))
     }
 
+    /// 顶栏完全露出时占的屏幕区域（物理像素）
+    pub fn bar_area(&self) -> RECT {
+        let (s, q, c) = (self.scale, self.screen, &self.cfg);
+        let sw = (q.right - q.left) as f32 / s;
+        let pw = sw * c.bar_w / 100.0 - 2.0 * c.bar_gap;
+        let l = q.left + (((sw - pw) / 2.0) * s).round() as i32;
+        let r = l + (pw * s).round() as i32;
+        let h = (c.bar_total() * s).round() as i32;
+        if c.low() {
+            RECT { left: l, right: r, top: q.bottom - h, bottom: q.bottom }
+        } else {
+            RECT { left: l, right: r, top: q.top, bottom: q.top + h }
+        }
+    }
+
+    /// 仅在顶栏完全收起且启用自动隐藏时显示 3px 边缘感应条
+    pub fn sync_bar_sensor(&mut self) {
+        if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
+            let a = self.bar_area();
+            self.bar.span = (a.left, a.right);
+            let sw = (a.right - a.left).max(1);
+            let sy = if self.cfg.low() { self.screen.bottom - 3 } else { self.screen.top };
+            if !self.bar.sensor.shown.get() || (self.bar.sensor.x, self.bar.sensor.y, self.bar.sensor.w, self.bar.sensor.h) != (a.left, sy, sw, 3) {
+                self.bar.sensor.place(a.left, sy, sw, 3);
+                self.bar.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
+                if !self.away() { self.isle_top(); }
+            }
+        } else if self.bar.sensor.shown.get() {
+            self.bar.sensor.show(false);
+        }
+    }
+
     pub fn draw_bar(&mut self) {
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.bar_on() || self.bar.tucked { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
-        if self.full { return; }
+        if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
+        if self.full {
+            if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
+            return;
+        }
         if !self.cfg.bar_on() {
-            if self.bar.surf.shown.get() { self.bar.surf.show(false); }
+            for s in [&self.bar.surf, &self.bar.sensor] { if s.shown.get() { s.show(false); } }
             if !self.away() { *tray::BAR.lock().unwrap() = None; *tray::MORE.lock().unwrap() = None; }
             self.bar.hits.clear();
             self.bar.eq = None;
             return;
         }
         // 收起时保留各模块的位置：快捷键打开的面板仍要对准它们
-        if self.bar.tucked {
+        if self.bar.hidden() {
+            self.bar.hover = None;
+            self.bar.surf.glass(None, 0.0, 0.0);
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
+            self.sync_bar_sensor();
             return;
         }
+        if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         let c = self.cfg.o;
         let s = self.scale;
         let (sw, h) = ((self.screen.right - self.screen.left) as f32 / s, c.bar_total());
         let top = if c.low() { self.screen.bottom - (h * s).round() as i32 } else { self.screen.top };
         self.bar.surf.place(self.screen.left, top, self.screen.right - self.screen.left, (h * s).round() as i32);
+        let a = self.bar_area();
+        self.bar.span = (a.left, a.right);
         // 不贴边或不满宽时是悬浮条
         let pw = sw * c.bar_w / 100.0 - 2.0 * c.bar_gap;
-        let plate = R::new((sw - pw) / 2.0, c.bar_gap, pw, c.bar_h);
+        let slide = if c.low() { self.bar.hide * (h + 2.0) } else { -self.bar.hide * (h + 2.0) };
+        let plate = R::new((sw - pw) / 2.0, c.bar_gap + slide, pw, c.bar_h);
         let float = c.bar_gap > 0.0 || c.bar_w < 100.0;
         let rad = c.bar_radius.min(c.bar_h / 2.0);
         let mut look = c.bar_look();
@@ -379,7 +453,7 @@ impl App {
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
-        let (apart, mut runs) = (self.busy && b.carry.is_none(), vec![]);
+        let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0, vec![]);
         b.surf.draw(g, |g| {
             if let Some(k) = solid { g.fill(plate, rad, rgba(k, 1.0)); }
             else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
@@ -519,7 +593,7 @@ impl App {
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
                             if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
-                            ic.rect = RECT { left: l + (x * s) as i32, top: t + (y * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + (h * s) as i32 };
+                            ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
                         }
                         D::Plug(i) => {
                             let l = &plugins[*i].bar;
@@ -527,7 +601,7 @@ impl App {
                             let mut x = x + 7.0;
                             if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
                             g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
-                            if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
+                            if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {
                             match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
@@ -623,6 +697,8 @@ impl App {
     }
     pub fn bar_up(&mut self, b: u8, x: i32, y: i32) {
         let Some(d) = self.bar.hold.take() else { return };
+        if !self.bar.cursor_over() { self.bar.mouse = false; }
+        self.bar.dirty = true;
         unsafe { let _ = ReleaseCapture(); }
         if d.on {
             if let Some(c) = &mut self.bar.carry { c.release(); }
@@ -958,6 +1034,8 @@ impl App {
         if b != 0 { return true; }
         let pt = self.tray_drag_screen(h, x, y);
         let Some(d) = self.tray_drag.take() else { return false };
+        if !self.bar.cursor_over() { self.bar.mouse = false; }
+        self.bar.dirty = true;
         self.untimer(crate::app::T_TRAY_OPEN);
         unsafe { let _ = ReleaseCapture(); }
         if !d.on {
@@ -1014,6 +1092,8 @@ impl App {
 
     pub fn tray_drag_cancel(&mut self) {
         let Some(d) = self.tray_drag.take() else { return };
+        if !self.bar.cursor_over() { self.bar.mouse = false; }
+        self.bar.dirty = true;
         self.untimer(crate::app::T_TRAY_OPEN);
         unsafe { if GetCapture() == d.cap { let _ = ReleaseCapture(); } }
         if d.opened { self.close_pop(); }
@@ -1263,5 +1343,28 @@ mod tests {
         assert_eq!(tray_drop_pop(m - 2.0, m + 20.0, 270.0, 92.0, 3, false), None);
         assert_eq!(tray_drop_pop(m + 60.0, m + 25.0, 270.0, 92.0, 3, false), Some(1));
         assert_eq!(tray_drop_pop(m + 250.0, m + 25.0, 270.0, 92.0, 6, true), Some(6));
+    }
+
+    #[test]
+    fn bar_autohide_target() {
+        use super::bar_hide_to;
+        // Off when bar is disabled or autohide is disabled
+        assert_eq!(bar_hide_to(false, true, 0, true, false, false), 0.0);
+        assert_eq!(bar_hide_to(true, false, 0, true, false, false), 0.0);
+
+        // Always mode (0): hides when idle, shows on hover or while busy
+        assert_eq!(bar_hide_to(true, true, 0, false, false, false), 1.0);
+        assert_eq!(bar_hide_to(true, true, 0, true, false, false), 1.0);
+        assert_eq!(bar_hide_to(true, true, 0, false, true, false), 0.0);
+        assert_eq!(bar_hide_to(true, true, 0, false, false, true), 0.0);
+
+        // Maximized (1) and Covered (2) modes: stays visible when unblocked,
+        // hides when blocked, reveals on hover or while busy
+        for mode in [1, 2] {
+            assert_eq!(bar_hide_to(true, true, mode, false, false, false), 0.0);
+            assert_eq!(bar_hide_to(true, true, mode, true, false, false), 1.0);
+            assert_eq!(bar_hide_to(true, true, mode, true, true, false), 0.0);
+            assert_eq!(bar_hide_to(true, true, mode, true, false, true), 0.0);
+        }
     }
 }

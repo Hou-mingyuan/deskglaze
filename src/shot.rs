@@ -395,7 +395,18 @@ pub fn run() {
             }
             "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
             "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
-            "tuck" => { with(|a| { a.bar.tucked = v == "1"; a.draw_bar(); a.plug_tick(); }); pump(50); }
+            "tuck" => {
+                let on = v == "1";
+                with(|a| {
+                    a.cfg.bar_autohide = on;
+                    a.cfg.bar_hide_when = 0;
+                    a.bar.mouse = false;
+                    a.bar.hide = if on { 1.0 } else { 0.0 };
+                    a.draw_bar();
+                    a.plug_tick();
+                });
+                pump(50);
+            }
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们

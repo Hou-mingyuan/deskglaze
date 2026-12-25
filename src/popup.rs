@@ -509,6 +509,8 @@ impl App {
             self.seek_close();
             self.sync_dock();
         }
+        if !self.bar.cursor_over() { self.bar.mouse = false; }
+        self.bar.dirty = true;
         self.dock.dirty = true;
     }
 
@@ -1147,7 +1149,17 @@ impl App {
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
+        if h == self.bar.sensor.hwnd.0 as isize {
+            self.bar.mouse = true;
+            self.bar.dirty = true;
+            self.timer(T_LEAVE, 400);
+            return;
+        }
         if h == self.bar.surf.hwnd.0 as isize {
+            if !self.bar.mouse {
+                self.bar.mouse = true;
+                self.bar.dirty = true;
+            }
             if self.bar_drag(x, y) { return; }
             let n = self.bar_hit(x, y);
             self.tray_hover(n.as_ref());
@@ -1236,9 +1248,15 @@ impl App {
             self.timer(T_LEAVE, 220);
         } else if h == self.dock.sensor.hwnd.0 as isize {
             self.timer(T_LEAVE, 300);
+        } else if h == self.bar.sensor.hwnd.0 as isize {
+            self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
             // 拖着的时候鼠标在外面也算
             if self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
+            if !self.bar.cursor_over() {
+                self.bar.mouse = false;
+                self.bar.dirty = true;
+            }
             self.bar.hover = None;
             if !self.bar.cursor_over() && !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.tray_hover(None);

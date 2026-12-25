@@ -966,7 +966,10 @@ impl App {
             if !self.cfg.bar { return; }
             r.pick(t!("set.place"), "bar_pos", &[t!("set.top"), t!("set.bar.bottom")]);
             r.flip(t!("set.bar.hide"), "bar_autohide");
-            if self.cfg.bar_autohide { r.note(t!("set.bar.hide.note")); }
+            if self.cfg.bar_autohide {
+                r.pick(t!("set.dock.hide.when"), "bar_hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
+                r.note(t!("set.bar.hide.note"));
+            }
             // 主屏不显示顶栏、只有别的屏有任务图标时也要能设置
             if self.shows("tasks") {
                 r.flip(t!("set.task_names"), "task_names");
