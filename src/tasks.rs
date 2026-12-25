@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -177,9 +178,10 @@ pub fn activate(h: isize) {
     let w = hw(h);
     unsafe {
         // 管理员窗口不接受普通权限的还原请求，交给助手
-        if IsIconic(w).as_bool() && !ShowWindow(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
-        // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口
+        // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
+        // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
         if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
     }
 }
@@ -223,13 +225,25 @@ fn fit_back(normal: RECT, work: RECT) -> RECT {
 fn bring_back(h: HWND) {
     if !lost(h) { return; }
     unsafe {
+        // 下面几步都要等窗口自己处理，没响应的不碰
+        if IsHungAppWindow(h).as_bool() { return; }
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut info).as_bool() { return; }
-        if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
         let d = fit_back(normal, info.rcWork);
+        if IsIconic(h).as_bool() {
+            // 还最小化着：只改「还原后的位置」，接下来的还原会落到这里。这个位置是相对工作区算的
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut p).is_err() { return; }
+            let (ox, oy) = (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top);
+            p.rcNormalPosition = RECT { left: d.left - ox, top: d.top - oy, right: d.right - ox, bottom: d.bottom - oy };
+            p.showCmd = SW_SHOWMINIMIZED.0 as u32;
+            let _ = SetWindowPlacement(h, &p);
+            return;
+        }
+        if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
         let _ = SetWindowPos(h, None, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
@@ -656,6 +670,89 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
     v
 }
 
+const SHOT_W: u32 = 416;
+const SHOT_H: u32 = 260;
+
+fn fit_shot(w: u32, h: u32) -> (u32, u32) {
+    let k = (SHOT_W as f32 / w as f32).min(SHOT_H as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+}
+fn near_black(px: &[u8]) -> bool {
+    let n = px.len() / 4;
+    n == 0 || px.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() * 100 / n > 95
+}
+fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut o = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = y * sh / dh;
+        for x in 0..dw {
+            let sx = x * sw / dw;
+            let s = ((sy * sw + sx) * 4) as usize;
+            let d = ((y * dw + x) * 4) as usize;
+            o[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    o
+}
+
+/// 留下来的预览帧：窗口 → (宽, 高, 像素)
+static SHOTS: std::sync::Mutex<Option<HashMap<isize, (u32, u32, Vec<u8>)>>> = std::sync::Mutex::new(None);
+/// 让后台线程给窗口留一帧。抓一帧要几十毫秒，还得等那个窗口自己画，放在界面线程上会让动画掉帧
+pub fn shoot(h: isize) {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<isize>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<isize>();
+        std::thread::spawn(move || for h in rx {
+            // 排到的时候已经最小化了就不抓，免得把之前留好的那帧盖掉
+            if unsafe { IsIconic(hw(h)) }.as_bool() { continue; }
+            if let Some(s) = snapshot(h) { SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, s); }
+        });
+        tx
+    });
+    let _ = tx.send(h);
+}
+pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }
+pub fn keep_shots(live: impl Fn(isize) -> bool) { if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); } }
+
+/// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
+pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let w = hw(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 { return None; }
+        let mut wr = RECT::default();
+        if GetWindowRect(w, &mut wr).is_err() { return None; }
+        let (mut width, mut height) = (wr.right - wr.left, wr.bottom - wr.top);
+        // 最小化窗口的 GetWindowRect 只是标题栏大小，改用还原后的普通位置
+        if IsIconic(w).as_bool() || width < 16 || height < 16 || width > 8192 || height > 8192 {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(w, &mut p).is_ok() {
+                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
+                if nw >= 16 && nh >= 16 { (width, height) = (nw, nh); }
+            }
+        }
+        if width < 16 || height < 16 || width > 8192 || height > 8192 { return None; }
+        let mem = CreateCompatibleDC(None);
+        if mem.is_invalid() { return None; }
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let Ok(hb) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(mem); return None; };
+        let old = SelectObject(mem, hb.into());
+        // 2 = PW_RENDERFULLCONTENT，这个 crate 版本没有导出这个常量
+        let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+        if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
+        let raw = if ok && !bits.is_null() { Some(std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec()) } else { None };
+        SelectObject(mem, old);
+        let _ = DeleteObject(hb.into());
+        let _ = DeleteDC(mem);
+        let mut px = raw?;
+        for p in px.chunks_exact_mut(4) { if p[3] == 0 { p[3] = 255; } }
+        if near_black(&px) { return None; }
+        let (dw, dh) = fit_shot(width as u32, height as u32);
+        let px = if (dw, dh) == (width as u32, height as u32) { px } else { scale_shot(&px, width as u32, height as u32, dw, dh) };
+        Some((dw, dh, px))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,12 +817,50 @@ mod tests {
             let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze offscreen fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
             let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
             assert!(lost(hwnd));
+            // 最小化着的：只改还原后的位置，窗口本身不动
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(lost(hwnd));
+            bring_back(hwnd);
+            assert!(IsIconic(hwnd).as_bool() && !lost(hwnd));
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(lost(hwnd));
             activate(hwnd.0 as isize);
             assert!(!lost(hwnd));
             let mut got = RECT::default();
             GetWindowRect(hwnd, &mut got).unwrap();
             assert!(got.right - got.left >= 48 && got.bottom - got.top >= 48);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn preview_frames_stay_small_and_reject_black() {
+        assert_eq!(fit_shot(1920, 1080), (416, 234));
+        assert_eq!(fit_shot(200, 100), (200, 100));
+        assert!(near_black(&[0, 0, 0, 255].repeat(20)));
+        assert!(!near_black(&[40, 80, 120, 255].repeat(20)));
+        let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn snapshot_keeps_a_frame_after_minimize() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazePreviewFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let id = hwnd.0 as isize;
+            let shot = snapshot(id);
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            let after = snapshot(id);
+            let _ = DestroyWindow(hwnd);
+            let (w, h, px) = shot.expect("visible window should yield a preview frame");
+            assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
+            // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
+            if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
         }
     }
 }

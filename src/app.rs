@@ -343,6 +343,9 @@ pub struct App {
     pub wraps: RefCell<HashMap<(u32, usize), Vec<String>>>,
     /// 图标文件夹：文件名（小写）→ 路径
     pub pack: HashMap<String, String>,
+    /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
+    pub shots: HashMap<isize, Instant>,
+    shot_i: usize,
 }
 pub fn pack_dir() -> std::path::PathBuf { crate::config::dir().join("icons") }
 fn pack() -> HashMap<String, String> {
@@ -430,7 +433,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
+            sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
@@ -753,6 +756,7 @@ impl App {
             }
         }
         self.wins = w;
+        self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
         if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) { notify::seen(&w.exe); }
@@ -773,6 +777,34 @@ impl App {
             let k = k.clone();
             if !a.wins.iter().any(|w| w.key == k) { a.close_pop(); } else if changed { a.draw_pop(); }
         });
+    }
+
+    /// 窗口还看得见时留下预览帧（交给后台线程抓，帧存在 tasks 里，这里只记什么时候要过）。每次最多要两扇，同一扇隔几秒才再要
+    pub fn remember_shots(&mut self, key: Option<&str>) {
+        if !self.cfg.previews { if !self.shots.is_empty() { self.shots.clear(); tasks::keep_shots(|_| false); } return; }
+        if self.shots.keys().any(|h| !self.wins.iter().any(|w| w.hwnd == *h)) {
+            self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
+            tasks::keep_shots(|h| self.shots.contains_key(&h));
+        }
+        let now = Instant::now();
+        let cand: Vec<isize> = self.wins.iter().filter(|w| key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool()).map(|w| w.hwnd).collect();
+        if cand.is_empty() { return; }
+        if key.is_some() {
+            for h in cand { self.shots.insert(h, now); tasks::shoot(h); }
+            return;
+        }
+        let n = cand.len();
+        self.shot_i %= n;
+        let mut taken = 0;
+        for i in 0..n {
+            if taken == 2 { break; }
+            let h = cand[(self.shot_i + i) % n];
+            if self.shots.get(&h).is_some_and(|t| now.duration_since(*t).as_millis() < 3000) { continue; }
+            self.shots.insert(h, now);
+            tasks::shoot(h);
+            taken += 1;
+        }
+        self.shot_i = (self.shot_i + taken.max(1)) % n;
     }
 
     fn corner_arm(&self) {
