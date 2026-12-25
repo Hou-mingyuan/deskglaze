@@ -22,7 +22,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
     let k = (r.w - 26.0) * v.clamp(0.0, 1.0);
     let t = R::new(r.x, y + 10.5, r.w, 5.0);
     g.fill(t, 2.5, g.track());
-    g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent);
+    // 在最左边时不露出一截
+    if k > 0.5 { g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent); }
     g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
     hits.push((r, a));
 }
@@ -72,7 +73,7 @@ pub struct Popup {
     pub mouse: (f32, f32),
     pub scroll: f32,
     pub tab: usize,
-    max: f32,
+    pub max: f32,
     pub query: String,
     pub month: i32,
     drag: Option<(R, Act)>,
@@ -497,7 +498,10 @@ impl App {
             At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
         };
         let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
+        let was = (p.surf.w, p.surf.h);
         p.surf.place(self.screen.left + (x * s).round() as i32, self.screen.top + (y * s).round() as i32, (fw * s).round() as i32, (fh * s).round() as i32);
+        // 大小变了是一张新的空画布，必须整个画
+        let part = self.glide.part.get().filter(|_| matches!(p.kind, Kind::Settings) && was == (p.surf.w, p.surf.h));
         let rad = self.pop_rad(&p.kind);
         let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
         let mut look = self.pop_look(&p.kind);
@@ -509,7 +513,7 @@ impl App {
         if !loose { p.surf.glass(blur.then_some(plate), rad, op); }
         hits.clear();
         thumbs.clear();
-        p.surf.draw(&self.g, |g| {
+        p.surf.draw_in(&self.g, 255, part, |g| {
             if !loose { g.plate(plate, rad, look); }
             self.content(g, p, &mut hits, &mut thumbs);
         });
@@ -954,6 +958,11 @@ impl App {
             // 日历：滚轮翻月
             if matches!(p.kind, Kind::Clock) { p.month -= d.signum(); return self.draw_pop(); }
             let step = 80.0;
+            // 设置窗口平滑滚过去
+            if matches!(p.kind, Kind::Settings) {
+                let to = self.glide.wheel.get().unwrap_or(p.scroll) - d as f32 / 120.0 * step;
+                return self.glide.wheel.set(Some(to.clamp(0.0, p.max)));
+            }
             p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
         }
         self.draw_pop();

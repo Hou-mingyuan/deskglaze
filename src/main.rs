@@ -11,6 +11,7 @@ mod desk;
 mod dock;
 mod fx;
 mod gfx;
+mod glide;
 mod helper;
 mod island;
 mod jump;
