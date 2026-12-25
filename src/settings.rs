@@ -1564,7 +1564,9 @@ impl App {
                 if n == 0 && i > 1 && i != p.pick { continue; }
                 let t = format!("{t} {n}");
                 let q = R::new(x, r.y, g.width(&t, 12.0, false) + 20.0, 26.0);
-                x += q.w + 6.0;
+                // 一行放不下就换行
+                let q = if x > r.cx + 18.0 && q.x + q.w > r.cx + r.w - 18.0 { r.y += 32.0; R::new(r.cx + 18.0, r.y, q.w, q.h) } else { q };
+                x = q.x + q.w + 6.0;
                 let on = p.pick == i;
                 g.fill(q, 13.0, if on { g.accent } else { g.track() });
                 if !on && r.over(q) { g.fill(q, 13.0, g.hover()); }

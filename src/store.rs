@@ -17,8 +17,8 @@ pub const HOME: &str = "https://github.com/perfree/deskglaze-plugins";
 const FAST: [&str; 2] = ["https://gh-proxy.com/", "https://ghproxy.net/"];
 /// 分类；清单里写的不在其中时归入最后一个
 /// 各分类显示的名称，与 KINDS 一一对应；清单里写的始终是中文
-pub const NAMES: [&str; 6] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.other"];
-pub const KINDS: [&str; 6] = ["系统", "音乐", "时间", "效率", "生活", "其他"];
+pub const NAMES: [&str; 7] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.theme", "store.kind.other"];
+pub const KINDS: [&str; 7] = ["系统", "音乐", "时间", "效率", "生活", "主题", "其他"];
 const BIG: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -374,5 +374,8 @@ mod tests {
         let s = &format!("ref=v\n[a]\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
         let p = |c: &str| { let x = parse_in(c, s).unwrap().list.remove(0); (x.name, x.desc, x.kind) };
         assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), 3), ("To-do".into(), "记事".into(), 3)));
+        // 主题单独一类；不认识的分类归到最后的「其他」
+        let k = |t: &str| KINDS[parse(&s.replace("tag=效率", t)).unwrap().list[0].kind];
+        assert_eq!((k("tag=主题"), k("tag=没有"), KINDS.len()), ("主题", "其他", NAMES.len()));
     }
 }
