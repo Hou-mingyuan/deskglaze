@@ -6,17 +6,17 @@ use crate::popup::*;
 
 /// 一个面板最多的元素数
 pub const MAX: usize = 200;
-const PAD: f32 = 12.0;
+pub const PAD: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap }
+pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap, /** 灵动岛上的活动，不在面板里 */ Isle }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct El {
     pub tag: Tag, pub text: String, pub right: String, pub sub: String, /** 0..100，可含变量 */ pub value: String,
     pub icon: u32, /** 自绘的天气图标：(天气代码, 白天) */ pub wx: Option<(u32, bool)>, pub color: Option<u32>,
     pub open: String, pub args: String, pub act: String, /** 勾选状态 */ pub on: Option<bool>, pub dim: bool, pub bold: bool, pub fit: bool,
-    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>,
+    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>, /** 只有灵动岛的活动用 */ pub level: crate::plugin::Level,
 }
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
@@ -30,7 +30,12 @@ pub fn el(s: &str) -> Option<El> {
         "title" => Tag::Title, "big" => Tag::Big, "text" => Tag::Text, "row" => Tag::Row, "bar" => Tag::Bar, "chart" => Tag::Chart, "button" => Tag::Button,
         "cell" => Tag::Cell, "image" => Tag::Image, "input" => Tag::Input, "line" => Tag::Line, "gap" => Tag::Gap, _ => return None,
     };
-    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![] };
+    read(tag, r)
+}
+/// 灵动岛的活动「文字 | icon=E916 level=active value=40」，写法和面板元素一样
+pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
+fn read(tag: Tag, r: &str) -> Option<El> {
+    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default() };
     let plain = e.clone();
     // 只认最后一个竖线：写在前面的外部文字不会被当成选项
     let Some((t, o)) = r.rsplit_once('|') else { return Some(e) };
@@ -54,6 +59,7 @@ pub fn el(s: &str) -> Option<El> {
             "dim" => e.dim = true,
             "bold" => e.bold = true,
             "fit" => e.fit = true,
+            "level" if tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
             "cols" => e.cols = v.parse::<usize>().unwrap_or(0).min(8),
             "data" => e.data = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).filter(|x| x.is_finite()).take(60).collect(),
@@ -68,17 +74,17 @@ pub fn el(s: &str) -> Option<El> {
 pub fn parse<'a>(l: impl Iterator<Item = &'a str>) -> Vec<El> { l.filter_map(el).take(MAX).collect() }
 
 impl El {
-    fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
-    fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
-    fn click(&self) -> Option<Act> {
+    pub fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
+    pub fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
+    pub fn click(&self) -> Option<Act> {
         let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == self.open);
         if let Some(c) = media { Some(Act::Media(c as u8)) } else if !self.act.is_empty() { Some(Act::Ui(self.act.clone())) } else if !self.open.is_empty() { Some(Act::Launch(self.open.clone(), self.args.clone())) } else { None }
     }
 }
 
 /// 排版结果：每个元素的位置，和各张卡片的位置（y 从 0 开始）
-struct Lay { at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
-fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
+pub struct Lay { pub at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
+pub fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
     let (mut at, mut cards, mut y) = (vec![], vec![], 0.0f32);
     let (x, w) = (x0 + PAD, cw - 2.0 * PAD);
     let mut top: Option<f32> = None;
@@ -337,7 +343,7 @@ impl App {
                     self.caret.set((cx, q.y + 6.0));
                 }
                 Tag::Line => g.fill(R::new(r.x, r.y + 4.0, r.w, 1.0), 0.0, g.line()),
-                Tag::Input | Tag::Gap => {}
+                Tag::Input | Tag::Gap | Tag::Isle => {}
             }
             if let Some(a) = e.click().filter(|_| e.tag != Tag::Input) {
                 let (a0, a1) = (hit.y.max(view.y), (hit.y + hit.h).min(view.y + view.h));

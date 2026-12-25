@@ -85,6 +85,8 @@ menu=任务管理器 | open=taskmgr.exe
 
 插件也可以用脚本做自己的面板：输出几行文字描述标题、列表、图表、按钮和输入框，主程序负责排版绘制，外观自动跟随主题。
 
+插件还能在有事情进行时出现在灵动岛上，比如番茄钟计时的时候：展开后可以直接点按钮，谁占住胶囊、哪些插件能上岛都由你决定。需要先启用「灵动岛」插件。
+
 📖 完整写法见 [插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)。写好的插件欢迎提交到[插件仓库](https://github.com/perfree/deskglaze-plugins)，分享给大家。
 
 ## 🎨 自定义

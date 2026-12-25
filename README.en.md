@@ -88,6 +88,8 @@ The program itself ships without plugins. The dynamic island, weather, lunar cal
 
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
+Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.
+
 📖 See the [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md) (in Chinese) for the full format. Pull requests with your own plugins are welcome in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
 ## 🎨 Customization

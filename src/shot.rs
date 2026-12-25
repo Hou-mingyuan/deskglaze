@@ -755,6 +755,19 @@ pub fn run() {
                 pump(5000);
                 say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
             }
+            // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动
+            "isleel" => { with(|a| a.isle_do(island::Do::El(v.parse().unwrap_or(0)))); pump(2500); }
+            // 按坐标点插件页里第几个按钮；-1 是标题
+            "isleclickel" => {
+                let mut p = None;
+                with(|a| if let Some(i) = &a.island { let n = v.parse::<usize>().ok(); p = i.hits.iter().find(|h| match h.1 { island::Do::El(k) => Some(k) == n, island::Do::Panel(_) => n.is_none(), _ => false }).map(|h| (i.surf.hwnd.0 as isize, ((h.0.x + 30.0) * a.scale) as i32, ((h.0.y + 10.0) * a.scale) as i32)); });
+                let Some((h, x, y)) = p else { say(format!("没有第 {v} 个按钮")); continue };
+                emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                pump(2500);
+            }
+            "islemenu" => { with(|a| if let Some(m) = a.isle_now().0.first().and_then(|k| a.isle_menu(*k)) { a.toggle(popup::Kind::Menu(m), popup::At::Point(500.0, 60.0)); }); pump(400); }
+            "isles" => with(|a| say(format!("岛 {v}: {:?} 面板={:?}", a.isle_now(), a.panel_id()))),
+            "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
             "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }

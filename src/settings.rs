@@ -1338,9 +1338,9 @@ impl App {
                 }
                 // 这一行的底板已经有了
                 r.last = r.y;
-                let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { t!("set.plugins.run", p.desc, p.run) };
+                let sub = if !p.err.is_empty() { p.err.clone() } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() { t!("set.isle.need").into() } else if p.run.is_empty() { p.desc.clone() } else { t!("set.plugins.run", p.desc, p.run) };
                 let q = R::new(r.e() - 78.0, r.y + 11.0, 28.0, 28.0);
-                // 灵动岛只有一个，不用排
+                // 岛上活动的先后在灵动岛自己的设置页里排
                 let sort = w != plugin::Place::Island && len > 1;
                 let grip = R::new(r.cx + 18.0, r.y, 14.0, LINE);
                 if sort {
@@ -1366,7 +1366,10 @@ impl App {
             }
             r.y = top + len as f32 * LINE;
         }
-        if self.plugins.list.is_empty() { r.note(t!("set.plugins.none")); }
+        if self.plugins.list.is_empty() {
+            r.note(t!("set.plugins.none"));
+            r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
+        }
         r.note(t!("set.plugins.note"));
     }
 
@@ -1391,6 +1394,9 @@ impl App {
         }
         r.end();
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
+        if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
+        else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
+        if x.id == plugin::ISLE { self.isle_order(r); }
         if let Some(cur) = &x.nic {
             let set = |n: &str| Act::PlugSet(plugin::NIC.into(), n.into());
             let all = sys::NICS.lock().unwrap();
@@ -1404,6 +1410,43 @@ impl App {
         if !x.err.is_empty() { r.note(&x.err); }
         r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
         r.note(t!("set.uninstall.note"));
+    }
+
+    /// 灵动岛的设置页：哪些活动能上岛、谁在前
+    fn isle_order(&self, r: &mut Rows) {
+        let g = r.g;
+        // 没装能上岛的插件就没什么可排
+        let v = self.plugins.isle_line();
+        if v.len() < 2 { return; }
+        r.head(t!("set.isle.order"));
+        for (n, id) in v.iter().enumerate() {
+            let y = r.y;
+            match self.plugins.list.iter().find(|p| p.id == *id) {
+                Some(p) => {
+                    let sub = if !p.on { t!("set.isle.off") } else if p.desc.is_empty() { t!("set.plugins.nodesc") } else { &p.desc };
+                    // 只能待在岛上的插件，关掉它就是停用
+                    let (on, act) = if p.isle_on { (p.isle_ok, Act::IsleAllow(p.id.clone())) } else { (p.on, Act::Plug(p.id.clone())) };
+                    r.switch_in(&p.name, sub, r.w - 176.0, on, act);
+                }
+                None => {
+                    r.row();
+                    r.seen(t!("set.isle.music"), t!("set.isle.music.sub"));
+                    g.text(t!("set.isle.music"), R::new(r.x(), y + 7.0, r.w - 176.0, 20.0), 13.0, false, Al::L, g.fg());
+                    g.text(t!("set.isle.music.sub"), R::new(r.x(), y + 26.0, r.w - 176.0, 16.0), 11.0, false, Al::L, g.fg2());
+                    r.y = y + 50.0;
+                }
+            }
+            r.shut();
+            for (k, (c, d)) in [(0xE70E, -1), (0xE70D, 1)].into_iter().enumerate() {
+                if if d < 0 { n == 0 } else { n + 1 == v.len() } { continue; }
+                let q = R::new(r.e() - 106.0 + k as f32 * 28.0, y + 11.0, 28.0, 28.0);
+                if r.over(q) { g.fill(q, 14.0, g.hover()); }
+                g.glyph(c, q, 10.0, g.fg2());
+                r.hit(q, Act::IsleShift(id.to_string(), d));
+            }
+        }
+        r.end();
+        r.note(t!("set.isle.order.note"));
     }
 
     /// 在线安装：清单、下载源
@@ -1462,8 +1505,10 @@ impl App {
             }
             r.y += 38.0;
         }
-        let found: Vec<&store::Entry> = s.list.iter().filter(|e| e.fits(p.pick, &p.query)).collect();
-        if found.is_empty() && !s.list.is_empty() {
+        // 推荐的插件单独放在最上面；搜索、选分类时和别的一样
+        let top = s.list.iter().find(|e| p.pick == 0 && p.query.trim().is_empty() && e.id == s.top);
+        let found: Vec<&store::Entry> = s.list.iter().filter(|e| e.fits(p.pick, &p.query) && !top.is_some_and(|t| t.id == e.id)).collect();
+        if found.is_empty() && top.is_none() && !s.list.is_empty() {
             let t = if !p.query.trim().is_empty() { t!("set.store.nomatch") } else if p.pick == 1 { t!("set.store.noinstalled") } else { t!("set.store.nokind") };
             g.text(t, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
             r.y += 90.0;
@@ -1473,31 +1518,69 @@ impl App {
         let px = |n: f32| (n * self.scale).round() as i32;
         // 系统关了动画就不闪
         let calm = !self.fx_ok();
+        // 图片：(位图, 淡入到几分, 还在加载)
+        let load = |id: &str, f: &Option<store::File>, n: f32| -> (Option<_>, f32, bool) {
+            let Some(f) = f else { return (None, 1.0, false) };
+            let b = if s.pics.contains(&f.sha) { self.icons.pic(&store::pic(f).to_string_lossy(), px(n)) } else if !store::want(&s, self.ctl.0 as isize, id, f, src, self.cfg.val(store::PAGE, "url").unwrap_or("")) { return (None, 1.0, false) } else { None };
+            let mut seen = self.seen.borrow_mut();
+            if b.is_none() { seen.remove(&f.sha); return (None, 0.0, true); }
+            let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
+            (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
+        };
+        // 按钮：(文字, 是否显眼, 动作)
+        let deed = |e: &store::Entry| match e.have {
+            _ if s.busy.as_deref() == Some(e.id.as_str()) => (t!("set.store.busy"), false, Act::None),
+            Have::No => (t!("set.store.get"), true, Act::StoreGet(e.id.clone())),
+            Have::Differs => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
+            Have::Same if self.plugins.list.iter().any(|x| x.id == e.id && x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
+            Have::Same => (t!("set.enable"), false, Act::Plug(e.id.clone())),
+        };
+        if let Some(e) = top {
+            // 左边预览图，右边名称、说明和按钮
+            let c = R::new(r.cx + 18.0, r.y, r.w - 36.0, 164.0);
+            let iw = (c.w * 0.5).min(c.h * 2.0);
+            r.y += c.h + 12.0;
+            if c.y <= r.bot && c.y + c.h >= r.top {
+                let (shot_b, shot_k, m1) = load(&e.id, &e.preview, c.h * 2.0);
+                let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 40.0);
+                if (m1 || m2) && !calm { self.shimmer.set(true); }
+                let wave = ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0);
+                let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
+                plate(g, c, 14.0);
+                let shot = R::new(c.x, c.y, iw, c.h);
+                if shot_k < 1.0 { hold(shot, 14.0, m1); }
+                match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k), None if !m1 => { g.fill(shot, 14.0, g.track()); g.glyph(0xE8B9, shot, 28.0, g.fg2()); } _ => {} }
+                g.stroke(c.inset(0.75), 13.5, C { a: 0.55, ..g.accent }, 1.5);
+                let (x, w) = (shot.x + shot.w + 16.0, c.w - iw - 32.0);
+                let tag = t!("set.store.top");
+                let q = R::new(x, c.y + 14.0, g.width(tag, 10.5, true) + 16.0, 19.0);
+                g.fill(q, 9.5, C { a: 0.18, ..g.accent });
+                g.text(tag, q, 10.5, true, Al::C, g.accent);
+                let q = R::new(x, c.y + 42.0, 40.0, 40.0);
+                if icon_b.is_none() && m2 { hold(q, 9.0, true); }
+                match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 9.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 17.0, true, Al::C, g.fg2()); } }
+                g.text(&e.name, R::new(x + 50.0, q.y, w - 50.0, 22.0), 16.0, true, Al::L, g.fg());
+                g.text(if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }, R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), 11.0, false, Al::L, g.fg2());
+                for (n, l) in crate::panel::wrap(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
+                let (t, main, act) = deed(e);
+                let bt = R::new(x, c.y + c.h - 40.0, w.min(110.0), 28.0);
+                if main {
+                    g.fill(bt, 14.0, g.accent);
+                    if r.over(bt) { g.fill(bt, 14.0, rgba(0xFFFFFF, 0.14)); }
+                    g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+                    r.hit(bt, act);
+                } else { r.btn(bt, t, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act); }
+            }
+        }
         for (i, e) in found.iter().enumerate() {
             let c = R::new(r.cx + 18.0 + (i % cols) as f32 * (cw + 12.0), r.y + (i / cols) as f32 * (ch + 12.0), cw, ch);
             // 懒加载：只取看得见的和紧挨着的一排，其余的滚动到了再说
             if c.y > r.bot + ch || c.y + c.h < r.top - ch { continue; }
-            let load = |f: &Option<store::File>, n: f32| -> (Option<_>, f32, bool) {
-                let Some(f) = f else { return (None, 1.0, false) };
-                let b = if s.pics.contains(&f.sha) { self.icons.pic(&store::pic(f).to_string_lossy(), px(n)) } else if !store::want(&s, self.ctl.0 as isize, &e.id, f, src, self.cfg.val(store::PAGE, "url").unwrap_or("")) { return (None, 1.0, false) } else { None };
-                let mut seen = self.seen.borrow_mut();
-                if b.is_none() { seen.remove(&f.sha); return (None, 0.0, true); }
-                let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
-                (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
-            };
-            let (shot_b, shot_k, m1) = load(&e.preview, cw);
-            let (icon_b, icon_k, m2) = load(&e.icon, 34.0);
+            let (shot_b, shot_k, m1) = load(&e.id, &e.preview, cw);
+            let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 34.0);
             if c.y > r.bot || c.y + c.h < r.top { continue; }
             if (m1 || m2) && !calm { self.shimmer.set(true); }
-            let on = self.plugins.list.iter().any(|x| x.id == e.id && x.on);
-            let busy = s.busy.as_deref() == Some(e.id.as_str());
-            let (t, main, act) = match e.have {
-                _ if busy => (t!("set.store.busy"), false, Act::None),
-                Have::No => (t!("set.store.get"), true, Act::StoreGet(e.id.clone())),
-                Have::Differs => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
-                Have::Same if on => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
-                Have::Same => (t!("set.enable"), false, Act::Plug(e.id.clone())),
-            };
+            let (t, main, act) = deed(e);
             plate(g, c, 12.0);
             let shot = R::new(c.x, c.y, c.w, ph);
             // 流光从左上往右下依次扫过
@@ -1521,7 +1604,7 @@ impl App {
                 if r.over(bt) { g.fill(bt, 13.0, rgba(0xFFFFFF, 0.14)); }
                 g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
                 r.hit(bt, act);
-            } else { r.btn(bt, t, if busy { g.fg2() } else { g.fg() }, act); }
+            } else { r.btn(bt, t, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act); }
             for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, 2).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
         }
         r.y += found.len().div_ceil(cols) as f32 * (ch + 12.0);
@@ -1768,6 +1851,14 @@ impl App {
             Act::PlugShift(id, d) => {
                 let row = self.plugins.row(&id);
                 self.cfg.plug_shift(&id, d, &row);
+            }
+            Act::IsleAllow(id) => { let on = self.cfg.val(&id, plugin::ISLE_ON) != Some("0"); self.cfg.put(&id, plugin::ISLE_ON, if on { "0" } else { "1" }.into()); }
+            Act::IsleShift(id, d) => {
+                let mut v: Vec<String> = self.plugins.isle_line().into_iter().map(String::from).collect();
+                let Some(a) = v.iter().position(|x| *x == id) else { return };
+                let Some(b) = a.checked_add_signed(d as isize).filter(|b| *b < v.len()) else { return };
+                v.swap(a, b);
+                self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
                 let mut all: Vec<String> = self.plugins.list.iter().map(|p| p.id.clone()).collect();

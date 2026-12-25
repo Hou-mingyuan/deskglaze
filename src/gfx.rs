@@ -234,6 +234,8 @@ impl Gfx {
     /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
     pub fn image_wide(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_in(b, r, rad, 1.0) }
     pub fn image_in(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w; self.image_part(b, R::new(r.x, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
+    /// 2:1 的图片铺满 r，多出来的裁掉
+    pub fn image_fill(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w.max(r.h * 2.0); self.image_part(b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
     /// 加载占位：底色上一道流光，t 为 0..1
     pub fn shine(&self, r: R, rad: f32, t: f32) {
         self.fill(r, rad, self.track());

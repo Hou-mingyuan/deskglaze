@@ -28,8 +28,8 @@ pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** KINDS 的序号 */ pub kind: usize, pub run: bool, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
 #[derive(Default)]
-pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值），刷新或换源后再试 */ fail: Vec<String>, pub busy: Option<String>, tag: String, when: Option<Instant> }
-pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), when: None });
+pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值），刷新或换源后再试 */ fail: Vec<String>, pub busy: Option<String>, tag: String, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
+pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), top: String::new(), when: None });
 
 fn old_dir() -> PathBuf { crate::config::dir().join("plugins-old") }
 fn pic_dir() -> PathBuf { crate::config::dir().join("store-cache") }
@@ -47,10 +47,10 @@ impl Entry {
     }
 }
 
-struct Index { tag: String, time: u64, list: Vec<Entry> }
+struct Index { tag: String, time: u64, top: String, list: Vec<Entry> }
 fn parse(s: &str) -> Option<Index> { parse_in(crate::lang::code(), s) }
 fn parse_in(code: &str, s: &str) -> Option<Index> {
-    let (mut tag, mut time, mut v) = (String::new(), 0, Vec::<Entry>::new());
+    let (mut tag, mut time, mut top, mut v) = (String::new(), 0, String::new(), Vec::<Entry>::new());
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
@@ -63,6 +63,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
         match (k, v.last_mut()) {
             ("ref", None) => tag = x.into(),
             ("time", None) => time = x.parse().ok()?,
+            ("top", None) => top = x.into(),
             ("author", Some(e)) => e.by = x.chars().take(24).collect(),
             ("name", Some(e)) => e.name = x.chars().take(24).collect(),
             ("desc", Some(e)) => e.desc = x.into(),
@@ -88,7 +89,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
         }
     }
     let ok = |e: &Entry| (1..=20).contains(&e.files.len()) && e.files.iter().any(|f| f.name == "plugin.ini");
-    (plain(&tag) && v.iter().all(ok)).then_some(Index { tag, time, list: v })
+    (plain(&tag) && v.iter().all(ok)).then_some(Index { tag, time, top, list: v })
 }
 
 pub fn sha(b: &[u8]) -> String {
@@ -223,7 +224,7 @@ fn tidy(list: &[Entry]) {
 const INDEX: &str = "index.txt";
 fn show(x: &Index) {
     let mut s = SHOP.lock().unwrap();
-    (s.tag, s.list) = (x.tag.clone(), x.list.clone());
+    (s.tag, s.top, s.list) = (x.tag.clone(), x.top.clone(), x.list.clone());
     for e in &mut s.list { e.have = check(e); }
 }
 /// 最新的清单 (内容, 是否可能过时)。都来自 GitHub 或 jsDelivr
@@ -330,6 +331,12 @@ mod tests {
         let ids = |p, f: &str| x.iter().filter(|e| e.fits(p, f)).map(|e| e.id.as_str()).collect::<Vec<_>>();
         assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(7, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
         assert_eq!((ids(0, " TODO 记事 "), ids(0, "效率"), ids(0, "待办 没有")), (vec!["todo"], vec!["todo"], vec![]));
+    }
+    #[test]
+    fn top() {
+        let p = |s: &str| parse(&format!("ref=v\n{s}[a]\nname=甲\ntop=a\nfile=plugin.ini|{}|5\n", "a".repeat(64))).map(|x| x.top);
+        // 只认清单开头那一行：插件自己写的不算
+        assert_eq!((p("top=a\n"), p("")), (Some("a".into()), Some(String::new())));
     }
     #[test]
     fn hostile() {

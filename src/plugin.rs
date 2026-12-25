@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const OUT: usize = 64 * 1024;
 const MENU: usize = 30;
 /// 提供给脚本的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}
-const API: &str = "2";
+const API: &str = "3";
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 每个插件十分钟内最多弹几条提醒
@@ -31,6 +31,28 @@ pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub o
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place { #[default] Bar, Dock, Island }
+
+/// 官方的灵动岛插件：岛的外观和内置功能只听它的，没启用它就没有岛
+pub const ISLE: &str = "island";
+/// 「允许显示在灵动岛」和「活动的先后」存成这两个键；带冒号，不会和插件自己声明的设置重名
+pub const ISLE_ON: &str = ":isle";
+pub const ISLE_ORDER: &str = ":order";
+/// 先后里代表正在播放的音乐
+pub const ISLE_MUSIC: &str = ":music";
+/// 活动有多要紧：只当小圆点、可以占住胶囊、出现时短暂弹出
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Level { Passive, #[default] Active, Urgent }
+/// 灵动岛上的一个活动，变量已经算好
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Show { pub line: Line, pub sub: String, pub level: Level }
+/// 没有文字就是不上岛
+fn show(e: &El, icon: u32, mut f: impl FnMut(&str) -> String) -> Option<Show> {
+    let mut f = |s: &str| f(s).chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string();
+    let value = f(&e.value).trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
+    let line = Line { text: f(&e.text), icon: if e.icon != 0 { e.icon } else { icon }, color: e.color, value, ..Default::default() };
+    let sub = f(&e.sub);
+    (!line.text.is_empty()).then_some(Show { line, sub, level: e.level })
+}
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
 #[derive(Clone, Debug, PartialEq)]
@@ -147,16 +169,17 @@ fn may_say(v: &mut Vec<Instant>, now: Instant) -> bool {
     ok
 }
 
-/// 输出 → (顶栏内容, 菜单, 面板, 提醒, 下次唤醒)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板，
-/// 其中 notify、wake 两种行不显示，写了多行时以最后一行为准
-fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64) {
+/// 输出 → (顶栏内容, 菜单, 面板, 提醒, 下次唤醒, 灵动岛)。第一个「---」之前的首个非空行显示在顶栏，之后是菜单；「===」之后是面板，
+/// 其中 notify、wake、island 三种行不在面板里显示，写了多行时以最后一行为准
+fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64, Option<El>) {
     let mut it = s.lines();
     let head: Vec<&str> = it.by_ref().take_while(|l| l.trim() != "===").collect();
-    let (mut say, mut wake, mut rest) = (None, 0, vec![]);
+    let (mut say, mut wake, mut isle, mut rest) = (None, 0, None, vec![]);
     for l in it {
         match l.trim().split_once(char::is_whitespace) {
             Some(("notify", t)) => say = crate::panel::el(&format!("title {t}")).filter(|e| !e.text.is_empty()),
             Some(("wake", t)) => wake = t.trim().parse().unwrap_or(0),
+            Some(("island", t)) => isle = crate::panel::isle(t),
             _ => rest.push(l),
         }
     }
@@ -167,7 +190,7 @@ fn parse_out(s: &str) -> (Line, Vec<Line>, Vec<El>, Option<El>, u64) {
         else if l.sep { below = true; }
         else if bar.is_none() && (!l.text.is_empty() || l.icon != 0) { bar = Some(l); }
     }
-    (bar.unwrap_or_default(), menu, ui, say, wake)
+    (bar.unwrap_or_default(), menu, ui, say, wake, isle)
 }
 
 #[derive(Clone, Default)]
@@ -220,6 +243,16 @@ pub struct Plugin {
     raw_ui: Vec<El>,
     /// 顶栏文字里的倒计时到什么时候
     until: u64,
+    /// 清单里写了 island=：除了原来的位置，还能上灵动岛；主人有没有允许
+    pub isle_on: bool,
+    pub isle_ok: bool,
+    /// 清单里写的、含 {left:…} 的、算好的活动，以及倒计时到什么时候
+    isle_t: Option<El>,
+    raw_isle: Option<El>,
+    isle: Option<Show>,
+    isle_until: u64,
+    /// 上次弹出过的内容，一直不变就不再弹
+    popped: String,
     /// 脚本要求的下次运行时刻（Unix 秒），0 没有；上次因此运行的时间；这次是不是因此运行的
     wake: u64,
     woke: Option<Instant>,
@@ -270,6 +303,8 @@ impl Plugin {
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
+                // 1 是由脚本决定，其他是活动的内容
+                "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
@@ -281,6 +316,7 @@ impl Plugin {
                 _ => {}
             }
         }
+        p.isle_ok = !sets.iter().any(|s| s.0 == id && s.1 == ISLE_ON && s.2 == "0");
         // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
         if lines().any(|l| l.1.contains("{down}") || l.1.contains("{up}")) && !p.fields.iter().any(|f| f.key == NIC) {
             p.nic = Some(sets.iter().find(|s| s.0 == id && s.1 == NIC).map(|s| s.2.clone()).unwrap_or_default());
@@ -293,8 +329,18 @@ impl Plugin {
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
     pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
     /// 有没有可以调整的设置
-    pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() }
+    pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
+    /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
+    pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
+    /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
+    pub fn on_isle(&self) -> Option<Level> {
+        if !self.on || !self.joins() || !self.isle_ok { return None; }
+        self.isle.as_ref().map(|i| i.level).or((self.place == Place::Island && self.visible()).then_some(Level::Passive))
+    }
+    /// 岛上显示的内容；官方的灵动岛就是正在播放的那一行
+    pub fn isle_bar(&self) -> &Line { self.isle.as_ref().map_or(&self.bar, |i| &i.line) }
+    pub fn isle_sub(&self) -> &str { self.isle.as_ref().map(|i| i.sub.as_str()).filter(|s| !s.is_empty()).unwrap_or(if self.sub.is_empty() { &self.name } else { &self.sub }) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();
         self.menu.iter().chain(&self.base).map(|l| Line { open: l.open.replace("{dir}", &d), args: l.args.replace("{dir}", &d), ..l.clone() }).collect()
@@ -313,6 +359,16 @@ impl Plugin {
         self.bar.text = t;
         changed
     }
+    /// 重算灵动岛活动里的剩余时间，返回是否变了
+    fn count_isle(&mut self, now: u64) -> bool {
+        let Some(e) = &self.raw_isle else { return false };
+        let (now, mut end) = (now / 1000, 0);
+        let v = show(e, self.icon, |s| { let (t, x) = left(s, now); end = end.max(x); t });
+        self.isle_until = end;
+        let changed = v != self.isle;
+        self.isle = v;
+        changed
+    }
     /// 重算脚本面板里的剩余时间，返回是否还有没到期的
     fn count_ui(&mut self, now: u64) -> bool {
         if self.raw_ui.is_empty() { return false; }
@@ -321,6 +377,8 @@ impl Plugin {
         self.ui = self.raw_ui.iter().map(|e| El { text: f(&e.text), right: f(&e.right), sub: f(&e.sub), value: f(&e.value), ..e.clone() }).collect();
         end > now
     }
+    /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
+    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
@@ -336,14 +394,16 @@ impl Plugin {
         self.fails += 1;
         self.err = e;
         // 连续失败三次就停下，避免坏插件反复消耗资源；约好的那次没跑成，隔几秒再试
-        if self.fails >= 3 { (self.next, self.wake) = (None, 0); self.err = t!("plugin.err.paused", self.err); } else if waking { self.wake = 1; }
+        if self.fails >= 3 { (self.next, self.wake, self.isle, self.raw_isle) = (None, 0, None, None); self.err = t!("plugin.err.paused", self.err); } else if waking { self.wake = 1; }
         if !self.visible() { self.raw.clear(); self.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
     }
     fn reset(&mut self) {
         self.ui.clear();
         self.raw_ui.clear();
         self.raw.clear();
-        (self.until, self.wake) = (0, 0);
+        (self.until, self.wake, self.isle_until) = (0, 0, 0);
+        (self.isle, self.raw_isle) = (None, None);
+        self.popped.clear();
         self.acts.clear();
         self.ran = None;
         self.bar = Line::default();
@@ -593,9 +653,19 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note> }
+pub struct Host { pub list: Vec<Plugin>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String> }
 
 impl Host {
+    /// 启用着的官方灵动岛
+    pub fn isle(&self) -> Option<&Plugin> { self.list.iter().find(|p| p.on && p.id == ISLE && p.place == Place::Island) }
+    /// 岛上活动的先后，音乐是 ISLE_MUSIC。没排过的按标识接在后面，音乐默认最前
+    pub fn isle_line(&self) -> Vec<&str> {
+        let all: Vec<&str> = std::iter::once(ISLE_MUSIC).chain(self.list.iter().filter(|p| p.joins()).map(|p| p.id.as_str())).collect();
+        let own = self.sets.iter().find(|s| s.0 == ISLE && s.1 == ISLE_ORDER).map_or("", |s| s.2.as_str());
+        let mut v: Vec<&str> = vec![];
+        for x in own.split(',').filter(|x| all.contains(x)).chain(all.iter().copied()) { if !v.contains(&x) { v.push(x); } }
+        v
+    }
     /// 扫描插件目录。清单没变的保留运行状态；force 时全部重新运行
     pub fn load(&mut self, c: &crate::config::Config, force: bool) {
         self.sets = c.sets.clone();
@@ -682,8 +752,9 @@ impl Host {
         // 相近的到期时间合并处理，减少唤醒
         let (due, now) = (Instant::now() + Duration::from_millis(250), unix());
         let mut changed = [false; 3];
-        // 顶栏没放「插件」模块时，顶栏类插件不运行
-        for p in self.list.iter_mut().filter(|p| p.on && (bar || p.place != Place::Bar)) {
+        let isle = self.isle().is_some();
+        // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常
+        for p in self.list.iter_mut().filter(|p| p.on && p.wanted(bar, isle)) {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
             let timed = p.next.is_some_and(|t| t <= due);
@@ -719,6 +790,8 @@ impl Host {
                     }
                 }
                 if b != p.bar || sub != p.sub { (p.bar, p.sub) = (b, sub); changed[p.place as usize] = true; }
+                let live = p.isle_t.as_ref().and_then(|e| show(e, p.icon, |t| self.s.expand(t, nic)));
+                if live != p.isle { p.isle = live; changed[2] = true; }
             } else {
                 (p.busy, p.waking) = (true, wake);
                 if wake { (p.wake, p.woke) = (0, Some(Instant::now())); }
@@ -728,21 +801,25 @@ impl Host {
         changed
     }
     /// 有没有插件在显示倒计时
-    pub fn counting(&self) -> bool { self.list.iter().any(|p| p.on && !p.raw.is_empty()) }
+    pub fn counting(&self) -> bool { self.list.iter().any(|p| p.on && (!p.raw.is_empty() || p.raw_isle.is_some())) }
     /// 更新看得见的倒计时；seen 和返回值都是 [顶栏, Dock, 灵动岛]
     pub fn count(&mut self, seen: [bool; 3]) -> [bool; 3] {
         let (now, mut changed) = (unix(), [false; 3]);
-        for p in self.list.iter_mut().filter(|p| p.on && seen[p.place as usize]) { changed[p.place as usize] |= p.count(now); }
+        for p in self.list.iter_mut().filter(|p| p.on) {
+            if seen[p.place as usize] { changed[p.place as usize] |= p.count(now); }
+            if seen[2] && p.isle_ok { changed[2] |= p.count_isle(now); }
+        }
         changed
     }
     /// 距离下次到期的毫秒数：定时运行、脚本约的时间、看得见的倒计时走下一秒
     pub fn wait(&self, bar: bool, seen: [bool; 3]) -> Option<u32> {
-        let now = unix();
-        self.list.iter().filter(|p| p.on && (bar || p.place != Place::Bar)).flat_map(|p| [
+        let (now, isle) = (unix(), self.isle().is_some());
+        self.list.iter().filter(|p| p.on && p.wanted(bar, isle)).flat_map(|p| [
             p.next.map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64),
             // 运行完会重新安排
             p.due(now).filter(|_| !p.busy),
             (seen[p.place as usize] && p.until > now / 1000).then(|| to_second(now)),
+            (seen[2] && p.isle_ok && p.isle_until > now / 1000).then(|| to_second(now)),
         ]).flatten().min().map(|t| t.clamp(20, 86_400_000) as u32)
     }
     /// 取一条等着弹的提醒；停用了的插件的作废
@@ -754,6 +831,7 @@ impl Host {
     pub fn hush(&mut self) { self.says.clear(); }
     pub fn drain(&mut self, ui: HWND) -> bool {
         let mut changed = false;
+        let isle = self.isle().is_some();
         for (id, r) in DONE.lock().unwrap().drain(..) {
             let Some(p) = self.list.iter_mut().find(|p| p.id == id) else { continue };
             (p.busy, p.acting) = (false, false);
@@ -762,7 +840,7 @@ impl Host {
             changed = true;
             match r {
                 Ok(s) => {
-                    let (mut b, m, u, say, wake) = parse_out(&s);
+                    let (mut b, m, u, say, wake, live) = parse_out(&s);
                     let has = |t: &str| t.contains("{left:");
                     p.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| has(t))) { u.clone() } else { vec![] };
                     p.raw = if has(&b.text) { b.text.clone() } else { String::new() };
@@ -773,6 +851,16 @@ impl Host {
                     let now = unix();
                     p.count(now);
                     p.count_ui(now);
+                    // 没写 island 就是下岛
+                    let live = live.filter(|_| p.joins());
+                    (p.isle, p.isle_until) = (live.as_ref().and_then(|e| show(e, p.icon, |t| t.into())), 0);
+                    p.raw_isle = live.clone().filter(|e| [&e.text, &e.sub, &e.value].iter().any(|t| has(t)));
+                    p.count_isle(now);
+                    // 要紧的弹一下：内容没变不重复，和 notify 合在一起限次数
+                    match live.filter(|e| e.level == Level::Urgent) {
+                        Some(e) => if isle && p.isle_ok && p.isle.is_some() && e.text != p.popped && may_say(&mut p.said, Instant::now()) { p.popped = e.text; self.pops.push(p.id.clone()); },
+                        None => p.popped.clear(),
+                    }
                     p.err.clear();
                     if let Some(e) = say.filter(|_| may_say(&mut p.said, Instant::now())) {
                         p.say_icon = if e.icon != 0 { e.icon } else { p.icon };
@@ -841,12 +929,12 @@ mod tests {
     }
     #[test]
     fn extras() {
-        let (b, _, u, say, wake) = parse_out("notify 顶栏\n===\nnotify 甲\ntext a\nwake 5\nnotify 专注 | 完成 | sub=\"休息 5 分钟\" icon=E916\nwake 1766650000\n");
+        let (b, _, u, say, wake, _) = parse_out("notify 顶栏\n===\nnotify 甲\ntext a\nwake 5\nnotify 专注 | 完成 | sub=\"休息 5 分钟\" icon=E916\nwake 1766650000\n");
         assert_eq!((b.text.as_str(), u.len(), wake), ("notify 顶栏", 1, 1766650000));
         let e = say.unwrap();
         assert_eq!((e.text.as_str(), e.sub.as_str(), e.icon), ("专注 | 完成", "休息 5 分钟", 0xE916));
         // 写错的不算；元素再多也不会漏掉后面的
-        let (.., say, wake) = parse_out("a\n===\nnotify \nwake 明天\nwake");
+        let (.., say, wake, _) = parse_out("a\n===\nnotify \nwake 明天\nwake");
         assert!(say.is_none() && wake == 0);
         assert_eq!(parse_out(&format!("a\n===\n{}wake 7", "text a\n".repeat(300))).4, 7);
     }
@@ -905,6 +993,61 @@ mod tests {
         assert_eq!(h.wait(true, all), Some(86_400_000));
         h.sync(&[], false);
         assert!(h.say().is_none() && h.wait(true, all).is_none());
+        // 灵动岛：没写 island 就下岛；倒计时只在岛看得见时走
+        let mut h = Host::default();
+        h.list.push(Plugin { on: true, ..Plugin::parse("wakes", "C:\\p".into(), "name=甲\nrun=no-such-program-x\nicon=E916\nisland=1".into(), &[]) });
+        h.list.push(Plugin { on: true, ..Plugin::parse(ISLE, "C:\\p".into(), "place=island\ntext={title}".into(), &[]) });
+        let end = unix() / 1000 + 100;
+        feed(&mut h, &format!("a\n===\nisland 专注 {{left:{end}}} | value={{left:{end}:200}} sub=第一个"));
+        let p = &h.list[0];
+        assert!(p.isle_bar().text.starts_with("专注 01:") && p.isle_bar().icon == 0xE916 && p.isle_bar().value.is_some_and(|v| v == 49 || v == 50) && p.isle_sub() == "第一个");
+        assert_eq!((p.on_isle(), p.bar.text.as_str()), (Some(Level::Active), "a"));
+        assert!(h.counting() && h.wait(true, all).unwrap() <= 1005 && h.wait(true, none).is_none() && h.pops.is_empty());
+        // 顶栏没有「插件」模块也照常
+        assert!(h.wait(false, all).is_some());
+        feed(&mut h, "a\n===\ntext b");
+        assert_eq!((h.list[0].on_isle(), h.counting()), (None, false));
+        // 要紧的弹一下，内容不变不重复；离开后再来可以再弹，但次数有限
+        for (s, n) in [("甲", 1), ("甲", 1), ("乙", 2)] { feed(&mut h, &format!("a\n===\nisland {s} | level=urgent")); assert_eq!(h.pops.len(), n); }
+        feed(&mut h, "a");
+        feed(&mut h, "a\n===\nisland 乙 | level=urgent");
+        assert_eq!(h.pops.len(), 3);
+        for i in 0..9 { feed(&mut h, &format!("a\n===\nisland {i} | level=urgent")); }
+        assert_eq!(h.pops.len(), SAYS);
+        // 主人不让它上岛
+        feed(&mut h, &format!("a\n===\nisland {{left:{end}}}"));
+        h.list[0].isle_ok = false;
+        assert!(h.list[0].on_isle().is_none() && h.wait(true, all).is_none());
+    }
+    #[test]
+    fn isles() {
+        let e = parse_out("a\n===\nisland 甲 | 乙 | level=passive value=140 color=#30D158\nrow x").5.unwrap();
+        let s = show(&e, 0xE916, |t| t.into()).unwrap();
+        assert_eq!((s.line.text.as_str(), s.line.value, s.line.color, s.line.icon, s.level), ("甲 | 乙", Some(100), Some(0x30D158), 0xE916, Level::Passive));
+        // 只写名字、文字是空的都不算；面板里没有这个元素，别的元素也不认 level
+        assert!(parse_out("a\n===\nisland").5.is_none() && show(&parse_out("a\n===\nisland  | icon=E916").5.unwrap(), 0, |t| t.into()).is_none());
+        assert!(crate::panel::el("island 甲").is_none() && crate::panel::el("row 甲 | level=active").unwrap().text.contains("level"));
+        // 不用脚本也行：内容直接写在清单里
+        let p = |id: &str, src: &str, sets: &[(String, String, String)]| Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), sets) };
+        let mut h = Host { list: vec![p("a", "text=x\nisland={self} MB | level=passive\nplace=dock", &[])], ..Default::default() };
+        h.list[0].next = Some(Instant::now());
+        assert!(h.tick(HWND::default(), false, false)[2] && h.list[0].isle_bar().text.ends_with(" MB") && h.list[0].on_isle() == Some(Level::Passive));
+        // 老写法只当小圆点；官方的灵动岛自己不算
+        let old = Plugin { bar: line("甲"), ..p("b", "place=island\ntext=甲", &[]) };
+        assert_eq!((old.on_isle(), old.isle_sub()), (Some(Level::Passive), "b"));
+        assert!(!p("b", "island=1", &[("b".into(), ISLE_ON.into(), "0".into())]).isle_ok && !p("c", "island=0", &[]).joins() && !p(ISLE, "place=island", &[]).joins());
+    }
+    /// 岛的外观和功能只听官方的，别的插件写了也没用
+    #[test]
+    fn isle_host() {
+        let p = |id: &str, src: &str| Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) };
+        let mut h = Host { list: vec![p("a", "place=island\nflash_hist=1\nopt_shape=1"), p("b", "island=1"), p("c", "text=x")], ..Default::default() };
+        assert!(h.isle().is_none());
+        h.list.push(p(ISLE, "place=island\nflash_hist=0"));
+        assert!(h.isle().is_some_and(|p| !p.feats.iter().any(|f| f == "hist") && p.opts.is_empty()));
+        assert_eq!(h.isle_line(), [ISLE_MUSIC, "a", "b"]);
+        h.sets = vec![(ISLE.into(), ISLE_ORDER.into(), "b,没有,:music,b".into())];
+        assert_eq!(h.isle_line(), ["b", ISLE_MUSIC, "a"]);
     }
     #[test]
     fn manifest() {

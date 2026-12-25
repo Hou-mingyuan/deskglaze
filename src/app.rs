@@ -556,10 +556,12 @@ impl App {
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
-        if i || c[2] { self.island_update(); }
+        // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
+        let page = self.isle_plug().and_then(|id| self.plugins.view(&id));
+        if i || c[2] || page.is_some() { self.island_update(); }
         if b || c[0] { self.draw_bars(); }
         if d || c[1] { self.dirty_docks(); }
-        match self.plugins.wait(bar, seen) { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+        match self.plugins.wait(bar, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
     }
 
     /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
@@ -1484,6 +1486,7 @@ impl App {
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); });
                     self.draw_bars();
                     self.island_update();
+                    self.isle_pops();
                     self.dirty_docks();
                     self.draw_prefs();
                     self.plug_tick();
