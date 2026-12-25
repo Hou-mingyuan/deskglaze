@@ -22,6 +22,7 @@ mod migrate;
 mod monitor;
 mod panel;
 mod notify;
+mod pinyin;
 mod plugin;
 mod popup;
 mod settings;

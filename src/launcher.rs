@@ -29,17 +29,21 @@ pub struct Item {
     pub kind: u8,
     /// 名称的拼音首字母（英文、数字原样小写）
     pub py: String,
+    /// 每个汉字的全拼，见 pinyin::read
+    pub full: String,
 }
 
 impl Item {
     /// id 是 AppsFolder 里的标识，path / args 是快捷方式指向的目标
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
-        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name) }
+        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name) }
     }
-    pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}", self.tier, self.kind, self.py)] }
+    pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}|{}", self.tier, self.kind, self.py, self.full)] }
     pub fn unpack(name: String, target: String, s: &str) -> Item {
         let d = |i: usize| s.as_bytes().get(i).map(|b| b.wrapping_sub(b'0')).filter(|b| *b < 10).unwrap_or(0);
-        Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: s.get(2..).unwrap_or("").into() }
+        // 旧版缓存里没有全拼
+        let (py, full) = s.get(2..).map(|s| s.split_once('|').unwrap_or((s, ""))).unwrap_or_default();
+        Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: py.into(), full: full.into() }
     }
     fn letter(&self) -> char { self.py.chars().next().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()).unwrap_or('#') }
 }
@@ -182,10 +186,11 @@ pub fn record(target: &str) {
 
 // ---------- 分组 ----------
 
-/// 搜索：名称或拼音首字母，开头匹配的排前面
+/// 搜索：名称、全拼、拼音首字母。正好是整个名称的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
     let n = i.name.to_lowercase();
-    if n.starts_with(q) { Some(0) } else if i.py.starts_with(q) { Some(1) } else if n.contains(q) { Some(2) } else if q.len() > 1 && i.py.contains(q) { Some(3) } else { None }
+    let p = crate::pinyin::hit(&i.name, &i.full, q);
+    if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) } else { None }
 }
 
 /// 要显示的内容：(标题, 应用下标)；标题为空则不画
@@ -403,7 +408,7 @@ impl App {
         let mut q = &p.query[..];
         while g.width(q, f, false) > s.w - lead - 40.0 { let mut c = q.chars(); c.next(); q = c.as_str(); }
         let cx = s.x + lead + if q.is_empty() { 0.0 } else { g.width(q, f, false) + 1.0 };
-        if q.is_empty() { g.text("搜索应用，可用拼音首字母", R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
+        if q.is_empty() { g.text("搜索应用，支持拼音", R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
         else {
             g.text(q, R::new(s.x + lead, s.y, s.w - lead - 30.0, s.h), f, false, Al::L, g.fg());
             let b = R::new(s.x + s.w - 30.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
@@ -762,6 +767,10 @@ mod tests {
         assert_eq!(s(&c, "", 2), [("C".into(), vec![0]), ("W".into(), vec![2, 4])]);
         assert_eq!(s(&c, "wx", 1)[0].1, [2]);
         assert_eq!(s(&c, "w", 1)[0].1, [4, 2]);
+        assert_eq!((s(&c, "weixin", 1), s(&c, "微信", 1)), (s(&c, "wx", 1), s(&c, "wx", 1)));
+        // 旧版缓存没有全拼，首字母仍能用
+        let old = Item::unpack("微信".into(), "x".into(), "01wx");
+        assert_eq!((rank(&old, "wx"), rank(&old, "weixin")), (Some(2), None));
         // 管理工具能搜到，卸载程序搜不到
         assert_eq!(s(&c, "服务", 1)[0].1, [1]);
         assert!(s(&c, "卸载", 1).is_empty());
