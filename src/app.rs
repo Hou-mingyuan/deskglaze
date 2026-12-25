@@ -717,7 +717,10 @@ impl App {
         if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
         if self.cfg.bar && self.cfg.bar_autohide { self.timer(T_TUCK, 200); } else {
             self.untimer(T_TUCK);
+            let was = self.bar.tucked;
             self.each(|a| if std::mem::take(&mut a.bar.tucked) { a.draw_bar(); });
+            // 顶栏重新显示时会跑到最上面，把灵动岛放回它上面，否则岛收不到鼠标
+            if was { self.eq = None; self.isle_top(); }
         }
     }
     /// 自动隐藏顶栏：这块屏上有窗口最大化时收起，都还原、最小化或关闭后显示。
