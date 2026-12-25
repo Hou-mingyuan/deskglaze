@@ -1192,6 +1192,7 @@ impl App {
             NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
+            NOTE_WIFI => self.wifi_tick(),
             NOTE_PICS => self.draw_prefs(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件

@@ -32,7 +32,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, Bright, Wifi, Bt, Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), Shift(u8, i32),
     Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
@@ -55,10 +55,10 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, /** 插件自己的面板 */ Panel(String) }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String) }
 impl Kind {
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11 }
     }
 }
 
@@ -92,7 +92,7 @@ pub struct Popup {
     from: isize,
 }
 impl Drop for Popup {
-    fn drop(&mut self) { for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
+    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); } for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
@@ -577,6 +577,7 @@ impl App {
             Kind::Control => self.control(g, p, hits),
             Kind::Clock => self.clock(g, p, hits),
             Kind::Monitor => self.monitor(g, p, hits),
+            Kind::Wifi => self.wifi(g, p, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Notes => self.notes(g, p, hits),
             Kind::Apps => self.apps(g, p, hits),
@@ -680,13 +681,19 @@ impl App {
                         "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     };
+                    // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者
+                    let more = match id { "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(l("ms-settings:bluetooth")), _ => None };
+                    let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
+                    let at = more.is_some() && dot.has(mx, my);
                     g.fill(r, g.soft(14.0), g.card());
-                    if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
+                    if r.has(mx, my) && !at { g.fill(r, g.soft(14.0), g.hover()); }
+                    if at { g.circle(r.x + 26.0, r.y + 26.0, 18.5, g.hover()); }
+                    if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 18.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
                     g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
                     g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
                     g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
                     g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
-                    hits.push((r, a));
+                    match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
                 }
                 2 => {
                     let bw = (cw - 32.0) / 5.0;
@@ -977,6 +984,9 @@ impl App {
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.scroll = 0.0; self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
+            (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
+            (VK_BACK, Kind::Wifi) => { p.query.pop(); self.draw_pop(); }
+            (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
             (VK_ESCAPE, _) => self.close_pop(),
             (VK_BACK, Kind::Apps) => { p.query.pop(); p.scroll = 0.0; self.draw_pop(); }
             (VK_RETURN, Kind::Apps) => { let q = p.query.clone(); if let Some(t) = self.apps_first(&q) { self.run(Act::App(t)); } }
@@ -1001,6 +1011,7 @@ impl App {
             return;
         }
         if (c < 32 && c != 22) || c == 127 { return; }
+        if matches!(self.pop, Some(Popup { kind: Kind::Wifi, .. })) { return self.wifi_type(c); }
         let typing = self.panel_input().is_some();
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) || typing {
@@ -1029,6 +1040,7 @@ impl App {
                 if let Some(c) = cur { self.bg(move || sys::set_radio(wifi, !c)); }
                 return;
             }
+            Act::Wlan(d) => { let d = d.clone(); return self.wifi_do(&d); }
             Act::Dark => { sys::set_dark(!sys::dark()); return; }
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }

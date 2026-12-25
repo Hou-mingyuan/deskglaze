@@ -422,6 +422,26 @@ pub fn run() {
                 say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
             }),
             "close" => with(|a| a.close_pop()),
+            // 无线局域网面板：live 读真实的列表（只读）并核对关闭后线程退出，其余是假数据；逗号后可再跟要输入的密码
+            "wifi" => {
+                let (k, key) = v.split_once(',').unwrap_or((v, ""));
+                with(|a| a.run(popup::Act::Wlan(wifi::Do::Open)));
+                if k == "live" { pump(4000); } else { wifi::fake(k); }
+                with(|a| {
+                    a.wifi_tick();
+                    if !key.is_empty() { a.run(popup::Act::Wlan(wifi::Do::Pick(b"Neighbor".to_vec()))); for c in key.encode_utf16() { a.pop_char(c); } }
+                    if k == "many" { a.pop_wheel(-240); }
+                    let s = wifi::STATE.lock().unwrap();
+                    say(format!("无线 {k}: 开={:?} 网络 {} 已连接 {} 原因 {:?} 高 {:?}", s.on, s.nets.len(), s.nets.iter().filter(|n| n.on).count(), s.why, a.pop.as_ref().map(|p| p.surf.h as f32 / a.scale)));
+                });
+                if k == "live" {
+                    let n = || wifi::LIVE.load(std::sync::atomic::Ordering::SeqCst);
+                    let was = n();
+                    with(|a| a.close_pop());
+                    pump(1000);
+                    say(format!("无线线程 开着时 {was} 关闭 1 秒后 {}", n()));
+                } else { save(&format!("wifi-{k}")); }
+            }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
