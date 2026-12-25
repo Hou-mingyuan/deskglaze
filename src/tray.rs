@@ -267,11 +267,20 @@ fn line_up(wins: &[(u32, isize)], me: u32, l: &[Icon]) -> Vec<Vec<isize>> {
     for &(p, h) in wins.iter().filter(|w| w.0 != me) { match v.iter_mut().find(|x| x.0 == p) { Some(x) => x.1.push(h), None => v.push((p, vec![h])) } }
     v.into_iter().filter(|x| !whole(l, x.0)).map(|x| x.1).collect()
 }
-/// 所有顶层窗口：(进程, 窗口)
-fn top_windows() -> Vec<(u32, isize)> {
+/// 所有请得到的窗口：(进程, 窗口)。除了顶层窗口还有「仅消息窗口」：有的应用用它收托盘消息，
+/// 广播和 EnumWindows 都到不了那里，不单独找出来，本程序一重启它的图标就没了
+fn askable() -> Vec<(u32, isize)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL { (*(l.0 as *mut Vec<(u32, isize)>)).push((crate::taskbar::pid_of(h), h.0 as isize)); true.into() }
     let mut v = vec![];
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut v as *mut Vec<(u32, isize)> as isize)); }
+    let mut last = None;
+    // 枚举途中窗口可能变化，限制次数以免兜圈
+    for _ in 0..4096 {
+        let Ok(h) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), last, None, None) }) else { break };
+        if h.0.is_null() { break; }
+        v.push((crate::taskbar::pid_of(h), h.0 as isize));
+        last = Some(h);
+    }
     v
 }
 /// 单独请一个应用重新登记。同一个窗口短时间内只请一次，免得它每次都只来「更新」时没完没了
@@ -631,7 +640,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             if b > 0 {
                 BOOST.store(b - 1, Ordering::Relaxed);
                 if b == 1 && AGAIN.swap(false, Ordering::Relaxed) {
-                    let v = line_up(&top_windows(), std::process::id(), &ICONS.lock().unwrap());
+                    let v = line_up(&askable(), std::process::id(), &ICONS.lock().unwrap());
                     *LINE.lock().unwrap() = v;
                 }
             } else {
@@ -794,9 +803,12 @@ mod tests {
         assert_eq!(line_up(&wins, 9, &l), [vec![20, 21], vec![50, 51], vec![30], vec![40]]);
         assert!(line_up(&[(1, 10), (9, 90)], 9, &l).is_empty());
         // 自己建一个窗口，要列得出来
-        let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
-        assert!(top_windows().contains(&(std::process::id(), h.0 as isize)));
-        unsafe { let _ = DestroyWindow(h); }
+        // 仅消息窗口也要列得出来，有的应用用它收托盘消息
+        for to in [None, Some(HWND_MESSAGE)] {
+            let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, to, None, None, None) }.unwrap();
+            assert!(askable().contains(&(std::process::id(), h.0 as isize)));
+            unsafe { let _ = DestroyWindow(h); }
+        }
     }
     #[test]
     fn missed_add() {
