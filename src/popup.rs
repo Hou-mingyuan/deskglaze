@@ -202,14 +202,9 @@ impl App {
     }
 
     /// Dock 自身（空白处、应用程序按钮）的右键菜单
-    pub fn dock_self_menu(&self) -> Vec<Mi> {
-        vec![
-            mi("放大图标", Act::Toggle("magnify")).check(self.cfg.magnify), mi("自动隐藏", Act::Toggle("autohide")).check(self.cfg.autohide),
-            if self.rest.is_empty() { mi("显示顶栏", Act::Toggle("bar")).check(self.cfg.bar) } else { mi("在这块屏幕显示顶栏", Act::Screen(self.id.clone(), false)).check(self.cfg.bar_on()) },
-            if self.rest.is_empty() { sep() } else { mi("在这块屏幕显示 Dock", Act::Screen(self.id.clone(), true)).check(self.cfg.dock_on()) },
-            mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit),
-        ]
-    }
+    pub fn dock_self_menu(&self) -> Vec<Mi> { dock_menu_items(&self.cfg, &self.id, !self.rest.is_empty()) }
+    /// 顶栏空白处的右键菜单：自动隐藏优先作用于顶栏，并与 Dock 开关明确区分
+    pub fn bar_self_menu(&self) -> Vec<Mi> { bar_menu_items(&self.cfg, &self.id, !self.rest.is_empty()) }
     pub fn plugin_menu(&self, i: usize) -> Vec<Mi> {
         let Some(p) = self.plugins.list.get(i) else { return vec![] };
         let mut v = vec![head(&p.name)];
@@ -1195,6 +1190,26 @@ pub fn ago(t: i64) -> String {
     match s { i64::MIN..60 => "刚刚".into(), 60..3600 => format!("{} 分钟前", s / 60), 3600..86400 => format!("{} 小时前", s / 3600), _ => format!("{} 天前", s / 86400) }
 }
 
+pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
+    let mut v = vec![
+        mi("放大图标", Act::Toggle("magnify")).check(cfg.magnify),
+        mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide),
+        if !multi { mi("显示顶栏", Act::Toggle("bar")).check(cfg.bar) } else { mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on()) },
+    ];
+    if multi { v.push(mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on())); }
+    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    v
+}
+
+pub fn bar_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
+    let mut v = vec![mi("自动隐藏顶栏", Act::Toggle("bar_autohide")).check(cfg.bar_autohide)];
+    if cfg.dock_on() { v.push(mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide)); }
+    v.push(if !multi { mi("显示 Dock", Act::Toggle("dock")).check(cfg.dock) } else { mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on()) });
+    if multi { v.push(mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on())); }
+    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    v
+}
+
 #[allow(dead_code)]
 fn _i(_: Instant) {}
 
@@ -1206,5 +1221,31 @@ mod tests {
         assert_eq!(weekday(2026, 12, 23), 3);
         assert_eq!(weekday(2024, 2, 29), 4);
         assert_eq!((days(2024, 2), days(2026, 2), days(1900, 2)), (29, 28, 28));
+    }
+    #[test]
+    fn bar_and_dock_self_menus_are_distinct() {
+        let mut cfg = crate::config::Config::default();
+        cfg.o.bar_autohide = true;
+        cfg.o.autohide = false;
+        let bar = bar_menu_items(&cfg, "m1", false);
+        assert_eq!(bar[0].text, "自动隐藏顶栏");
+        assert!(bar[0].check);
+        assert!(matches!(bar[0].act, Act::Toggle("bar_autohide")));
+        assert_eq!(bar[1].text, "自动隐藏 Dock");
+        assert!(!bar[1].check);
+        assert!(matches!(bar[1].act, Act::Toggle("autohide")));
+        assert!(bar.iter().any(|i| i.text == "显示 Dock" && matches!(i.act, Act::Toggle("dock"))));
+
+        let dock = dock_menu_items(&cfg, "m1", false);
+        assert_eq!(dock[1].text, "自动隐藏 Dock");
+        assert!(matches!(dock[1].act, Act::Toggle("autohide")));
+        assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
+
+        // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」
+        cfg.o.dock = false;
+        let bar_no_dock = bar_menu_items(&cfg, "m1", true);
+        assert!(!bar_no_dock.iter().any(|i| i.text == "自动隐藏 Dock"));
+        assert!(bar_no_dock.iter().any(|i| i.text == "在这块屏幕显示顶栏"));
+        assert!(bar_no_dock.iter().any(|i| i.text == "在这块屏幕显示 Dock"));
     }
 }

@@ -485,8 +485,8 @@ impl App {
                 }
                 return;
             }
-            // 空白处右键：总菜单
-            if btn == 1 { let p = self.bar.surf.to_logical(x, y).0; let m = self.dock_self_menu(); self.open(Kind::Menu(m), At::Below(p)); }
+            // 空白处右键：顶栏菜单
+            if btn == 1 { let p = self.bar.surf.to_logical(x, y).0; let m = self.bar_self_menu(); self.open(Kind::Menu(m), At::Below(p)); }
             return;
         };
         let r = self.bar.rect(&h);
