@@ -152,6 +152,17 @@ pub fn edit_menu() -> Vec<Mi> {
 }
 
 fn l(t: &str) -> Act { Act::Launch(t.into(), String::new()) }
+fn wifi_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut s = name.to_owned();
+    if fits(&s) { return s; }
+    while s.pop().is_some() {
+        s.push('…');
+        if fits(&s) { return s; }
+        s.pop();
+    }
+    String::new()
+}
+
 fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.into() } }
 
 impl App {
@@ -762,8 +773,14 @@ impl App {
                 0 => {
                     let r = R::new(x0 + (n % 2) as f32 * (cw / 2.0 + 4.0), y + (n / 2) as f32 * 60.0, cw / 2.0 - 4.0, 52.0);
                     n += 1;
+                    let label_w = r.w - if id == "wifi" { 70.0 } else { 54.0 };
                     let (s, ic, on, a): (String, u32, bool, Act) = match id {
-                        "wifi" => (if inf.wifi == Some(true) { net.into() } else { st(inf.wifi).into() }, if inf.wifi.is_some() { ic } else { wifi_glyph(self.st.net) }, inf.wifi == Some(true), Act::Wifi),
+                        "wifi" => {
+                            let on = inf.wifi == Some(true);
+                            let label = inf.ssid.as_deref().unwrap_or_else(|| if on { net } else { st(inf.wifi) });
+                            let text = wifi_label(label, |v| g.width(v, 11.0, false) <= label_w);
+                            (text, if inf.wifi.is_some() { ic } else { wifi_glyph(self.st.net) }, on, Act::Wifi)
+                        }
                         "bt" => (st(inf.bt).into(), ic, inf.bt == Some(true), Act::Bt),
                         "dark" => (oo(sys::dark()), ic, sys::dark(), Act::Dark),
                         "dnd" => (oo(self.cfg.dnd), ic, self.cfg.dnd, Act::Toggle("dnd")),
@@ -783,7 +800,7 @@ impl App {
                     g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
                     g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
                     g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
-                    g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
+                    g.text(&s, R::new(r.x + 49.0, r.y + 26.0, label_w, 16.0), 11.0, false, Al::L, g.fg2());
                     match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
                 }
                 2 => {
@@ -1505,6 +1522,13 @@ fn _i(_: Instant) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_label_fits() {
+        let fits = |s: &str| s.chars().count() <= 4;
+        assert_eq!(super::wifi_label("Home", fits), "Home");
+        assert_eq!(super::wifi_label("中文📶-5G", fits), "中文📶…");
+    }
+
     use super::*;
     #[test]
     fn calendar() {

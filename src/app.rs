@@ -51,7 +51,7 @@ pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", 
 static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
 /// 控制中心异步信息
 #[derive(Clone, Default)]
-pub struct Info { pub wifi: Option<bool>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32> }
+pub struct Info { pub wifi: Option<bool>, pub ssid: Option<String>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32> }
 pub static INFO: Mutex<Option<Info>> = Mutex::new(None);
 /// 应用面板图标的像素尺寸，够高分屏和大图标用
 pub const APP_ICON: i32 = 97;
@@ -965,7 +965,8 @@ impl App {
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let (wifi, bt) = sys::radios();
-            *INFO.lock().unwrap() = Some(Info { wifi, bt, media: sys::media(), bright: sys::brightness() });
+            let ssid = if wifi == Some(false) { None } else { crate::wifi::connected_ssid() };
+            *INFO.lock().unwrap() = Some(Info { wifi, ssid, bt, media: sys::media(), bright: sys::brightness() });
             let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_INFO), LPARAM(0));
             CoUninitialize();
         });
