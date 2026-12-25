@@ -35,7 +35,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -481,6 +481,7 @@ impl App {
         if apps && !matches!(self.sub, Some(Popup { kind: Kind::Apps, .. })) {
             *self.apps_geo.borrow_mut() = Default::default();
             self.icons.apps_close();
+            self.seek_close();
             self.sync_dock();
         }
         self.dock.dirty = true;
@@ -583,6 +584,7 @@ impl App {
         self.toast = Some(p);
     }
     pub fn draw_pop(&mut self) {
+        self.seek_watch();
         let Some(mut p) = self.pop.take() else { return };
         self.render(&mut p);
         self.pop = Some(p);
@@ -1543,7 +1545,10 @@ impl App {
                     if let Some(a) = act { return self.run(a); }
                 }
                 let q = p.query.clone();
-                if let Some(t) = self.apps_first(&q) { self.run(Act::App(t)); }
+                if let Some(t) = self.apps_first(&q) { return self.run(Act::App(t)); }
+                // 没有应用，只有插件的结果
+                let act = self.apps_geo.borrow().nav.first().map(|n| n.act.clone()).filter(|_| !q.trim().is_empty());
+                if let Some(a) = act { self.run(a); }
             }
             (VK_DOWN | VK_UP, Kind::Menu(v)) => {
                 let ok: Vec<usize> = v.iter().enumerate().filter(|i| i.1.kind == 0 && i.1.on).map(|i| i.0 + 1).collect();
@@ -1771,6 +1776,7 @@ impl App {
             }
             Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: t, ..Default::default() }); self.cfg.save(); self.sync_dock(); }
             Act::PlugAct(id, x) => self.plugins.act(self.ctl, &id, &x, ""),
+            Act::Copy(t) => tasks::copy_text(&t),
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }
             Act::AppsView(i) => {
                 self.cfg.apps_view = i;

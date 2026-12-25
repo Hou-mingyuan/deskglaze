@@ -222,6 +222,9 @@ pub struct Plugin {
     pub perms: Vec<String>,
     /// 常驻脚本的文件名
     pub js: String,
+    /// 往应用面板的搜索里加结果（见 seek.rs），以及只管哪个前缀
+    pub search: bool,
+    pub search_key: String,
     pub icon: u32,
     text: String,
     sub_t: String,
@@ -313,6 +316,8 @@ impl Plugin {
                 "permissions" => p.perms = perms(v),
                 // 只能是插件文件夹里的文件
                 "js" => if v.ends_with(".js") && !v.starts_with('.') && !v.contains(['/', '\\', ':']) { p.js = v.into() },
+                "search" => p.search = v == "1",
+                "search_key" => p.search_key = v.to_lowercase().split_whitespace().next().unwrap_or("").chars().take(16).collect(),
                 "icon" => p.icon = hex(v).unwrap_or(0),
                 "text" => p.text = v.into(),
                 "sub" => p.sub_t = v.into(),
@@ -345,7 +350,7 @@ impl Plugin {
         // 0 = 只运行一次；脚本最快 5 秒一次
         if p.every > 0 { p.every = p.every.clamp(if p.run.is_empty() { 1 } else { 5 }, 86400); }
         // 两种都写了听 JS 的：以前的版本不认识 js=，会用 run=
-        if !p.js.is_empty() { p.run.clear(); }
+        if !p.js.is_empty() { p.run.clear(); } else { p.search = false; }
         p.src = src;
         p
     }
@@ -420,7 +425,7 @@ impl Plugin {
         end > now
     }
     /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
-    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
+    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.search || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
@@ -756,7 +761,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1005,9 +1010,11 @@ impl Host {
         }
         use crate::live::What;
         for m in self.live.take() {
-            let Some(p) = self.list.iter_mut().find(|p| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
-            changed = true;
+            let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
+            // 搜索结果只影响应用面板，不用重画别处
+            changed |= !matches!(m.what, What::Found(..));
             match m.what {
+                What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
