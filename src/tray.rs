@@ -71,6 +71,60 @@ pub struct Icon {
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool }
 
+impl Task {
+    /// 进度条画哪一段：(起点, 长度)，都是占全长的比例。min 是最短画多少
+    pub fn span(&self, min: f32) -> (f32, f32) {
+        // 只说在忙、没说做到哪了：一小段来回走。省电时停在中间
+        if self.state == 1 { return if crate::sys::saver() { ((1.0 - SWEEP) / 2.0, SWEEP) } else { sweep(CLOCK.elapsed().as_secs_f32()) }; }
+        (0.0, (self.progress as f32 / 65534.0).clamp(min, 1.0))
+    }
+    /// 应用给了具体进度。之前是「不确定」的就此变成普通进度，暂停、出错的保持不变
+    fn value(&mut self, v: u32) { self.progress = v; if self.state < 2 { self.state = 2; } }
+}
+static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+const SWEEP: f32 = 0.36;
+/// 来回走的那一段单独画在很小的浮层上：每帧重画整条 Dock 太费，还会让液态玻璃不停地重新取景
+#[derive(Default)]
+pub struct Sweep { surf: Option<(crate::gfx::Surface, bool)>, /** 各个进度条，所在窗口内的逻辑坐标 */ at: Vec<crate::gfx::R> }
+impl Sweep {
+    pub fn set(&mut self, at: Vec<crate::gfx::R>, from: (i32, i32), s: f32) { self.at = at; self.draw(from, s); }
+    /// from 是所在窗口的左上角
+    pub fn draw(&mut self, (ox, oy): (i32, i32), s: f32) {
+        // 开关液态玻璃后要重建，新窗口才会登记为取景时要略过的
+        let lens = crate::lens::on();
+        if self.at.is_empty() || self.surf.as_ref().is_some_and(|q| q.1 != lens) { self.surf = None; }
+        if self.at.is_empty() { return; }
+        let edge = |f: fn(&crate::gfx::R) -> f32, pick: fn(f32, f32) -> f32| self.at.iter().map(|r| f(r) * s).reduce(pick).unwrap_or(0.0);
+        let (x, y) = (edge(|r| r.x, f32::min).floor() as i32 - 1, edge(|r| r.y, f32::min).floor() as i32 - 1);
+        let (w, h) = (edge(|r| r.x + r.w, f32::max).ceil() as i32 + 1 - x, edge(|r| r.y + r.h, f32::max).ceil() as i32 + 1 - y);
+        if self.surf.is_none() { self.surf = crate::gfx::Surface::bare(crate::SURF_CLASS, false, s).ok().map(|q| { q.pass(); (q, lens) }); }
+        let Some((q, _)) = &mut self.surf else { return };
+        q.place(ox + x, oy + y, w, h);
+        let (a, n) = sweep(CLOCK.elapsed().as_secs_f32());
+        q.poke(|px, w, h| for r in &self.at { pill(px, (w, h), ((r.x + r.w * a) * s - x as f32, r.y * s - y as f32, r.w * n * s, r.h * s)); });
+    }
+    #[cfg(feature = "shot")]
+    pub fn save(&self, f: &std::path::Path) { if let Some(q) = &self.surf { q.0.save(f); } }
+}
+/// 绿色的圆头短条，边缘抗锯齿；px 是预乘的 BGRA
+fn pill(px: &mut [u8], (w, h): (i32, i32), (x, y, len, tall): (f32, f32, f32, f32)) {
+    let rad = tall / 2.0;
+    for j in (y.floor() as i32 - 1).max(0)..(y + tall + 1.0).ceil().min(h as f32) as i32 {
+        for i in (x.floor() as i32 - 1).max(0)..(x + len + 1.0).ceil().min(w as f32) as i32 {
+            let (cx, cy) = (i as f32 + 0.5, j as f32 + 0.5);
+            let a = (rad - (cx - cx.clamp(x + rad, (x + len - rad).max(x + rad))).hypot(cy - y - rad) + 0.5).clamp(0.0, 1.0);
+            let p = &mut px[((j * w + i) * 4) as usize..][..4];
+            for (p, c) in p.iter_mut().zip([0x4Bu8, 0xD7, 0x32, 0xFF]) { *p = (*p).max((c as f32 * a) as u8); }
+        }
+    }
+}
+fn sweep(t: f32) -> (f32, f32) {
+    // 一趟 1.1 秒，两头慢中间快
+    let k = (t / 1.1) % 2.0;
+    let k = if k > 1.0 { 2.0 - k } else { k };
+    (k * k * (3.0 - 2.0 * k) * (1.0 - SWEEP), SWEEP)
+}
+
 pub static ICONS: LazyLock<Mutex<Vec<Icon>>> = LazyLock::new(Default::default);
 pub static TASKS: LazyLock<Mutex<HashMap<isize, Task>>> = LazyLock::new(Default::default);
 static OWN: AtomicIsize = AtomicIsize::new(0);
@@ -623,7 +677,7 @@ unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     {
         let mut t = TASKS.lock().unwrap();
         match m - WM_USER {
-            64 => { let e = t.entry(hw).or_default(); e.progress = v as u32; if e.state == 0 { e.state = 2; } }
+            64 => t.entry(hw).or_default().value(v as u32),
             65 => t.entry(hw).or_default().state = v as u32,
             79 => t.entry(hw).or_default().overlay = v != 0,
             _ => hit = false,
@@ -896,5 +950,41 @@ mod tests {
         assert!(!active_icon(&Icon { exe: "C:\\Windows\\explorer.exe".into(), ..base.clone() }, true));
         // 闪烁期间短暂隐藏仍视为活跃
         assert!(active_icon(&Icon { hidden: true, blink: Some((Instant::now(), 1)), ..base }, true));
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_progress_moves_inside_the_track() {
+        let v: Vec<f32> = (0..300).map(|i| { let (a, n) = sweep(i as f32 / 60.0); assert!(a >= 0.0 && a + n <= 1.0001); a }).collect();
+        assert!(v.iter().any(|a| *a < 0.01) && v.iter().any(|a| *a > 1.0 - SWEEP - 0.01));
+        // 来回走，不会突然跳回开头
+        assert!(v.windows(2).all(|w| (w[0] - w[1]).abs() < 0.05));
+        let t = |state, progress| Task { state, progress, overlay: false }.span(0.03);
+        assert!(t(1, 0).1 < 0.5 && t(1, 65534).1 < 0.5);
+        assert_eq!((t(2, 0), t(2, 32767), t(4, 65534)), ((0.0, 0.03), (0.0, 0.5), (0.0, 1.0)));
+    }
+
+    #[test]
+    fn pill_stays_in_its_place() {
+        let mut px = vec![0u8; 40 * 8 * 4];
+        pill(&mut px, (40, 8), (10.0, 2.0, 12.0, 4.0));
+        let a = |x: usize, y: usize| px[(y * 40 + x) * 4 + 3];
+        assert_eq!((a(16, 3), a(8, 3), a(23, 3), a(16, 0), a(16, 7)), (255, 0, 0, 0, 0));
+        assert!(a(10, 2) < 255);
+        // 超出范围也不越界
+        pill(&mut px, (40, 8), (-5.0, -3.0, 90.0, 30.0));
+    }
+
+    #[test]
+    fn a_real_value_ends_the_unknown_state() {
+        for (from, to) in [(0, 2), (1, 2), (2, 2), (4, 4), (8, 8)] {
+            let mut t = Task { state: from, ..Default::default() };
+            t.value(100);
+            assert_eq!((t.state, t.progress), (to, 100));
+        }
     }
 }

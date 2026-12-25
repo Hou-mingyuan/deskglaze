@@ -432,6 +432,55 @@ pub fn window_icon(h: isize) -> Option<Pixels> {
     }
 }
 
+/// 正在看的窗口图标：有些软件用它表示状态（录制中、已连接……），这时 Dock 要跟着换。
+/// 平时仍用 exe 里的，因为窗口上的往往只有 32 像素
+#[derive(Default)]
+pub struct Looks { wins: HashMap<isize, Look>, shown: HashMap<String, u64> }
+struct Look { key: String, at: std::time::Instant, base: u64 }
+/// 窗口出现后这么久以内换的图标，算启动时的正常设置
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+impl Looks {
+    /// 窗口现在的图标是 now，Dock 该用它（返回真）还是用应用本来的图标。same 判断它和本来的是不是同一幅，只在需要时才算
+    fn differs(&mut self, win: isize, key: &str, now: u64, same: impl FnOnce() -> bool) -> bool {
+        if self.wins.len() > 128 { self.wins.retain(|h, _| unsafe { IsWindow(Some(hw(*h))) }.as_bool()); }
+        let l = self.wins.entry(win).or_insert_with(|| Look { key: key.into(), at: std::time::Instant::now(), base: now });
+        // 句柄会被系统重复使用
+        if l.key != key { *l = Look { key: key.into(), at: std::time::Instant::now(), base: now }; }
+        if l.at.elapsed() < SETTLE { l.base = now; }
+        if l.base == now { return false; }
+        // 启动慢的软件过了很久才设好自己的图标，不算换
+        if same() { l.base = now; return false; }
+        true
+    }
+    /// 取这个应用现在的图标。check 为真表示只是看看有没有变，没变返回 None
+    pub fn load(&mut self, key: &str, win: isize, check: bool, plain: impl Fn() -> Option<Pixels>) -> Option<Option<Pixels>> {
+        use std::hash::{Hash, Hasher};
+        let mut now = window_icon(win);
+        let id = now.as_ref().map_or(0, |p| { let mut s = std::collections::hash_map::DefaultHasher::new(); p.hash(&mut s); s.finish() | 1 });
+        let own = id != 0 && self.differs(win, key, id, || plain().is_some_and(|p| now.as_ref().is_some_and(|n| alike(n, &p))));
+        let show = if own { id } else { 0 };
+        let old = self.shown.insert(key.into(), show).unwrap_or(0);
+        if check && old == show { return None; }
+        Some(if own { now.take() } else { plain().or(now) })
+    }
+}
+/// 大小不同的两张图是不是同一幅：缩成 8×8 格，哪一格都不能差太多（角上多个小圆点也算不同）
+fn alike(a: &Pixels, b: &Pixels) -> bool {
+    let grid = |(n, px): &Pixels| -> Vec<f32> {
+        let n = *n as usize;
+        let mut o = vec![0f32; 8 * 8 * 4];
+        let mut c = vec![0f32; 8 * 8];
+        for y in 0..n { for x in 0..n {
+            let k = y * 8 / n * 8 + x * 8 / n;
+            c[k] += 1.0;
+            for i in 0..4 { o[k * 4 + i] += px[(y * n + x) * 4 + i] as f32; }
+        } }
+        for (i, v) in o.iter_mut().enumerate() { *v /= c[i / 4].max(1.0); }
+        o
+    };
+    grid(a).chunks_exact(4).zip(grid(b).chunks_exact(4)).all(|(p, q)| p.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) < 64.0)
+}
+
 /// 把窗口现在的图标存成 ico。固定了的 Java / Python 程序没在运行时也要显示自己的图标
 pub fn keep_icon(h: isize, key: &str) -> Option<String> {
     use std::hash::{Hash, Hasher};
@@ -1615,6 +1664,35 @@ mod prog_tests {
     use super::*;
     const JW: &str = "C:\\Program Files\\Java\\bin\\javaw.exe";
     fn p(exe: &str, a: &str) -> Option<Prog> { prog(exe, &split_args(a)) }
+
+    fn solid(n: u32, c: [u8; 4]) -> Pixels { (n, c.repeat((n * n) as usize)) }
+
+    #[test]
+    fn same_picture_at_other_sizes() {
+        let a = solid(32, [200, 80, 10, 255]);
+        assert!(alike(&a, &solid(96, [200, 80, 10, 255])) && alike(&a, &solid(48, [190, 90, 20, 255])));
+        assert!(!alike(&a, &solid(96, [10, 80, 200, 255])) && !alike(&a, &solid(32, [0; 4])));
+        // 右下角多一个红点
+        let mut b = a.clone();
+        for y in 22..32 { for x in 22..32 { let i = (y * 32 + x) * 4; b.1[i..i + 4].copy_from_slice(&[0, 0, 255, 255]); } }
+        assert!(!alike(&a, &b));
+    }
+
+    #[test]
+    fn icon_follows_the_window_only_after_it_settles() {
+        let mut l = Looks::default();
+        let old = |l: &mut Looks| l.wins.get_mut(&1).unwrap().at -= SETTLE;
+        // 启动时换来换去不算
+        assert!(!l.differs(1, "a", 10, || false) && !l.differs(1, "a", 11, || false));
+        old(&mut l);
+        assert!(!l.differs(1, "a", 11, || panic!("没变不用比较")));
+        assert!(l.differs(1, "a", 12, || false), "换了状态图标");
+        assert!(!l.differs(1, "a", 11, || false), "换回来");
+        // 很晚才设好的本来图标
+        assert!(!l.differs(1, "a", 13, || true) && !l.differs(1, "a", 13, || false));
+        // 句柄给了别的应用
+        assert!(!l.differs(1, "b", 14, || false));
+    }
 
     #[test]
     fn hosts() {

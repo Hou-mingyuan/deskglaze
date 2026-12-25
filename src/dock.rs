@@ -19,6 +19,10 @@ impl Item {
     /// 固定的本地文件夹（网络路径不查，免得卡住）
     /// 目标是 Java / Python 的，图标和身份都要看窗口
     pub fn hosted(&self) -> bool { self.key.contains('|') && tasks::host(&self.target).is_some() }
+    /// 图标要跟着窗口变的。打包应用的窗口图标不可靠；文件资源管理器的随文件夹变，任务栏上不跟
+    pub fn follows(&self) -> bool {
+        self.k == K::App && self.icon.is_empty() && !self.wins.is_empty() && !self.target.starts_with("shell:") && !self.aumid.contains('!') && !self.exe.to_lowercase().ends_with("\\explorer.exe")
+    }
     /// 再次打开的办法没有把握的（如 Minecraft，要由它的启动器打开）不能固定，也不能新开窗口
     pub fn can_open(&self) -> bool { !self.hosted() || !self.args.is_empty() }
     pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
@@ -202,6 +206,8 @@ pub struct Dock {
     /// 点击图标后的悬停静默：(应用键, 点击时的屏幕物理坐标)
     pub hover_mute: Option<(String, (i32, i32))>,
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
+    /// 不确定进度里来回走的那一段
+    pub sweep: tray::Sweep,
     wheel: Instant,
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
@@ -223,7 +229,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -482,6 +488,7 @@ impl App {
         self.dock.dirty = false;
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
+        if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
         if self.full { return; }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
@@ -580,6 +587,9 @@ impl App {
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
         let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
+        // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
+        let apart = self.busy && slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
+        let mut runs = vec![];
         surf.draw(&self.g, |g| {
             if slide > h { return; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
@@ -627,9 +637,10 @@ impl App {
                 if let Some(p) = p {
                     let b = R::new(r.x + r.w * 0.12, r.y + r.h * 0.80, r.w * 0.76, 5.0);
                     g.fill(b, 2.5, rgba(0, 0.55));
-                    let f = if p.state == 1 { 1.0 } else { (p.progress as f32 / 65534.0).clamp(0.03, 1.0) };
+                    let (at, f) = p.span(0.03);
                     let col = match p.state { 4 => rgba(0xFF453A, 1.0), 8 => rgba(0xFFD60A, 1.0), _ => rgba(0x32D74B, 1.0) };
-                    g.fill(R::new(b.x + 1.0, b.y + 1.0, (b.w - 2.0) * f, 3.0), 1.5, col);
+                    if p.state == 1 && apart { runs.push(R::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, 3.0)); }
+                    else { g.fill(R::new(b.x + 1.0 + (b.w - 2.0) * at, b.y + 1.0, (b.w - 2.0) * f, 3.0), 1.5, col); }
                 }
                 // 角标：标题未读数 > 应用设置的叠加图标 / 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
@@ -665,6 +676,8 @@ impl App {
                 g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
             }
         });
+        let from = (self.dock.surf.x, self.dock.surf.y);
+        self.dock.sweep.set(runs, from, s);
     }
 
     // ---------- 交互 ----------

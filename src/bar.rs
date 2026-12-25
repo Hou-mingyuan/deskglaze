@@ -56,6 +56,8 @@ pub struct Bar {
     pub hover: Option<Hit>,
     /// 音乐动画的位置
     pub eq: Option<R>,
+    /// 不确定进度里来回走的那一段
+    pub sweep: tray::Sweep,
     /// 前台窗口最大化时的变色方式与颜色
     pub over: Option<(u8, u32)>,
     /// 实际文字颜色：0 跟随主题 1 浅色 2 深色
@@ -76,7 +78,7 @@ pub struct Bar {
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -268,7 +270,7 @@ impl App {
 
     pub fn draw_bar(&mut self) {
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.bar_on() || self.bar.tucked { self.bar.carry = None; }
+        if self.full || !self.cfg.bar_on() || self.bar.tucked { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
         if self.full { return; }
         if !self.cfg.bar_on() {
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
@@ -346,6 +348,7 @@ impl App {
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
+        let (apart, mut runs) = (self.busy && b.carry.is_none(), vec![]);
         b.surf.draw(g, |g| {
             if let Some(k) = solid { g.fill(plate, rad, rgba(k, 1.0)); }
             else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
@@ -441,7 +444,7 @@ impl App {
                             }
                             if list { continue; }
                             let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
-                            if let Some(t) = state { gauge(g, q, t); }
+                            if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true); }
                         }
                         D::Win(i, hw) => {
@@ -457,7 +460,7 @@ impl App {
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             }
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
-                            if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t); }
+                            if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
@@ -532,6 +535,8 @@ impl App {
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
         // 动画层跟着内容移动；出现或消失时才需要重新安排
+        let from = (self.bar.surf.x, self.bar.surf.y);
+        self.bar.sweep.set(runs, from, self.scale);
         if !away && self.bar.eq != eq { self.bar.eq = eq; self.anim(); }
     }
 
@@ -1028,11 +1033,12 @@ impl crate::config::Config {
 pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 &&!i.exe.to_lowercase().ends_with("\\explorer.exe") }
 
 /// 任务按钮底部的进度条
-fn gauge(g: &Gfx, q: R, t: &tray::Task) {
-    let k = if t.state == 1 { 1.0 } else { (t.progress as f32 / 65534.0).clamp(0.04, 1.0) };
+fn gauge(g: &Gfx, q: R, t: &tray::Task, apart: Option<&mut Vec<R>>) {
+    let (at, k) = t.span(0.04);
     let b = R::new(q.x + 5.0, q.y + q.h - 2.0, q.w - 10.0, 2.6);
     g.fill(b, 1.3, g.track());
-    g.fill(R { w: b.w * k, ..b }, 1.3, match t.state { 4 => rgba(0xFF453A, 1.0), 8 => rgba(0xFFD60A, 1.0), _ => rgba(0x32D74B, 1.0) });
+    if let Some(v) = apart.filter(|_| t.state == 1) { return v.push(b); }
+    g.fill(R { x: b.x + b.w * at, w: b.w * k, ..b }, 1.3, match t.state { 4 => rgba(0xFF453A, 1.0), 8 => rgba(0xFFD60A, 1.0), _ => rgba(0x32D74B, 1.0) });
 }
 /// 运行指示。style：1 圆点 2 短线 3 长条 4 方块 5 无；wide 是长条的长度，side 为真时竖着画
 pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {

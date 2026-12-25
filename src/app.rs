@@ -42,6 +42,7 @@ pub const T_PANEL: usize = 22;
 pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
 pub const T_BIN: usize = 90;
+pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
 pub const T_UPDATE: usize = 40;
@@ -79,7 +80,7 @@ pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
-    tx: Sender<(String, String, isize, i32)>,
+    tx: Sender<(String, String, isize, i32, bool)>,
     helper: RefCell<Option<crate::helper::Helper>>,
     cache: RefCell<Option<Cache>>,
     /// 已向子进程要过的
@@ -93,21 +94,26 @@ pub struct Icons {
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
-        let (tx, rx) = channel::<(String, String, isize, i32)>();
+        let (tx, rx) = channel::<(String, String, isize, i32, bool)>();
         let ui = ctl.0 as isize;
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            while let Ok((key, target, win, size)) = rx.recv() {
+            let mut looks = tasks::Looks::default();
+            while let Ok((key, target, win, size, check)) = rx.recv() {
                 // Java / Python 程序自己的图标只有窗口上有，exe 的是 Java、Python 的
                 let own = if win != 0 && tasks::host(&target).is_some() { tasks::window_icon(win) } else { None };
-                let px = own.or_else(|| match target.as_str() {
+                let plain = || match target.as_str() {
                     "bin:0" => tasks::stock_icon(SIID_RECYCLER),
                     "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
                     "" => None,
                     // 指明是图片的（通知头像等）不看扩展名：应用存的头像常常没有
                     t if key.starts_with(PIC) || tasks::is_image(t) || tasks::kept_icon(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
-                }).or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
+                };
+                // 自选的图标（键里带 #）不跟着窗口变
+                let px = if own.is_some() { own }
+                    else if win != 0 && !key.contains('#') { match looks.load(&key, win, check, plain) { Some(p) => p, None => continue } }
+                    else { plain().or_else(|| if win != 0 { tasks::window_icon(win) } else { None }) };
                 let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
@@ -223,12 +229,12 @@ impl Icons {
     pub fn get(&self, key: &str, target: &str, win: isize, size: i32) -> Option<ID2D1Bitmap> {
         if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
         self.map.borrow_mut().insert(key.into(), None);
-        let _ = self.tx.send((key.into(), target.into(), win, size));
+        let _ = self.tx.send((key.into(), target.into(), win, size, false));
         None
     }
     /// 重新读取，读到之前仍显示原来的
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
-        if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size)); }
+        if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
     }
     /// 返回 (有应用列表的图标, 有其他图标)
     fn drain(&self, g: &Gfx) -> (bool, bool) {
@@ -298,8 +304,12 @@ pub struct App {
     /// 正在按住或拖动的托盘图标
     pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
-    /// 图标可能换了的 Java / Python 窗口，下次刷新时重新读取
+    /// 图标可能换了的窗口，下次刷新时重新读取
     redo_icon: Vec<isize>,
+    /// 每个应用看的是哪个窗口的图标
+    fronts: Vec<(String, isize)>,
+    /// 有应用在忙但没给进度，进度条正在来回走
+    pub busy: bool,
     /// 前台窗口的位置与最大化状态，变化时才重新判断
     fit: (isize, bool, [i32; 4]),
     /// 触发角：鼠标在哪个角、停了几拍
@@ -443,7 +453,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
@@ -793,21 +803,15 @@ impl App {
                 self.pending_launch = None;
             }
         }
-        // 这类程序多是先出窗口、后设图标
-        let fresh: Vec<isize> = w.iter().filter(|n| tasks::host(&n.exe).is_some() && !self.wins.iter().any(|o| o.hwnd == n.hwnd)).map(|n| n.hwnd).collect();
-        self.redo_icon.extend(fresh);
         self.wins = w;
-        for h in std::mem::take(&mut self.redo_icon) {
-            for i in self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others)).filter(|i| i.icon.is_empty() && i.wins.first() == Some(&h) && i.hosted()) {
-                self.icons.again(&i.icon_key(), &i.target, h, 96);
-            }
-        }
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
         if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) { notify::seen(&w.exe); }
         self.flash.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
+        self.check_icons();
+        self.busy_tick();
         if let Some(h) = focus_new { tasks::activate(h); }
         // 只在看得见的内容变化时重绘（有些应用的标题每秒变很多次）
         let mut names = String::new();
@@ -822,6 +826,37 @@ impl App {
         self.on_pop(|a| if let Some(Popup { kind: Kind::Preview(k), .. }) = &a.pop {
             let k = k.clone();
             if !a.wins.iter().any(|w| w.key == k) { a.close_pop(); } else if changed { a.draw_pop(); }
+        });
+    }
+
+    /// 窗口报告图标变了，或应用换了排在最前的窗口：看看 Dock 上的图标要不要跟着换
+    fn check_icons(&mut self) {
+        let redo = std::mem::take(&mut self.redo_icon);
+        let mut now = vec![];
+        for i in self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others)).filter(|i| i.follows()) {
+            let f = (i.key.clone(), i.wins[0]);
+            if now.contains(&f) { continue; }
+            if redo.contains(&f.1) || !self.fronts.contains(&f) { self.icons.again(&i.icon_key(), &i.target, f.1, 96); }
+            now.push(f);
+        }
+        self.fronts = now;
+    }
+    /// 让「不确定」的进度条动起来：只在有应用在忙、并且看得见时才计时
+    fn busy_tick(&mut self) {
+        let on = !self.all_full() && !sys::saver() && { let t = tray::TASKS.lock().unwrap(); self.wins.iter().any(|w| t.get(&w.hwnd).is_some_and(|t| t.state == 1)) };
+        if on != self.busy {
+            self.busy = on;
+            if on { self.timer(T_BUSY, 66); } else { self.untimer(T_BUSY); }
+            self.dirty_docks();
+            if self.shows("tasks") { self.draw_bars(); }
+        }
+    }
+    fn busy_draw(&mut self) {
+        self.busy_tick();
+        self.each(|a| {
+            let (d, b) = ((a.dock.surf.x, a.dock.surf.y), (a.bar.surf.x, a.bar.surf.y));
+            a.dock.sweep.draw(d, a.scale);
+            a.bar.sweep.draw(b, a.scale);
         });
     }
 
@@ -1116,7 +1151,7 @@ impl App {
                     if self.tray_at.is_some_and(|t| t.elapsed().as_millis() < 1500) { self.no_fx.truncate(31); self.no_fx.insert(0, h); }
                 }
                 // 6 是标题或图标变了
-                if c & 0xFF == 6 && !self.redo_icon.contains(&h) && self.wins.iter().any(|w| w.hwnd == h && tasks::host(&w.exe).is_some()) { self.redo_icon.push(h); }
+                if c & 0xFF == 6 && !self.redo_icon.contains(&h) && self.wins.iter().any(|w| w.hwnd == h) { self.redo_icon.push(h); }
                 match c & 0xFF {
                     6 if c & 0x8000 != 0 => if h != self.fg && self.flash.insert(h) {
                         // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
@@ -1129,6 +1164,7 @@ impl App {
                 self.dirty();
             }
             Ev::FullScreen => self.dirty(),
+            Ev::Timer(T_BUSY) => self.busy_draw(),
             Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
             Ev::Timer(T_CLOCK) => {
@@ -1381,7 +1417,7 @@ impl App {
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
                 self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
-            NOTE_TASKS => { self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
+            NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_EXPLORER => {
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
                 if self.cfg.hide_taskbar { taskbar::hide(); }

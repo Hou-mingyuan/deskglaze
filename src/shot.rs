@@ -237,6 +237,16 @@ pub fn run() {
                 with(|a| say(format!("悬浮动画 {n} 帧，每帧中位 {:.1} ms 最慢 {:.1} ms，停稳后格子 {:?}", t.get(n / 2).unwrap_or(&0.0), t.last().unwrap_or(&0.0), a.lift.borrow().iter().map(|l| l.x).collect::<Vec<_>>())));
             }
             "userflip" => { with(|a| a.flip("user")); pump(500); }
+            // 给所有窗口报告进度，job:状态/百分比，隔一会儿存两张
+            "job" => {
+                let (st, p) = v.split_once('/').unwrap_or((v, "0"));
+                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, overlay: false }); } });
+                emit(Ev::Note(NOTE_TASKS));
+                for n in 0..2 { pump(350); save(&format!("job{st}-{n}")); with(|a| { a.dock.sweep.save(&out.join(format!("job{st}-{n}-sweep.bmp"))); a.bar.sweep.save(&out.join(format!("job{st}-{n}-barsweep.bmp"))); }); }
+                let c = cpu();
+                pump(2000);
+                say(format!("状态 {st}：2 秒里用了 {} ms CPU", (cpu() - c).as_millis()));
+            }
             // hosted 列出 Java / Python 程序；hosted:pin 先把能固定的都固定
             "hosted" => {
                 if v == "pin" { with(|a| { let k: Vec<String> = a.dock.items.iter().filter(|i| i.hosted() && !i.pinned && i.can_open()).map(|i| i.key.clone()).collect(); for k in k { a.run(popup::Act::Pin(k)); } }); }
