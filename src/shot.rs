@@ -57,6 +57,16 @@ fn cpu() -> Duration {
     Duration::from_nanos((n(&t[2]) + n(&t[3])) * 100)
 }
 
+/// 转圈的角标，一圈 12 帧：深色圆底，上面一段黄弧
+fn spinner(k: usize) -> isize {
+    let px: Vec<u8> = (0..16 * 16).flat_map(|i| {
+        let (x, y) = ((i % 16) as f32 - 7.5, (i / 16) as f32 - 7.5);
+        let (d, a) = (x.hypot(y), (y.atan2(x) / std::f32::consts::TAU + 1.0 - k as f32 / 12.0).rem_euclid(1.0));
+        if d > 7.8 { [0; 4] } else if (4.0..6.4).contains(&d) && a < 0.7 { [0x26, 0xD0, 0xFF, 0xFF] } else { [0x30, 0x28, 0x20, 0xFF] }
+    }).collect();
+    unsafe { CreateIcon(None, 16, 16, 1, 32, [0u8; 32].as_ptr(), px.as_ptr()) }.map_or(0, |h| h.0 as isize)
+}
+
 fn with(f: impl FnOnce(&mut app::App)) { APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { f(a) }) }
 
 pub fn run() {
@@ -240,12 +250,45 @@ pub fn run() {
             // 给所有窗口报告进度，job:状态/百分比，隔一会儿存两张
             "job" => {
                 let (st, p) = v.split_once('/').unwrap_or((v, "0"));
-                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, overlay: false }); } });
+                with(|a| { let mut t = tray::TASKS.lock().unwrap(); for w in &a.wins { t.insert(w.hwnd, tray::Task { state: st.parse().unwrap_or(0), progress: p.parse::<u32>().unwrap_or(0) * 65534 / 100, ..Default::default() }); } });
                 emit(Ev::Note(NOTE_TASKS));
                 for n in 0..2 { pump(350); save(&format!("job{st}-{n}")); with(|a| { a.dock.sweep.save(&out.join(format!("job{st}-{n}-sweep.bmp"))); a.bar.sweep.save(&out.join(format!("job{st}-{n}-barsweep.bmp"))); }); }
                 let c = cpu();
                 pump(2000);
                 say(format!("状态 {st}：2 秒里用了 {} ms CPU", (cpu() - c).as_millis()));
+            }
+            // 角标动画：badge:on 画应用给的图，badge:off 只画点；统计 2 秒里整条重画、只补角标各几次。
+            // 自己扮演应用，每 47 毫秒给所有窗口换一帧；加 /live 就不扮演，等真的应用来设（要开 tray_host）
+            "badge" => {
+                let (on, live, name) = (v.starts_with("on"), v.ends_with("/live"), v.replace('/', "-"));
+                with(|a| { let old = a.cfg.clone(); a.cfg.badges = on; a.apply(&old); });
+                pump(600);
+                let mut wins = vec![];
+                with(|a| wins = a.wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
+                let spin: Vec<isize> = (0..12).map(spinner).collect();
+                // 每次设角标，托盘线程取图、界面补画各花了多少微秒
+                let took = std::cell::RefCell::new([vec![], vec![]]);
+                let set = |icon: isize| if !live { for w in &wins {
+                    let t = Instant::now();
+                    let n = tray::heed(*w, 79, icon);
+                    took.borrow_mut()[0].push(t.elapsed().as_micros());
+                    let t = Instant::now();
+                    if let Some(n) = n { emit(Ev::Note(n)); }
+                    took.borrow_mut()[1].push(t.elapsed().as_micros());
+                } };
+                let count = || [0, 1].map(|i| dock::DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+                set(spin[0]);
+                pump(300);
+                count();
+                let mut busy = Duration::ZERO;
+                for n in 0..42 { set(spin[n % 12]); busy += pump(47).1; }
+                let [whole, part] = count();
+                say(format!("角标 {v}：{} 个窗口，2 秒里整条重画 {whole} 次，只补角标 {part} 次，界面循环共 {:.1} ms", wins.len(), busy.as_secs_f32() * 1000.0));
+                if !live { let mid = |i: usize| { let mut v = took.borrow()[i].clone(); v.sort(); (v.get(v.len() / 2).copied(), v.last().copied()) }; say(format!("  微秒（中位, 最慢）：取图 {:?}，补画 {:?}", mid(0), mid(1))); }
+                for n in 0..2 { save(&format!("badge-{name}-{n}")); set(spin[n * 5 + 4]); pump(170); }
+                set(0);
+                pump(200);
+                save(&format!("badge-{name}-none"));
             }
             // hosted 列出 Java / Python 程序；hosted:pin 先把能固定的都固定
             "hosted" => {

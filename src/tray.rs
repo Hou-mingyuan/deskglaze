@@ -3,7 +3,7 @@
 //! 因此本程序退出后所有图标仍在系统任务栏里。独立线程运行，界面卡顿不会拖慢其他应用。
 use std::collections::HashMap;
 use std::sync::atomic::*;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -69,9 +69,16 @@ pub struct Icon {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool }
+pub struct Task { pub progress: u32, pub state: u32, pub overlay: bool, /** 角标图是第几张，图在 PICS 里；0 是没有图 */ pub pic: u64 }
 
 impl Task {
+    /// 和之前比，要告诉界面什么。看不出变化就不用说：有的应用角标是动画，每秒要设几十次。
+    /// real 是角标画应用给的图，这时换一帧也只补画角标，不重画整条 Dock
+    fn news(self, was: Task, real: bool) -> Option<usize> {
+        let face = |t: Task| (t.progress, t.state, t.overlay, real && t.pic != 0);
+        if face(self) != face(was) { return Some(crate::NOTE_TASKS); }
+        (real && self.pic != was.pic).then_some(crate::NOTE_BADGE)
+    }
     /// 进度条画哪一段：(起点, 长度)，都是占全长的比例。min 是最短画多少
     pub fn span(&self, min: f32) -> (f32, f32) {
         // 只说在忙、没说做到哪了：一小段来回走。省电时停在中间
@@ -127,6 +134,11 @@ fn sweep(t: f32) -> (f32, f32) {
 
 pub static ICONS: LazyLock<Mutex<Vec<Icon>>> = LazyLock::new(Default::default);
 pub static TASKS: LazyLock<Mutex<HashMap<isize, Task>>> = LazyLock::new(Default::default);
+/// 应用给的角标图，预乘的 BGRA；换了图 rev 就变，at 是取下它的时间
+pub struct Pic { pub rev: u64, pub size: u32, pub px: Vec<u8>, pub at: Instant }
+pub static PICS: LazyLock<Mutex<HashMap<isize, Arc<Pic>>>> = LazyLock::new(Default::default);
+/// 角标画应用给的图；关着时只画一个点
+static BADGES: AtomicBool = AtomicBool::new(false);
 static OWN: AtomicIsize = AtomicIsize::new(0);
 static BAND: AtomicIsize = AtomicIsize::new(0);
 static UI: AtomicIsize = AtomicIsize::new(0);
@@ -345,6 +357,7 @@ pub fn stop() {
         unsafe { SendMessageTimeoutW(o, WM_CLOSE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None); }
         ICONS.lock().unwrap().clear();
         TASKS.lock().unwrap().clear();
+        PICS.lock().unwrap().clear();
     }
 }
 
@@ -679,21 +692,46 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
+/// 收下窗口的角标图，返回它是第几张，0 是没有。
+/// 消息里的图标是系统为这一次临时复制的，发完就销毁，必须当场取；句柄每次都不同，认不出是不是同一张，只能比像素
+fn grab(h: isize, icon: isize) -> u64 {
+    if icon == 0 { PICS.lock().unwrap().remove(&h); return 0; }
+    let old = PICS.lock().unwrap().get(&h).cloned();
+    // 只画点时用不上图，不跟着动画逐帧取，一秒最多取一次；很少换的角标这样也都留下了，打开开关马上就有
+    if !BADGES.load(Ordering::Relaxed) && old.as_ref().is_some_and(|p| p.at.elapsed() < Duration::from_secs(1)) { return 0; }
+    let Some((size, px)) = crate::gfx::hicon_pixels(HICON(icon as _)) else { return 0 };
+    let rev = match old { Some(p) if p.px == px => p.rev, _ => REV.fetch_add(1, Ordering::Relaxed) };
+    PICS.lock().unwrap().insert(h, Arc::new(Pic { rev, size, px, at: Instant::now() }));
+    rev
+}
+/// 开关「角标画应用给的图」。关着时没取的图事后补不回来，刚打开时告诉应用「任务栏按钮建好了」，它会再设一遍
+pub fn badges(on: bool) {
+    if BADGES.swap(on, Ordering::Relaxed) || !on { return; }
+    let m = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+    let late: Vec<isize> = TASKS.lock().unwrap().iter().filter(|(_, t)| t.overlay && t.pic == 0).map(|(h, _)| *h).collect();
+    for h in late { unsafe { let _ = SendNotifyMessageW(HWND(h as _), m, WPARAM(0), LPARAM(0)); } }
+}
+/// 收下一条进度 / 角标消息，what 是 WM_USER 之后的编号；返回要告诉界面什么
+pub fn heed(h: isize, what: u32, v: isize) -> Option<usize> {
+    if !matches!(what, 64 | 65 | 79) { return None; }
+    // 取图较慢，不能占着锁
+    let pic = if what == 79 { grab(h, v) } else { 0 };
+    let mut all = TASKS.lock().unwrap();
+    let t = all.entry(h).or_default();
+    let was = *t;
+    match what { 64 => t.value(v as u32), 65 => t.state = v as u32, _ => (t.overlay, t.pic) = (v != 0, pic) }
+    let news = t.news(was, BADGES.load(Ordering::Relaxed));
+    if all.len() > 64 {
+        let live = |k: &isize| unsafe { IsWindow(Some(HWND(*k as _))) }.as_bool();
+        all.retain(|k, _| live(k));
+        PICS.lock().unwrap().retain(|k, _| live(k));
+    }
+    news
+}
+
 unsafe extern "system" fn band_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if !(WM_USER..0x8000).contains(&m) { return DefWindowProcW(h, m, w, l); }
-    let (hw, v) = (w.0 as isize, l.0);
-    let mut hit = true;
-    {
-        let mut t = TASKS.lock().unwrap();
-        match m - WM_USER {
-            64 => t.entry(hw).or_default().value(v as u32),
-            65 => t.entry(hw).or_default().state = v as u32,
-            79 => t.entry(hw).or_default().overlay = v != 0,
-            _ => hit = false,
-        }
-        if hit && t.len() > 64 { t.retain(|k, _| IsWindow(Some(HWND(*k as _))).as_bool()); }
-    }
-    if hit { tell_ui(crate::NOTE_TASKS); }
+    if let Some(n) = heed(w.0 as isize, m - WM_USER, l.0) { tell_ui(n); }
     let ex = crate::taskbar::explorer_tray().map(|t| HWND(GetPropW(t, w!("TaskbandHWND")).0)).filter(|b| !b.0.is_null() && b.0 != h.0);
     forward(ex, m, w, l)
 }
@@ -809,6 +847,48 @@ mod tests {
             assert!(askable().contains(&(std::process::id(), h.0 as isize)));
             unsafe { let _ = DestroyWindow(h); }
         }
+    }
+    #[test]
+    fn badge_news() {
+        let icon = |id| unsafe { LoadIconW(None, id) }.unwrap().0 as isize;
+        let (a, b) = (icon(IDI_WARNING), icon(IDI_ERROR));
+        // 和认这条消息的应用一样：听说任务栏按钮重建了，就把现在的角标再设一遍
+        static NOW: AtomicIsize = AtomicIsize::new(0);
+        unsafe extern "system" fn app(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == RegisterWindowMessageW(w!("TaskbarButtonCreated")) { heed(h.0 as isize, 79, NOW.load(Ordering::SeqCst)); }
+            DefWindowProcW(h, m, w, l)
+        }
+        let win = unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app), hInstance: hi, lpszClassName: w!("DeskGlazeTestBadge"), ..Default::default() });
+            CreateWindowExW(Default::default(), w!("DeskGlazeTestBadge"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)
+        }.unwrap();
+        let h = win.0 as isize;
+        let set = |v: isize| { NOW.store(v, Ordering::SeqCst); heed(h, 79, v) };
+        let pic = || (TASKS.lock().unwrap()[&h].pic, PICS.lock().unwrap().get(&h).map_or(0, |p| p.rev));
+        let (all, only) = (Some(crate::NOTE_TASKS), Some(crate::NOTE_BADGE));
+        // 只画点：有没有角标变了才说，动画换多少帧都不吭声
+        badges(false);
+        assert_eq!([a, b, a, b, 0, 0, a].map(set), [all, None, None, None, all, None, all]);
+        // 隔很久才来的那张留着；紧接着又换的没取，不能拿旧图冒充，打开开关时请应用再设一遍
+        let (now, kept) = pic();
+        assert!(now != 0 && now == kept);
+        set(b);
+        assert_eq!(pic(), (0, kept));
+        badges(true);
+        assert!(pic().0 > kept && pic().0 == pic().1);
+        // 画应用的图：换帧只补画角标；同一张反复设置不算换，哪怕句柄不同
+        let copy = unsafe { CopyIcon(HICON(b as _)) }.unwrap();
+        assert_eq!([b, a, a, b, copy.0 as isize].map(set), [None, only, None, only, None]);
+        // 取不到图就退回画点，再取到又变回来
+        unsafe { let _ = DestroyIcon(copy); }
+        assert_eq!([copy.0 as isize, a, 0].map(set), [all, all, all]);
+        assert_eq!(pic(), (0, 0));
+        // 进度也一样，没变就不说；不认识的消息不理会
+        assert_eq!([(64, 500), (64, 500), (65, 4), (65, 4), (65, 0), (70, 1)].map(|(k, v)| heed(h, k, v)), [all, None, all, None, all, None]);
+        badges(false);
+        unsafe { let _ = DestroyWindow(win); }
+        TASKS.lock().unwrap().remove(&h);
     }
     #[test]
     fn missed_add() {
@@ -975,7 +1055,7 @@ mod task_tests {
         assert!(v.iter().any(|a| *a < 0.01) && v.iter().any(|a| *a > 1.0 - SWEEP - 0.01));
         // 来回走，不会突然跳回开头
         assert!(v.windows(2).all(|w| (w[0] - w[1]).abs() < 0.05));
-        let t = |state, progress| Task { state, progress, overlay: false }.span(0.03);
+        let t = |state, progress| Task { state, progress, ..Default::default() }.span(0.03);
         assert!(t(1, 0).1 < 0.5 && t(1, 65534).1 < 0.5);
         assert_eq!((t(2, 0), t(2, 32767), t(4, 65534)), ((0.0, 0.03), (0.0, 0.5), (0.0, 1.0)));
     }

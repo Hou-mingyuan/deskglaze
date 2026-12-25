@@ -208,6 +208,8 @@ pub struct Dock {
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     /// 不确定进度里来回走的那一段
     pub sweep: tray::Sweep,
+    /// 叠在画好的 Dock 上的角标图
+    spots: Vec<Spot>,
     wheel: Instant,
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
@@ -220,6 +222,33 @@ const PAD: f32 = 7.0;
 const FOOT: f32 = 9.0;
 const SEP: f32 = 13.0;
 
+/// 自检用：整条重画、只补角标的次数
+#[cfg(feature = "shot")]
+pub static DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+#[cfg(feature = "shot")]
+fn drawn(i: usize) { DRAWN[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
+/// 一个角标图：哪个窗口的、在 Dock 窗口里的物理像素 (左, 上, 边长)、盖住的原来的像素、画的是第几张。
+/// 应用拿它做动画时每秒换几十张，换图只改这一小块，不重画整条 Dock
+struct Spot { win: isize, at: (i32, i32, i32), under: Vec<u8>, rev: u64 }
+impl Spot {
+    fn new(px: &mut [u8], size: (i32, i32), win: isize, at: (i32, i32, i32), p: &tray::Pic) -> Spot {
+        let under = Self::rows(size, at).flat_map(|r| px[r].to_vec()).collect();
+        lay(px, size, at, p.size, &p.px);
+        Spot { win, at, under, rev: p.rev }
+    }
+    fn turn(&mut self, px: &mut [u8], size: (i32, i32), p: &tray::Pic) {
+        let mut k = 0;
+        for r in Self::rows(size, self.at) { let n = r.len(); px[r].copy_from_slice(&self.under[k..k + n]); k += n; }
+        lay(px, size, self.at, p.size, &p.px);
+        self.rev = p.rev;
+    }
+    /// 露在窗口里的每一行，是像素里的哪一段
+    fn rows((w, h): (i32, i32), (x, y, n): (i32, i32, i32)) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (y.clamp(0, h)..(y + n).clamp(0, h)).map(move |j| ((j * w + x.clamp(0, w)) * 4) as usize..((j * w + (x + n).clamp(0, w)) * 4) as usize)
+    }
+}
+
 impl Dock {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Dock> {
         let surf = Surface::new(g, SURF_CLASS, false, scale)?;
@@ -229,7 +258,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -489,6 +518,7 @@ impl App {
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
+        self.dock.spots.clear();
         if self.full { return; }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
@@ -571,6 +601,7 @@ impl App {
         }
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
+        let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
@@ -588,10 +619,12 @@ impl App {
         let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
-        let apart = self.busy && slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
-        let mut runs = vec![];
-        surf.draw(&self.g, |g| {
-            if slide > h { return; }
+        let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
+        let apart = self.busy && still;
+        let (mut runs, mut spots) = (vec![], vec![]);
+        surf.draw_then(&self.g, 255, None, |g| {
+            let mut tags = vec![];
+            if slide > h { return tags; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 { g.origin.set(Some((ox, oy, s))); }
             g.plate(out(plate), rad, (c.style, c.alpha));
@@ -642,9 +675,16 @@ impl App {
                     if p.state == 1 && apart { runs.push(R::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, 3.0)); }
                     else { g.fill(R::new(b.x + 1.0 + (b.w - 2.0) * at, b.y + 1.0, (b.w - 2.0) * f, 3.0), 1.5, col); }
                 }
-                // 角标：标题未读数 > 应用设置的叠加图标 / 请求注意
+                // 应用给的角标图：和系统任务栏一样叠在右下角，有进度条时放在它上面
+                let own = it.wins.iter().find_map(|h| tk.get(h).filter(|t| t.pic != 0).and_then(|_| pics.get(h)).map(|q| (*h, q)));
+                if let Some((hw, q)) = own {
+                    let n = r.h * 0.44;
+                    let b = R::new(r.x + r.w - n * 0.9, r.y + r.h * if p.is_some() { 0.78 } else { 1.04 } - n, n, n);
+                    if still { tags.push((hw, q.clone(), b)); } else if let Some(k) = g.bitmap(q.size, &q.px) { g.image(&k, b, op); }
+                }
+                // 角标：标题未读数 > 应用设置的叠加图标（没有图可画时）/ 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
-                let dot = it.wins.iter().any(|h| flash.contains(h) || tk.get(h).is_some_and(|t| t.overlay)) || crate::notify::waiting(&it.exe);
+                let dot = it.wins.iter().any(|h| flash.contains(h) || own.is_none() && tk.get(h).is_some_and(|t| t.overlay)) || crate::notify::waiting(&it.exe);
                 if n.is_some() || dot {
                     let bh = (r.h * 0.34).clamp(13.0, 22.0);
                     let t = n.unwrap_or_default();
@@ -675,9 +715,26 @@ impl App {
                 g.stroke(b.inset(0.5), q, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }, 0.8);
                 g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
             }
-        });
+            #[cfg(feature = "shot")]
+            drawn(0);
+            tags
+        }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
+    }
+    /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管
+    pub fn dock_badges(&mut self) {
+        let Dock { surf, spots, dirty, .. } = &mut self.dock;
+        if spots.is_empty() || *dirty || !surf.shown.get() { return; }
+        let pics = tray::PICS.lock().unwrap().clone();
+        for p in spots {
+            let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) else { continue };
+            let (x, y, n) = p.at;
+            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, q));
+            #[cfg(feature = "shot")]
+            drawn(1);
+        }
     }
 
     // ---------- 交互 ----------
@@ -1110,6 +1167,23 @@ mod tests {
         assert!(meets(r(-8, -8, 2568, 1608), d) && meets(r(1000, 800, 1400, 1530), d));
         // 并排在旁边、在上方、只有隐形边框擦到的都不算
         assert!(!meets(r(0, 800, 908, 1600), d) && !meets(r(1000, 100, 1400, 1501), d));
+    }
+    #[test]
+    fn badge_leaves_no_trace() {
+        // 底下是每个像素都不同的画面，一处角标在中间，一处有一半伸出窗口
+        let size = (40, 30);
+        let back: Vec<u8> = (0..40 * 30).flat_map(|i: i32| [i as u8, (i * 3) as u8, (i * 7) as u8, 255]).collect();
+        let pic = |size: u32, c: [u8; 4]| tray::Pic { rev: c[3] as u64 + 1, size, px: c.repeat((size * size) as usize), at: Instant::now() };
+        for at in [(8, 6, 21), (30, 20, 21), (-5, -4, 13), (60, 60, 9)] {
+            let mut px = back.clone();
+            let mut p = Spot::new(&mut px, size, 1, at, &pic(16, [0, 0, 200, 255]));
+            assert_eq!(px == back, at.0 == 60);
+            // 换了好几张，再换成全透明的：和没画过一样
+            for c in [[0, 90, 0, 90], [9, 9, 9, 255]] { p.turn(&mut px, size, &pic(32, c)); }
+            let q = pic(16, [0; 4]);
+            p.turn(&mut px, size, &q);
+            assert!(px == back && p.rev == q.rev, "{at:?}");
+        }
     }
     #[test]
     fn magnify_keeps_point_under_mouse() {
