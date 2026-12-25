@@ -831,7 +831,7 @@ impl App {
 
 fn is_app(f: &str) -> bool { let l = f.to_lowercase(); l.ends_with(".lnk") || l.ends_with(".exe") }
 /// 除应用外，文件夹和网址快捷方式也能固定
-fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
+pub fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
 
 /// Dock 小组件：封面 / 环形进度 / 图标加文字 / 大字加小字
 fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {

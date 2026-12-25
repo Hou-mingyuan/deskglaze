@@ -11,6 +11,11 @@ pub struct Pin {
     pub icon: String,
 }
 
+/// 应用面板里的分组：名称，以及里面的应用标识、文件或文件夹路径
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group { pub name: String, pub items: Vec<String> }
+/// 分组名去掉配置文件里有特殊含义的字符，过长的截短
+pub fn group_name(s: &str) -> String { s.replace(['|', '\n', '\r'], " ").trim().chars().take(24).collect::<String>().trim().into() }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
@@ -85,7 +90,7 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -164,6 +169,8 @@ pub struct Config {
     /// 应用面板里不显示的应用、改过的分类
     pub hidden: Vec<String>,
     pub kinds: Vec<(String, u8)>,
+    /// 应用面板里自己建的分组
+    pub groups: Vec<Group>,
     /// 不弹横幅的应用
     pub mutes: Vec<String>,
     /// 托盘图标：(程序，或「程序:第几个」单独指定其中一个, 常驻显示 / 收进「更多」)
@@ -212,7 +219,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
         }
     }
 }
@@ -272,6 +279,8 @@ impl Config {
                     if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
                 }
                 "hide" => c.hidden.push(v.into()),
+                "group" => { c.group_new(v); }
+                "group_item" => if let Some((g, t)) = v.split_once('|') { c.group_put(g, t.trim()); },
                 "mute" => c.mutes.push(v.into()),
                 "tray" => if let Some((k, on)) = v.rsplit_once('|') { c.trays.push((k.into(), on.trim() == "1")); },
                 "tray_order" => if !v.is_empty() && !c.tray_order.iter().any(|x| x == v) { c.tray_order.push(v.into()); },
@@ -317,6 +326,10 @@ impl Config {
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
+        for g in &self.groups {
+            s += &format!("group={}\n", g.name);
+            for t in &g.items { s += &format!("group_item={}|{t}\n", g.name); }
+        }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
         for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
         for k in &self.tray_order { s += &format!("tray_order={k}\n"); }
@@ -402,6 +415,26 @@ impl Config {
         self.clock = self.clock.replace(":ss", "");
         if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
     }
+    /// 建一个分组；已有同名的就用原来那个
+    pub fn group_new(&mut self, name: &str) {
+        let n = group_name(name);
+        if !n.is_empty() && !self.groups.iter().any(|g| g.name == n) { self.groups.push(Group { name: n, items: vec![] }); }
+    }
+    /// 改名；名字空着或与别的分组重复时不改
+    pub fn group_rename(&mut self, old: &str, name: &str) -> bool {
+        let n = group_name(name);
+        if n.is_empty() || n != old && self.groups.iter().any(|g| g.name == n) { return false; }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == old) { g.name = n; }
+        true
+    }
+    /// 放进分组。只记路径，不移动文件
+    pub fn group_put(&mut self, name: &str, t: &str) {
+        if t.is_empty() { return; }
+        self.group_new(name);
+        let n = group_name(name);
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == n) { if !g.items.iter().any(|x| x == t) { g.items.push(t.into()); } }
+    }
+    pub fn group_take(&mut self, name: &str, t: &str) { if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) { g.items.retain(|x| x != t); } }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
     pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
     /// 记下某个托盘图标常驻或收起
@@ -520,6 +553,17 @@ mod tests {
         c.ctl_flip(c.control[1]);
         assert_eq!(ids(&Config::parse(&c.text())), "wifi,sound,stats,shot");
     }
+    #[test]
+    fn groups() {
+        let mut c = Config::parse("group=空的\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|D:\\a b.docx\ngroup_item=工作|shell:AppsFolder\\x!App\n");
+        assert_eq!(c.groups.iter().map(|g| (&g.name[..], g.items.len())).collect::<Vec<_>>(), [("空的", 0), ("工作", 2)]);
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+        assert!(!c.group_rename("空的", "工作") && !c.group_rename("空的", " | ") && c.group_rename("空的", "a|b"));
+        c.group_take("工作", "D:\\a b.docx");
+        assert_eq!((&c.groups[0].name[..], c.groups[1].items.len()), ("a b", 1));
+        assert_eq!(Config::parse(&c.text()).groups, c.groups);
+    }
+
     #[test]
     fn time() {
         let t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 5, wDayOfWeek: 6, wHour: 0, wMinute: 7, wSecond: 9, wMilliseconds: 0 };

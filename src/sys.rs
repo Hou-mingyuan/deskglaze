@@ -390,8 +390,9 @@ pub fn ime(fg: HWND) -> String {
 
 // ---------- 全局快捷键 ----------
 
-/// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键
+/// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键；单独的「win」见 winkey.rs
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    if s.trim().eq_ignore_ascii_case("win") { return Some((MOD_WIN.0, crate::winkey::TAP.0 as u32)); }
     let (mut m, mut k) = (0, None);
     for p in s.to_lowercase().split('+').map(str::trim) {
         match p {
@@ -459,6 +460,7 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
         assert_eq!(parse_hotkey("alt+space"), Some((1, 0x20)));
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
+        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
     }
 }

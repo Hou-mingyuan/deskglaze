@@ -95,9 +95,33 @@ pub fn pick_file() {
         print!("{}", String::from_utf16_lossy(&b[..n]));
     }
 }
+/// 选择要放进分组的文件或文件夹，可以多选；每行输出一个
+pub fn pick_many(dir: bool) {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let pick = || -> windows::core::Result<Vec<String>> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            // 选中快捷方式时要它本身，不要它指向的文件
+            let o = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NODEREFERENCELINKS;
+            d.SetOptions(if dir { o | FOS_PICKFOLDERS } else { o })?;
+            d.SetTitle(&HSTRING::from(t!("group.pick")))?;
+            d.Show(None)?;
+            let v = d.GetResults()?;
+            (0..v.GetCount()?).map(|i| { let p = v.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?; let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); Ok(s) }).collect()
+        }
+    };
+    let Ok(v) = pick() else { return };
+    // 选完要把面板重新打开，先让出前台权限
+    unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
+    print!("{}", v.join("\n"));
+}
 /// 在工作线程调用：打开选择框并等待结果
-pub fn ask_file() -> Option<String> {
-    let c = Command::new(std::env::current_exe().ok()?).arg("--pick").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+pub fn ask_file() -> Option<String> { ask(&["--pick"]) }
+pub fn ask(args: &[&str]) -> Option<String> {
+    let c = Command::new(std::env::current_exe().ok()?).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
     unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(c.id()); }
     let o = c.wait_with_output().ok()?;
     Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())

@@ -523,6 +523,35 @@ pub fn run() {
                     say(format!("无线线程 开着时 {was} 关闭 1 秒后 {}", n()));
                 } else { save(&format!("wifi-{k}")); }
             }
+            // 新建分组（名字在冒号后）：起名、建好、分组菜单各存一张图
+            "group" => {
+                use launcher::Do;
+                with(|a| { if a.pop.is_none() { a.open_by_code(3); } a.run(popup::Act::Group(Do::New(String::new()))); for c in v.encode_utf16() { a.pop_char(c); } });
+                pump(1500);
+                save("group-name");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-done");
+                with(|a| a.run(popup::Act::Group(Do::Menu(v.into()))));
+                pump(300);
+                save("group-menu");
+                // 勾选应用：点第二个，再搜 chrome 按回车
+                with(|a| { a.sub = None; a.run(popup::Act::Group(Do::Apps(v.into()))); });
+                pump(1200);
+                with(|a| { let t = a.pop.as_ref().and_then(|p| p.find(&|x| matches!(x, popup::Act::Group(Do::Put(..))))); say(format!("第一个可选的格子 {}", t.is_some())); });
+                with(|a| { for c in "chrome".encode_utf16() { a.pop_char(c); } });
+                pump(200);
+                save("group-find");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(200);
+                with(|a| if let Some(popup::Act::Group(d @ Do::Put(..))) = a.pick_first("").map(|t| popup::Act::Group(Do::Put(v.into(), t))) { a.run(popup::Act::Group(d)); });
+                pump(200);
+                save("group-pick");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-end");
+                with(|a| { say(format!("分组 {:?}", a.cfg.groups)); a.sub = None; a.close_pop(); });
+            }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
@@ -685,7 +714,7 @@ pub fn run() {
             "wait" => { pump(v.parse().unwrap_or(1000)); }
             "save" => save(v),
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
-            "tab" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
+            "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "scroll" => { with(|a| if a.prefs.is_some() { a.in_prefs(|a| a.pop_wheel(-v.parse::<i32>().unwrap_or(0))) } else { a.pop_wheel(-v.parse::<i32>().unwrap_or(0)) }); }
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }

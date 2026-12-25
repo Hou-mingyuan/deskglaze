@@ -502,6 +502,23 @@ pub fn copy_files(v: &[String]) {
     // 15 = CF_HDROP
     unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
 }
+/// 剪贴板里复制的文件
+pub fn clip_files() -> Vec<String> {
+    use windows::Win32::System::DataExchange::*;
+    unsafe {
+        if OpenClipboard(None).is_err() { return vec![]; }
+        let v = GetClipboardData(15).map(|h| {
+            let d = HDROP(h.0);
+            (0..DragQueryFileW(d, u32::MAX, None)).map(|i| {
+                let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
+                let n = DragQueryFileW(d, i, Some(&mut b)) as usize;
+                String::from_utf16_lossy(&b[..n])
+            }).collect()
+        }).unwrap_or_default();
+        let _ = CloseClipboard();
+        v
+    }
+}
 /// 把文件拖出去（系统标准拖放，松手才返回）；返回是否放下了
 pub fn drag_files(v: &[String]) -> bool {
     use windows::Win32::System::Com::IDataObject;

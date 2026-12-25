@@ -168,7 +168,8 @@ impl Icons {
         let items = APPS.lock().unwrap().clone();
         let new = APPS_NEW.swap(false, SeqCst);
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
-        let gain = fresh.iter().any(|f| f.1.is_some()) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
+        // 分组里文件的图标不进缓存，每次现取
+        let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
         if !items.is_empty() && (new || gain) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
@@ -327,6 +328,8 @@ pub struct App {
     pub leave: bool,
     /// 这次点击只用来收起菜单，松开时不再触发
     eat: bool,
+    /// 分组里的文件，以及算出它们时的分组
+    pub extra: RefCell<(Vec<crate::config::Group>, Vec<crate::launcher::Item>)>,
     /// 应用使用统计，打开应用面板时更新
     pub used: Used,
     /// 搜索框光标的位置
@@ -433,7 +436,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
+            sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
@@ -486,10 +489,15 @@ impl App {
         for i in 1..=self.hot { unsafe { let _ = UnregisterHotKey(Some(self.ctl), i as i32); } }
         self.hot_bad.clear();
         self.hot = self.cfg.hotkeys.len();
+        let mut win = false;
         for (i, h) in self.cfg.hotkeys.iter().enumerate() {
-            let ok = sys::parse_hotkey(&h.keys).is_some_and(|(m, k)| unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, HOT_KEY_MODIFIERS(m) | MOD_NOREPEAT, k) }.is_ok());
+            let key = sys::parse_hotkey(&h.keys);
+            let ok = key.is_some_and(|(m, k)| unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, HOT_KEY_MODIFIERS(m) | MOD_NOREPEAT, k) }.is_ok());
             if !ok { log(&format!("快捷键不可用: {}", h.keys)); self.hot_bad.push(h.keys.clone()); }
+            win |= ok && key.is_some_and(|k| k.1 == crate::winkey::TAP.0 as u32);
         }
+        // 离屏自检不碰键盘
+        crate::winkey::set(win && !cfg!(feature = "shot"));
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
     /// 插件不在顶栏显示时锚在屏幕中间上方
@@ -1356,7 +1364,7 @@ impl App {
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
-                for (k, f) in v { self.set_icon(&k, f); }
+                for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
             }
             _ => {}
         }

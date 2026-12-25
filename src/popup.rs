@@ -33,7 +33,7 @@ pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
-    App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
+    App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), Shift(u8, i32),
     Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 拉高
@@ -992,16 +992,31 @@ impl App {
         match (b, a) {
             (0, a) => self.run(a),
             (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
+            (1, a @ Act::Group(crate::launcher::Do::Menu(_))) => self.run(a),
             (1, Act::App(t)) => {
-                let n = app::APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.name.clone()).unwrap_or_default();
+                let n = self.apps_all().iter().find(|a| a.target == t).map(|a| a.name.clone()).unwrap_or_default();
+                let mut own = vec![mi(t!("group.to"), Act::Group(crate::launcher::Do::To(t.clone()))).hint("›")];
+                own.extend(self.cfg.groups.iter().filter(|g| g.items.contains(&t)).map(|g| mi(&t!("group.take", shorten(&g.name, 20)), Act::Group(crate::launcher::Do::Take(g.name.clone(), t.clone())))));
                 let key = tasks::target_key(&t);
                 let pinned = self.dock.items.iter().any(|i| i.pinned && (i.target == t || i.key == key));
-                let m = vec![
+                // 分组里的文件：没有管理员运行、分类这些
+                if !t.starts_with(crate::launcher::PREFIX) && self.cfg.groups.iter().any(|g| g.items.contains(&t)) {
+                    let mut m = vec![mi(t!("menu.open"), Act::App(t.clone())), mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{t}\""))), sep()];
+                    if pinned { m.push(mi(t!("menu.unpin"), Act::Unpin(key))); } else if !t.starts_with("\\\\") && crate::dock::can_pin(&t) { m.push(mi(t!("menu.pin"), Act::PinApp(n, t.clone()))); }
+                    m.push(mi(t!("menu.icon"), Act::PickIcon(t.clone())));
+                    if self.cfg.image(&t).is_some() { m.push(mi(t!("menu.icon.reset"), Act::ClearIcon(t.clone()))); }
+                    m.push(sep());
+                    m.extend(own);
+                    return self.open_sub(m, x, y);
+                }
+                let mut m = vec![
                     mi(t!("menu.open"), Act::App(t.clone())), mi(t!("menu.admin"), Act::Launch(format!("runas:{t}"), String::new())), sep(),
                     if pinned { mi(t!("menu.unpin"), Act::Unpin(key)) } else { mi(t!("menu.pin"), Act::PinApp(n, t.clone())) },
                     mi(t!("menu.kind"), Act::KindMenu(t.clone())).hint("›"), mi(t!("menu.icon"), Act::PickIcon(t.clone())),
                     if self.cfg.image(&t).is_some() { mi(t!("menu.icon.reset"), Act::ClearIcon(t.clone())) } else { sep() }, mi(t!("menu.apps.hide"), Act::AppsHide(t)),
                 ];
+                // 放在「更改分类」后面
+                m.splice(5..5, own);
                 self.open_sub(m, x, y);
             }
             (1, a @ (Act::NoteOpen(..) | Act::NoteGroup(_))) if !toast => {
@@ -1067,6 +1082,17 @@ impl App {
         match (VIRTUAL_KEY(k), &p.kind) {
             (VK_BACK, Kind::Settings) => self.edit(|s| { s.pop(); }),
             (VK_RETURN | VK_ESCAPE, Kind::Settings) => self.commit(),
+            // 正在给分组勾选应用：回车勾选搜到的第一个，没在搜索就是选完了
+            (VK_RETURN, Kind::Apps) if crate::launcher::picking(p).is_some() => {
+                let (n, q) = (crate::launcher::picking(p).unwrap_or("").to_string(), std::mem::take(&mut p.query));
+                if q.trim().is_empty() { return self.group_do(crate::launcher::Do::Done); }
+                p.scroll = 0.0;
+                match self.pick_first(&q) { Some(t) => self.group_do(crate::launcher::Do::Put(n, t)), None => self.draw_pop() }
+            }
+            (VK_ESCAPE, Kind::Apps) if crate::launcher::picking(p).is_some() && !p.query.is_empty() => { p.query.clear(); p.scroll = 0.0; self.draw_pop(); }
+            // 正在给分组起名
+            (VK_ESCAPE, Kind::Apps) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
+            (VK_RETURN, Kind::Apps) if p.page.is_some() => self.group_named(),
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.scroll = 0.0; self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
@@ -1136,7 +1162,7 @@ impl App {
             Act::AppsTab(i) => {
                 self.cfg.apps_tab = *i;
                 self.cfg.save();
-                if let Some(p) = &mut self.pop { p.query.clear(); p.scroll = 0.0; }
+                if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); p.scroll = 0.0; }
                 return self.draw_pop();
             }
             Act::TrayEdit => { if let Some(p) = &mut self.pop { p.tab ^= 1; } return self.draw_pop(); }
@@ -1147,6 +1173,12 @@ impl App {
                 self.draw_bars();
                 self.draw_prefs();
                 return self.draw_pop();
+            }
+            Act::Group(d) => {
+                let d = d.clone();
+                // 从右键菜单里点的：先收起菜单，面板留着（To 是展开下一级）
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) && !matches!(d, crate::launcher::Do::To(_)) { self.close_pop(); }
+                return self.group_do(d);
             }
             Act::AppsJump(y) => { if let Some(p) = &mut self.pop { p.scroll = *y; } return self.draw_pop(); }
             Act::AppsFocus => { if let Some(p) = &self.pop { unsafe { let _ = SetForegroundWindow(p.surf.hwnd); let _ = SetFocus(Some(p.surf.hwnd)); } } return self.apps_focus(); }
@@ -1163,7 +1195,7 @@ impl App {
                 let m = self.pop.as_ref().map(|p| p.mouse).unwrap_or_default();
                 return self.open_sub(v, (m.0 * self.scale) as i32, (m.1 * self.scale) as i32);
             }
-            Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps | Kind::Monitor, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll) = (*i, 0.0); p.query.clear(); } return self.draw_pop(); }
+            Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps | Kind::Monitor, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll, p.page) = (*i, 0.0, None); p.query.clear(); } return self.draw_pop(); }
             Act::Goto(i) => { let i = *i; self.sub = None; if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.leave = true; self.close_pop(); } self.open_prefs(); return self.in_prefs(|s| s.setting(Act::Tab(i))); }
             Act::Monitor => {
                 let w = (self.screen.right - self.screen.left) as f32 / self.scale;
@@ -1278,6 +1310,82 @@ impl App {
             Act::Tray(h, u) => self.tray_click(h, u, 0),
             _ => {}
         }
+    }
+
+    // ---------- 应用面板的分组 ----------
+
+    /// 让搜索框改为输入分组名：page 以 + 开头是新建（后面是要放进去的目标），以 = 开头是改名（后面是原名）。
+    /// 以 * 开头是给这个分组勾选应用，搜索框照常搜索
+    fn group_ask(&mut self, page: String) {
+        // 从菜单里点的时候，面板暂存在 sub 里
+        for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.page, p.scroll) = (Some(page.clone()), 0.0); p.query.clear(); } }
+    }
+    /// 名字输好了
+    fn group_named(&mut self) {
+        let Some((k, name)) = self.pop.as_ref().and_then(|p| Some((p.page.clone()?, config::group_name(&p.query)))) else { return };
+        if name.is_empty() { return; }
+        let mut tab = None;
+        if let Some(old) = k.strip_prefix('=') { if !self.cfg.group_rename(old, &name) { return; } } else {
+            self.cfg.group_new(&name);
+            self.cfg.group_put(&name, &k[1..]);
+            self.cfg.apps_tab = 4;
+            // 分栏样式里分组排在常用、全部后面
+            tab = Some(if self.cfg.apps_view == 4 { 2 + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
+        }
+        self.cfg.save();
+        if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); p.tab = tab.unwrap_or(p.tab); }
+        self.draw_pop();
+    }
+    fn group_do(&mut self, d: crate::launcher::Do) {
+        use crate::launcher::Do;
+        match d {
+            Do::Menu(n) => {
+                let go = |t: &str, d| mi(t, Act::Group(d));
+                let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
+                let m = vec![head(&n), go(t!("group.apps"), Do::Apps(n.clone())), go(t!("group.files"), Do::Pick(n.clone(), false)), go(t!("group.folders"), Do::Pick(n.clone(), true)), go(t!("group.paste"), Do::Paste(n.clone())), sep(), go(t!("group.rename"), Do::Rename(n)), mi(t!("group.del"), del).hint("›")];
+                let at = self.pop.as_ref().map(|p| p.mouse).unwrap_or_default();
+                return self.open_sub(m, (at.0 * self.scale) as i32, (at.1 * self.scale) as i32);
+            }
+            Do::To(t) => {
+                let mut v = vec![head(t!("group.to"))];
+                for g in &self.cfg.groups {
+                    let on = g.items.contains(&t);
+                    v.push(mi(&g.name, Act::Group(if on { Do::Take(g.name.clone(), t.clone()) } else { Do::Put(g.name.clone(), t.clone()) })).check(on));
+                }
+                v.extend([sep(), mi(t!("group.new"), Act::Group(Do::New(t)))]);
+                if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
+                return self.draw_pop();
+            }
+            Do::Apps(n) => self.group_ask(format!("*{n}")),
+            Do::Done => if let Some(p) = &mut self.pop { (p.page, p.scroll) = (None, 0.0); p.query.clear(); },
+            Do::New(t) => self.group_ask(format!("+{t}")),
+            Do::Rename(n) => self.group_ask(format!("={n}")),
+            Do::Put(n, t) => self.cfg.group_put(&n, &t),
+            Do::Take(n, t) => self.cfg.group_take(&n, &t),
+            Do::Del(n) => self.cfg.groups.retain(|g| g.name != n),
+            Do::Paste(n) => for f in tasks::clip_files() { self.cfg.group_put(&n, &f); },
+            Do::Pick(n, dir) => {
+                self.leave = self.sub.is_some();
+                let ui = self.ctl.0 as isize;
+                std::thread::spawn(move || {
+                    let Some(f) = crate::helper::ask(&["--pick", if dir { "folder" } else { "files" }]) else { return };
+                    PICKED.lock().unwrap().push((format!("{}{n}", crate::launcher::PICK), f));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+                return;
+            }
+        }
+        self.cfg.save();
+        // 菜单收起后面板由 in_sub 重画；直接在面板上点的在这里重画
+        self.draw_pop();
+    }
+    /// 选好了要放进分组的文件（每行一个）：放进去，再打开面板给主人看
+    pub fn group_picked(&mut self, n: &str, files: &str) {
+        for f in files.lines() { self.cfg.group_put(n, f.trim()); }
+        self.cfg.apps_tab = 4;
+        self.cfg.save();
+        let open = self.on_pop(|a| { let on = matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })); if on { a.draw_pop(); } on });
+        if !open { unsafe { let _ = PostMessageW(Some(self.ctl), WM_OPEN, WPARAM(3), LPARAM(0)); } }
     }
 
     /// 溢出面板里右键托盘图标：保持面板不收起，等应用的右键菜单结束后再归还焦点或收起

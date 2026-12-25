@@ -17,14 +17,30 @@ pub const KINDS: [&str; 9] = ["kind.ai", "kind.social", "kind.office", "kind.web
 pub const VIEWS: [&str; 7] = ["view.grid", "view.list", "view.full", "view.start", "view.columns", "view.compact", "view.search"];
 const TINT: [u32; 9] = [0x7A5AF8, 0x30B94D, 0x0A84FF, 0x32ADE6, 0x5E5CE6, 0xFF375F, 0xFF9F0A, 0x8E8E93, 0x64748B];
 const SIGN: [u32; 9] = [0xE99A, 0xE8BD, 0xE8A5, 0xE774, 0xE943, 0xE8B2, 0xE7FC, 0xE90F, 0xECAA];
-const TABS: [&str; 4] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind"];
+const TABS: [&str; 5] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind", "apps.tab.group"];
+
+/// 分组的操作；第一个参数是分组名（New、To 是要放进去的目标，可以为空）
+#[derive(Clone, Debug)]
+pub enum Do { New(String), Rename(String), Menu(String), To(String), Put(String, String), Take(String, String), /** 在面板里勾选应用 */ Apps(String), /** 勾选完了 */ Done, /** 选文件（假）/ 文件夹（真） */ Pick(String, bool), Paste(String), Del(String) }
+/// 选好的文件记在 PICKED 里时，键的前缀
+pub const PICK: &str = "group>";
+/// 正在给哪个分组勾选应用（page 以 * 开头，后面是分组名）
+pub fn picking(p: &Popup) -> Option<&str> { p.page.as_deref()?.strip_prefix('*') }
+/// 正在给分组起名
+fn naming(p: &Popup) -> bool { p.page.is_some() && picking(p).is_none() }
+/// 正在给分组起名时，搜索框里是名字，不拿去搜索
+fn query(p: &Popup) -> &str { if naming(p) { "" } else { &p.query } }
+/// 能放进分组的应用：(在 all 里的下标)，文件不算
+fn choices(all: &[Item], q: &str, c: &Config, used: &Used) -> Vec<usize> {
+    sections(all, q, 1, c, used, now()).into_iter().flat_map(|s| s.1).filter(|k| all[*k].target.starts_with(PREFIX)).collect()
+}
 const DAY: u64 = 864_000_000_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
     pub name: String,
     pub target: String,
-    /// 0 应用 1 系统管理工具、附属入口 2 卸载程序、文档、网址、文件夹
+    /// 0 应用 1 系统管理工具、附属入口 2 卸载程序、文档、网址、文件夹 3 主人放进分组的文件
     pub tier: u8,
     /// KINDS 下标
     pub kind: u8,
@@ -38,6 +54,12 @@ impl Item {
     /// id 是 AppsFolder 里的标识，path / args 是快捷方式指向的目标
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
         Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name) }
+    }
+    /// 分组里的文件或文件夹。只看路径，不访问磁盘：网络位置可能很慢
+    fn file(path: &str) -> Item {
+        let f = path.trim_end_matches('\\').rsplit('\\').next().filter(|f| !f.is_empty() && !f.ends_with(':')).unwrap_or(path);
+        let name = f.rsplit_once('.').filter(|x| ["lnk", "url", "exe"].contains(&x.1.to_lowercase().as_str())).map_or(f, |x| x.0);
+        Item { name: name.into(), target: path.into(), tier: 3, kind: 8, py: initials(name), full: crate::pinyin::read(name) }
     }
     pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}|{}", self.tier, self.kind, self.py, self.full)] }
     pub fn unpack(name: String, target: String, s: &str) -> Item {
@@ -199,12 +221,14 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
     let q = q.trim().to_lowercase();
     let find = !q.is_empty();
     // 系统管理工具平时不列出，但能搜到
-    let ok = |i: &Item| (i.tier == 0 || i.tier == 1 && (c.apps_tools || find) || i.tier == 2 && c.apps_junk) && !c.hidden.contains(&i.target);
+    let ok = |i: &Item| (i.tier == 0 || i.tier == 1 && (c.apps_tools || find) || i.tier == 2 && c.apps_junk || i.tier == 3 && find) && !c.hidden.contains(&i.target);
     if find {
         let mut v: Vec<(u8, u8, usize)> = all.iter().enumerate().filter(|x| ok(x.1)).filter_map(|(k, i)| rank(i, &q).map(|r| (r, i.tier, k))).collect();
         v.sort();
         return if v.is_empty() { vec![] } else { vec![(String::new(), v.into_iter().map(|x| x.2).collect())] };
     }
+    // 空的分组也列出来，才好往里放东西
+    if tab == 4 { return c.groups.iter().map(|g| (g.name.clone(), g.items.iter().filter_map(|t| all.iter().position(|i| i.target == *t)).collect())).collect(); }
     let list: Vec<usize> = (0..all.len()).filter(|&k| ok(&all[k])).collect();
     let mut out: Vec<(String, Vec<usize>)> = match tab {
         0 => {
@@ -324,11 +348,24 @@ pub fn shrink((s, px): Pixels, n: u32) -> Pixels {
 // ---------- 界面 ----------
 
 impl App {
+    /// 全部应用，加上分组里的文件
+    pub fn apps_all(&self) -> Vec<Item> {
+        let mut v = APPS.lock().unwrap().clone();
+        let mut e = self.extra.borrow_mut();
+        if e.0 != self.cfg.groups {
+            let mut f: Vec<&String> = self.cfg.groups.iter().flat_map(|g| &g.items).filter(|t| !t.starts_with(PREFIX)).collect();
+            f.sort();
+            f.dedup();
+            *e = (self.cfg.groups.clone(), f.into_iter().map(|t| Item::file(t)).collect());
+        }
+        v.extend(e.1.iter().cloned());
+        v
+    }
     /// 当前要显示的分组
     fn shelves(&self, all: &[Item], q: &str) -> Vec<(String, Vec<usize>)> { sections(all, q, self.cfg.apps_tab, &self.cfg, &self.used, now()) }
     /// 回车启动的那一个
     pub fn apps_first(&self, q: &str) -> Option<String> {
-        let all = APPS.lock().unwrap();
+        let all = self.apps_all();
         self.shelves(&all, q).first().and_then(|s| s.1.first()).map(|i| all[*i].target.clone())
     }
 
@@ -402,14 +439,15 @@ impl App {
             g.fill(s, g.soft(11.0), g.track());
             g.stroke(s.inset(0.5), g.soft(11.0), g.accent, 1.2);
         }
-        g.glyph(0xE721, R::new(s.x + 6.0, s.y, f * 2.0, s.h), f, g.fg2());
+        let naming = naming(p);
+        g.glyph(if naming { 0xE8B7 } else { 0xE721 }, R::new(s.x + 6.0, s.y, f * 2.0, s.h), f, g.fg2());
         hits.push((s, Act::AppsFocus));
         let lead = 10.0 + f * 2.0;
         // 太长时显示末尾，光标始终可见
         let mut q = &p.query[..];
         while g.width(q, f, false) > s.w - lead - 40.0 { let mut c = q.chars(); c.next(); q = c.as_str(); }
         let cx = s.x + lead + if q.is_empty() { 0.0 } else { g.width(q, f, false) + 1.0 };
-        if q.is_empty() { g.text(t!("apps.search"), R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
+        if q.is_empty() { g.text(if naming { t!("group.name") } else { t!("apps.search") }, R::new(s.x + lead + 3.0, s.y, s.w - lead - 8.0, s.h), f, false, Al::L, g.fg2()); }
         else {
             g.text(q, R::new(s.x + lead, s.y, s.w - lead - 30.0, s.h), f, false, Al::L, g.fg());
             let b = R::new(s.x + s.w - 30.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
@@ -419,6 +457,21 @@ impl App {
         }
         g.fill(R::new(cx, s.y + s.h / 2.0 - f * 0.62, 1.5, f * 1.24), 0.0, g.accent);
         self.caret.set((cx, s.y + 8.0));
+    }
+    /// 分组标题右边的「＋」：打开这个分组的菜单
+    fn group_plus(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, name: &str, r: R, (top, bot): (f32, f32)) {
+        if r.y < top || r.y + r.h > bot { return; }
+        if r.has(p.mouse.0, p.mouse.1) { g.fill(r, r.h / 2.0, g.hover()); }
+        g.glyph(0xE710, r, 11.0, g.fg());
+        hits.push((r, Act::Group(Do::Menu(name.into()))));
+    }
+    /// 「新建分组」按钮
+    fn group_add(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, r: R, (top, bot): (f32, f32)) {
+        if r.y < top || r.y + r.h > bot { return; }
+        g.fill(r, r.h / 2.0, g.track());
+        if r.has(p.mouse.0, p.mouse.1) { g.fill(r, r.h / 2.0, g.hover()); }
+        g.text(&format!("＋ {}", t!("group.new")), r, 12.0, false, Al::C, g.fg());
+        hits.push((r, Act::Group(Do::New(String::new()))));
     }
     /// 切换面板样式的按钮
     fn app_switch(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, r: R) {
@@ -446,6 +499,7 @@ impl App {
     pub fn apps(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         // 这一遍没画到的格子（翻页、滚走了）自动放下
         if !g.dry.get() { self.lift.borrow_mut().iter_mut().for_each(|l| l.hot = false); }
+        if let Some(n) = picking(p) { return self.apps_pick(g, p, hits, n); }
         match self.cfg.apps_view { 3 => self.apps_start(g, p, hits), 4 => self.apps_split(g, p, hits), 6 => self.apps_spot(g, p, hits), _ => self.apps_plain(g, p, hits) }
     }
     fn app_room(&self) -> (f32, f32) {
@@ -453,22 +507,71 @@ impl App {
         (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0))
     }
 
+    /// 按回车时勾选的那一个：搜索结果里的第一个
+    pub fn pick_first(&self, q: &str) -> Option<String> {
+        let all = self.apps_all();
+        choices(&all, q, &self.cfg, &self.used).first().map(|k| all[*k].target.clone())
+    }
+    /// 给分组勾选应用：点一下放进去，再点一下移出来，各种面板样式共用
+    fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, name: &str) -> (f32, f32, f32) {
+        let (mx, my) = p.mouse;
+        let room = self.app_room();
+        let full = self.cfg.apps_view == 2;
+        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.cfg.apps_view { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
+        let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
+        let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.cfg.bar_top()) } else { 16.0 });
+        self.app_search(g, p, hits, R::new(x0, y0, iw - 84.0, 34.0), false);
+        let b = R::new(x0 + iw - 74.0, y0 + 1.0, 74.0, 32.0);
+        g.fill(b, 16.0, g.accent);
+        if b.has(mx, my) { g.fill(b, 16.0, g.hover()); }
+        g.text(t!("tray.done"), b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+        hits.push((b, Act::Group(Do::Done)));
+        g.text(&t!("group.choose", name), R::new(x0 + 6.0, y0 + 40.0, iw - 12.0, 28.0), 13.0, true, Al::L, g.fg());
+        let (top, bot) = (y0 + 72.0, M + h - 8.0 - if full { self.floor(false) } else { 0.0 });
+        let all = self.apps_all();
+        let ids = choices(&all, &p.query, &self.cfg, &self.used);
+        if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
+        let cols = (iw / 104.0).floor().max(1.0) as usize;
+        let (cw, ch) = (iw / cols as f32, 94.0);
+        let own = self.cfg.groups.iter().find(|x| x.name == name).map(|x| &x.items[..]).unwrap_or(&[]);
+        g.clip(Some(R::new(M, top, w, bot - top)));
+        for (i, k) in ids.iter().enumerate() {
+            let r = R::new(x0 + (i % cols) as f32 * cw, top - p.scroll + (i / cols) as f32 * ch, cw, ch);
+            let (a, n) = (&all[*k], hits.len());
+            let on = own.contains(&a.target);
+            self.app_cell(g, hits, a, r, false, 46.0, (my >= top && my < bot && r.has(mx, my)) || (i == 0 && !p.query.is_empty()), (top, bot));
+            // 看不见的格子没有登记
+            let Some(hit) = hits.get_mut(n) else { continue };
+            hit.1 = Act::Group(if on { Do::Take(name.into(), a.target.clone()) } else { Do::Put(name.into(), a.target.clone()) });
+            if on {
+                let (cx, cy) = (r.x + cw / 2.0 + 21.0, r.y + 15.0);
+                g.circle(cx, cy, 10.0, rgba(0xFFFFFF, 1.0));
+                g.circle(cx, cy, 8.5, g.accent);
+                g.glyph(0xE73E, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), 9.0, rgba(0xFFFFFF, 1.0));
+            }
+        }
+        g.clip(None);
+        let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
+        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        (w, h, max)
+    }
+
     /// 聚焦搜索：只有一个搜索框，输入后向下展开结果；没输入时给出最近使用
     fn apps_spot(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let w = 620.0f32.min(self.app_room().0);
         self.app_search(g, p, hits, R::new(M + 8.0, M, w - 62.0, 58.0), true);
         self.app_switch(g, p, hits, R::new(M + w - 46.0, M + 13.0, 32.0, 32.0));
-        let all = APPS.lock().unwrap();
-        let v = sections(&all, &p.query, 0, &self.cfg, &self.used, now());
-        let ids: Vec<usize> = v.first().map(|s| s.1.iter().copied().take(if p.query.is_empty() { 4 } else { 8 }).collect()).unwrap_or_default();
-        if ids.is_empty() && p.query.is_empty() { return (w, 58.0, 0.0); }
+        let all = self.apps_all();
+        let v = sections(&all, query(p), 0, &self.cfg, &self.used, now());
+        let ids: Vec<usize> = v.first().map(|s| s.1.iter().copied().take(if query(p).is_empty() { 4 } else { 8 }).collect()).unwrap_or_default();
+        if ids.is_empty() && query(p).is_empty() { return (w, 58.0, 0.0); }
         g.fill(R::new(M, M + 58.0, w, 0.8), 0.0, g.line());
         let mut y = M + 66.0;
         if ids.is_empty() { g.text(t!("apps.none"), R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(M + 8.0, y, w - 16.0, 46.0);
             let a = &all[*k];
-            self.app_cell(g, hits, a, r, true, 32.0, r.has(p.mouse.0, p.mouse.1) || (i == 0 && !p.query.is_empty()), (0.0, 9999.0));
+            self.app_cell(g, hits, a, r, true, 32.0, r.has(p.mouse.0, p.mouse.1) || (i == 0 && !query(p).is_empty()), (0.0, 9999.0));
             g.text(tr(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize]), R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());
             y += 46.0;
         }
@@ -486,7 +589,7 @@ impl App {
         let foot = R::new(M, M + h - 56.0, w, 56.0);
         self.app_foot(g, p, hits, foot);
         let (top, bot) = (M + 68.0, foot.y - 4.0);
-        let all = APPS.lock().unwrap();
+        let all = self.apps_all();
         let has = my >= top && my < bot;
         let mut y = top - p.scroll;
         g.clip(Some(R::new(M, top, w, bot - top)));
@@ -509,8 +612,8 @@ impl App {
             }
             *y += 38.0;
         };
-        if !p.query.is_empty() {
-            let v = sections(&all, &p.query, 1, &self.cfg, &self.used, now());
+        if !query(p).is_empty() {
+            let v = sections(&all, query(p), 1, &self.cfg, &self.used, now());
             title(&mut y, if v.is_empty() { t!("apps.none") } else { t!("apps.results") }, None, hits);
             for s in &v { list(&s.1, &mut y, 2, true, 46.0, true, hits); }
         } else if p.tab == 1 {
@@ -538,12 +641,21 @@ impl App {
             y += pins.len().div_ceil(6) as f32 * 88.0;
             if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             y += 8.0;
+            for (t, ids) in sections(&all, "", 4, &self.cfg, &self.used, now()) {
+                self.group_plus(g, p, hits, &t, R::new(x0 + iw - 32.0, y + 5.0, 24.0, 24.0), (top, bot));
+                title(&mut y, &t, None, hits);
+                if ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, iw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
+                list(&ids, &mut y, 6, false, 88.0, false, hits);
+                y += 6.0;
+            }
             let v = sections(&all, "", 0, &self.cfg, &self.used, now());
             for (s, n) in v.iter().zip([6, 8]) {
                 title(&mut y, &s.0, None, hits);
                 list(&s.1[..s.1.len().min(n)], &mut y, 2, true, 46.0, false, hits);
                 y += 6.0;
             }
+            self.group_add(g, p, hits, R::new(x0 + (iw - 120.0) / 2.0, y + 4.0, 120.0, 28.0), (top, bot));
+            y += 40.0;
         }
         g.clip(None);
         let max = (y + p.scroll - bot).max(0.0);
@@ -556,27 +668,39 @@ impl App {
         let (mw, mh) = self.app_room();
         let (w, h, side) = (760.0f32.min(mw), 560.0f32.min(mh), 172.0);
         let (mx, my) = p.mouse;
-        let all = APPS.lock().unwrap();
-        // 分类：常用、全部、各类型
+        let all = self.apps_all();
+        // 分类：常用、全部、自己的分组、各类型
         let mut cats: Vec<(String, u32, u32, Vec<usize>)> = vec![];
         let freq = sections(&all, "", 0, &self.cfg, &self.used, now());
         if let Some(s) = freq.last() { cats.push((t!("apps.tab.often").into(), 0xE735, 0xFF9F0A, s.1.clone())); }
         cats.extend(sections(&all, "", 1, &self.cfg, &self.used, now()).into_iter().map(|s| (t!("apps.tab.all").to_string(), 0xE71D, 0x8E8E93, s.1)));
+        let own = cats.len();
+        cats.extend(sections(&all, "", 4, &self.cfg, &self.used, now()).into_iter().map(|s| (s.0, 0xE8B7, 0x0A84FF, s.1)));
+        let own = own..cats.len();
         for (t, ids) in sections(&all, "", 3, &self.cfg, &self.used, now()) { let k = KINDS.iter().position(|x| tr(x) == t).unwrap_or(8); cats.push((t, SIGN[k], TINT[k], ids)); }
         let sel = p.tab.min(cats.len().saturating_sub(1));
         let foot = R::new(M, M + h - 52.0, w, 52.0);
+        // 分类多了就排得紧一些，最后留一行放「新建分组」
+        let lh = ((foot.y - M - 18.0) / (cats.len() + 1) as f32).clamp(26.0, 36.0);
+        let last = foot.y - lh;
+        self.group_add(g, p, hits, R::new(M + 14.0, (M + 16.0 + cats.len() as f32 * lh).min(last), side - 22.0, lh - 4.0), (M, foot.y));
         for (i, c) in cats.iter().enumerate() {
-            let r = R::new(M + 10.0, M + 14.0 + i as f32 * 36.0, side - 14.0, 34.0);
-            if r.y + r.h > foot.y { break; }
-            let on = i == sel && p.query.is_empty();
+            let r = R::new(M + 10.0, M + 14.0 + i as f32 * lh, side - 14.0, lh - 2.0);
+            if r.y + r.h > last { break; }
+            let on = i == sel && query(p).is_empty();
             if on { g.fill(r, 9.0, g.accent); } else if r.has(mx, my) { g.fill(r, 9.0, g.hover()); }
-            let q = R::new(r.x + 8.0, r.y + 6.0, 22.0, 22.0);
+            let q = R::new(r.x + 8.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
             g.fill(q, 6.0, rgba(c.2, 1.0));
             g.glyph(c.1, q, 12.0, rgba(0xFFFFFF, 1.0));
             let ink = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
-            g.text(&c.0, R::new(r.x + 38.0, r.y, r.w - 66.0, 34.0), 12.5, on, Al::L, ink);
-            g.text(&c.3.len().to_string(), R::new(r.x, r.y, r.w - 10.0, 34.0), 11.0, false, Al::R, if on { ink } else { g.fg2() });
+            g.text(&c.0, R::new(r.x + 38.0, r.y, r.w - 66.0, r.h), 12.5, on, Al::L, ink);
             hits.push((r, Act::Tab(i)));
+            if own.contains(&i) {
+                let b = R::new(r.x + r.w - 28.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
+                if b.has(mx, my) { g.fill(b, 11.0, g.hover()); }
+                g.glyph(0xE710, b, 10.0, ink);
+                hits.push((b, Act::Group(Do::Menu(c.0.clone()))));
+            } else { g.text(&c.3.len().to_string(), R::new(r.x, r.y, r.w - 10.0, r.h), 11.0, false, Al::R, if on { ink } else { g.fg2() }); }
         }
         g.fill(R::new(M + side + 2.0, M + 14.0, 0.8, h - 80.0), 0.0, g.line());
         let (x0, iw) = (M + side + 14.0, w - side - 30.0);
@@ -584,15 +708,15 @@ impl App {
         self.app_switch(g, p, hits, R::new(x0 + iw - 34.0, M + 14.0, 34.0, 34.0));
         self.app_foot(g, p, hits, foot);
         let (top, bot) = (M + 58.0, foot.y - 4.0);
-        let found: Vec<usize> = if p.query.is_empty() { vec![] } else { sections(&all, &p.query, 1, &self.cfg, &self.used, now()).into_iter().flat_map(|s| s.1).collect() };
-        let ids = if p.query.is_empty() { cats.get(sel).map(|c| &c.3[..]).unwrap_or(&[]) } else { &found };
-        if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
+        let found: Vec<usize> = if query(p).is_empty() { vec![] } else { sections(&all, query(p), 1, &self.cfg, &self.used, now()).into_iter().flat_map(|s| s.1).collect() };
+        let ids = if query(p).is_empty() { cats.get(sel).map(|c| &c.3[..]).unwrap_or(&[]) } else { &found };
+        if ids.is_empty() { g.text(if own.contains(&sel) && query(p).is_empty() { t!("group.empty") } else if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
         g.clip(Some(R::new(M, top, w, bot - top)));
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(x0 + (i % cols) as f32 * cw, top - p.scroll + (i / cols) as f32 * ch, cw, ch);
-            self.app_cell(g, hits, &all[*k], r, false, 46.0, (my >= top && my < bot && r.has(mx, my)) || (i == 0 && !p.query.is_empty()), (top, bot));
+            self.app_cell(g, hits, &all[*k], r, false, 46.0, (my >= top && my < bot && r.has(mx, my)) || (i == 0 && !query(p).is_empty()), (top, bot));
         }
         g.clip(None);
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
@@ -617,7 +741,7 @@ impl App {
         let y0 = M + if full { (h * 0.06).max(c.bar_top()) } else { 16.0 };
 
         // 搜索框与分类；窄面板分两行
-        let tw = 272.0;
+        let tw = 320.0f32.min(iw);
         let wide = iw >= 600.0;
         let s = if full { R::new(M + w / 2.0 - 190.0, y0, 340.0, 34.0) } else { R::new(x0, y0, if wide { iw - tw - 58.0 } else { iw - 42.0 }, 34.0) };
         let t = if full { R::new(M + (w - tw) / 2.0, y0 + 48.0, tw, 30.0) } else if wide { R::new(x0 + iw - tw, y0 + 2.0, tw, 30.0) } else { R::new(x0 + (iw - tw) / 2.0, y0 + 44.0, tw, 30.0) };
@@ -626,8 +750,8 @@ impl App {
 
         g.fill(t, 15.0, g.track());
         for (i, n) in TABS.map(tr).into_iter().enumerate() {
-            let r = R::new(t.x + i as f32 * tw / 4.0, t.y, tw / 4.0, 30.0);
-            let on = p.query.is_empty() && c.apps_tab == i as u8;
+            let r = R::new(t.x + i as f32 * tw / 5.0, t.y, tw / 5.0, 30.0);
+            let on = query(p).is_empty() && c.apps_tab == i as u8;
             if on { g.knob(r.inset(2.0)); } else if r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
             g.text(n, r, 12.5, on, Al::C, if on { g.on_knob() } else { g.fg() });
             hits.push((r, Act::AppsTab(i as u8)));
@@ -635,14 +759,14 @@ impl App {
 
         let top = if wide && !full { s.y + 46.0 } else { t.y + 42.0 };
         let vh = M + h - top - if full { self.floor(false) } else { 8.0 };
-        let all = APPS.lock().unwrap();
-        let v = self.shelves(&all, &p.query);
+        let all = self.apps_all();
+        let v = self.shelves(&all, query(p));
         if v.is_empty() {
-            let m = if all.is_empty() { t!("apps.loading") } else if !p.query.is_empty() { t!("apps.none") } else if c.apps_tab == 0 { t!("apps.unused") } else { t!("apps.empty") };
+            let m = if c.apps_tab == 4 && query(p).is_empty() { t!("group.none") } else if all.is_empty() { t!("apps.loading") } else if !query(p).is_empty() { t!("apps.none") } else if c.apps_tab == 0 { t!("apps.unused") } else { t!("apps.empty") };
             g.text(m, R::new(M, top, w, 100.0), 13.0, false, Al::C, g.fg2());
         }
         // 字母分类时右侧留出索引条
-        let strip = c.apps_tab == 2 && p.query.is_empty() && v.len() > 1;
+        let strip = c.apps_tab == 2 && query(p).is_empty() && v.len() > 1;
         let gw = iw - if strip { 20.0 } else { 0.0 };
         let ic = if rows { 30.0 } else { c.apps_icon };
         let cols = if rows { gw / 220.0 } else { gw / (ic + if c.apps_names { 48.0 } else { 26.0 }) }.floor().max(1.0) as usize;
@@ -651,6 +775,7 @@ impl App {
         let has = R::new(M, top, w, vh).has(mx, my);
         let mut y = top - p.scroll;
         let mut jump = vec![];
+        let own = c.apps_tab == 4 && query(p).is_empty();
         g.clip(Some(R::new(M, top, w, vh)));
         for (k, (title, ids)) in v.iter().enumerate() {
             jump.push((title.clone(), y + p.scroll - top));
@@ -658,16 +783,23 @@ impl App {
                 if y + 30.0 > top && y < top + vh {
                     g.text(title, R::new(x0 + 6.0, y, 200.0, 30.0), 13.0, true, Al::L, g.fg());
                     let tx = x0 + 16.0 + g.width(title, 13.0, true);
-                    g.fill(R::new(tx, y + 15.0, x0 + gw - 6.0 - tx, 0.8), 0.0, g.line());
+                    g.fill(R::new(tx, y + 15.0, x0 + gw - 6.0 - tx - if own { 30.0 } else { 0.0 }, 0.8), 0.0, g.line());
+                    if own { self.group_plus(g, p, hits, title, R::new(x0 + gw - 30.0, y + 3.0, 24.0, 24.0), (top, top + vh)); }
                 }
                 y += 30.0;
             }
+            if own && ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, gw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
             for (i, a) in ids.iter().map(|i| &all[*i]).enumerate() {
                 let r = R::new(x0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch);
                 // 搜索时高亮第一个，回车即打开
-                self.app_cell(g, hits, a, r, rows, ic, (has && r.has(mx, my)) || (k == 0 && i == 0 && !p.query.is_empty()), (top, top + vh));
+                self.app_cell(g, hits, a, r, rows, ic, (has && r.has(mx, my)) || (k == 0 && i == 0 && !query(p).is_empty()), (top, top + vh));
             }
             y += ids.len().div_ceil(cols) as f32 * ch + if title.is_empty() { 0.0 } else { 6.0 };
+        }
+        if own {
+            if v.is_empty() { y += 76.0; }
+            self.group_add(g, p, hits, R::new(x0 + (gw - 120.0) / 2.0, y + 6.0, 120.0, 28.0), (top, top + vh));
+            y += 42.0;
         }
         g.clip(None);
         let max = (y + p.scroll - top - vh).max(0.0);
@@ -778,8 +910,24 @@ mod tests {
         c.hidden.push(all[0].target.clone());
         c.kinds.push((all[4].target.clone(), 6));
         assert_eq!(s(&c, "", 3), [("社交沟通".into(), vec![2]), ("游戏".into(), vec![4])]);
+        // 分组：空的也列出；文件只在分组和搜索里出现
+        c.group_new("空");
+        c.group_put("工作", "D:\\报告 2026.docx");
+        c.group_put("工作", &all[2].target);
+        let mut more = all.to_vec();
+        more.push(Item::file("D:\\报告 2026.docx"));
+        let g = |q: &str, tab: u8| sections(&more, q, tab, &c, &used, 200 * DAY);
+        assert_eq!(g("", 4), [("空".into(), vec![]), ("工作".into(), vec![5, 2])]);
+        // 勾选应用时不混进文件
+        assert_eq!((choices(&more, "", &c, &used), choices(&more, "baogao", &c, &used), choices(&more, "wx", &c, &used)), (vec![2, 4], vec![], vec![2]));
+        assert_eq!((g("baogao", 1), g("", 1)), (vec![(String::new(), vec![5])], vec![(String::new(), vec![2, 4])]));
         (c.apps_tools, c.apps_junk) = (true, true);
         assert_eq!(s(&c, "", 1)[0].1, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn files() {
+        for (p, n) in [("D:\\a\\报告.docx", "报告.docx"), ("C:\\x\\微信.LNK", "微信"), ("D:\\", "D:\\"), ("D:\\项目\\", "项目"), ("\\\\nas\\共享", "共享")] { assert_eq!(Item::file(p).name, n); }
     }
 
     #[test]

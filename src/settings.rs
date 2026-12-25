@@ -20,7 +20,7 @@ const TABS: [(&str, u32, u32); 10] = [("tab.style", 0xE790, 0xBF5AF2), ("tab.lay
 pub const SYS: usize = 8;
 pub const PLUG: usize = 9;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
-const APP_KEYS: [(&str, &str); 4] = [("set.off", ""), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
+const APP_KEYS: [(&str, &str); 5] = [("set.off", ""), ("set.hotkey.win", "win"), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
 
 /// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
 struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8 }
@@ -694,7 +694,7 @@ impl App {
         }
         r.head(t!("set.apps.content"));
         r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
-        r.pick(t!("set.apps.tab"), "apps_tab", &[t!("apps.tab.often"), t!("apps.tab.all"), t!("apps.tab.letter"), t!("apps.tab.kind")]);
+        r.pick(t!("set.apps.tab"), "apps_tab", &[t!("apps.tab.often"), t!("apps.tab.all"), t!("apps.tab.letter"), t!("apps.tab.kind"), t!("apps.tab.group")]);
         r.flip(t!("set.apps.tools"), "apps_tools");
         r.flip(t!("set.apps.junk"), "apps_junk");
         if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&t!("set.apps.unhide", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
@@ -759,6 +759,7 @@ impl App {
         let key = self.cfg.apps_key();
         r.seg(t!("set.hotkey.apps"), CX + 140.0, &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
         if !self.hot_bad.is_empty() { r.note(&t!("set.hotkey.bad", self.hot_bad.join(t!("set.sep")))); }
+        if key == "win" { r.note(t!("set.hotkey.win.note")); }
         r.note(t!("set.hotkey.note"));
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
@@ -1171,6 +1172,8 @@ impl App {
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
                 // 语言也不跟方案走
                 self.cfg.lang = old.lang;
+                // 分组是主人自己整理的内容，换方案时留着
+                self.cfg.groups = old.groups.clone();
             }
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let (s, l) = (self.cfg.secs(), self.cfg.clock_lunar()); self.cfg.clock = f.into(); self.cfg.set_secs(s); self.cfg.set_clock_lunar(l); }

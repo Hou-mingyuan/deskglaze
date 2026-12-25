@@ -42,6 +42,7 @@ mod view;
 mod wall;
 mod weather;
 mod wifi;
+mod winkey;
 mod tasks;
 mod tray;
 
@@ -282,7 +283,7 @@ fn main() {
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         Some("--admin-remove") => { admin::remove(); return; }
-        Some("--pick") => { lang::set(config::Config::pick_lang()); helper::pick_file(); return; }
+        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => {
