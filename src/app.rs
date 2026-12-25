@@ -41,6 +41,7 @@ pub const T_SHOP: usize = 21;
 pub const T_PANEL: usize = 22;
 pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
+pub const T_TRAY_MENU: usize = 26;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["无", "应用面板", "控制中心", "通知中心", "任务视图", "显示桌面", "锁屏", "资源监视", "搜索"];
 
@@ -260,6 +261,8 @@ pub struct App {
     pub win_order: Vec<isize>,
     /// 最近一次右键托盘图标；随后冒出来的窗口是它的菜单，不做动画
     pub tray_at: Option<Instant>,
+    /// 从溢出面板右键托盘图标后，盯着它的右键菜单何时关闭
+    pub tray_menu: Option<crate::popup::TrayMenu>,
     pub no_fx: Vec<isize>,
     /// 前台窗口的位置与最大化状态，变化时才重新判断
     fit: (isize, bool, [i32; 4]),
@@ -380,7 +383,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
@@ -913,7 +916,13 @@ impl App {
     fn route(&mut self, e: Ev) {
         match e {
             Ev::Wall => self.wall(),
-            Ev::Focus(_) => if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); },
+            Ev::Focus(h) => {
+                if self.is_pop(h) && self.tray_menu.as_ref().is_some_and(|m| m.seen) {
+                    self.tray_menu = None;
+                    self.untimer(T_TRAY_MENU);
+                }
+                if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
+            }
             Ev::Dirty => self.dirty(),
             Ev::Press(h) => if self.genie_ok() && !self.no_fx.contains(&h) { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Press(h, s)); },
             Ev::Born(h) => { self.refresh(); let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Open(h, s)); }
@@ -964,6 +973,7 @@ impl App {
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
             Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
+            Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
@@ -1054,6 +1064,7 @@ impl App {
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.commit(),
             Ev::Blur(h) => if self.is_pop(h) {
+                if self.tray_menu.is_some() && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
                 self.close_pop();
                 self.closed_at = Some((k, Instant::now()));
