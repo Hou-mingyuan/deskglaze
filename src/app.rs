@@ -778,6 +778,12 @@ impl App {
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
         if n.desk_here != old.desk_here { self.wins = self.scan(); }
+        // 切到最大化时隐藏，先按各屏窗口状态确定占位，避免用旧模式的遮挡状态误触发桌面整理。
+        if n.bar_autohide && n.bar_hide_when == 1 && (!old.bar_autohide || old.bar_hide_when != 1) {
+            self.each(|a| {
+                if a.cfg.bar_on() && !a.cfg.low() { a.bar.blocked = a.full || a.maxed(); }
+            });
+        }
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -816,25 +822,29 @@ impl App {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.floor(true))]
+        [side(1), px(c.top_reserve(self.bar.blocked)), side(2), px(self.floor(true))]
     }
     /// 占位、定位、重绘全部
-    pub fn arrange(&mut self) {
+    pub fn arrange(&mut self) { self.arrange_views(crate::desk::Change::Layout); }
+    fn arrange_views(&mut self, change: crate::desk::Change) {
         let mut room = vec![];
         self.each(|a| room.push(a.edges()));
-        // 可用区域要变了，Explorer 会跟着重排桌面图标
-        if room != self.room {
-            if !self.room.is_empty() { crate::desk::before_change(); self.timer(T_DESK, 3000); }
-            self.room = room;
+        if change.needs_snapshot(&self.room, &room) {
+            crate::desk::before_change();
+            self.timer(T_DESK, 3000);
         }
+        self.room = room;
         self.each(|a| a.arrange_one());
     }
     fn arrange_one(&mut self) {
         let [l, t, r, b] = self.edges();
         let dock = self.cfg.dock_on() && !self.cfg.autohide;
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
-        let both = self.cfg.low() && dock && self.cfg.dock_pos == 0;
-        if self.cfg.bar_on() && !both && !self.cfg.bar_autohide { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
+        let bottom_bar = self.cfg.low() && !self.cfg.bar_autohide && !(dock && self.cfg.dock_pos == 0);
+        if t > 0 || bottom_bar {
+            self.top.side(if bottom_bar { ABE_BOTTOM } else { ABE_TOP });
+            self.top.reserve(self.screen, if bottom_bar { b } else { t });
+        } else { self.top.release(); }
         if dock {
             let (e, n) = match self.cfg.dock_pos { 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
             self.bot.side(e);
@@ -1040,7 +1050,17 @@ impl App {
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
         });
-        if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
+        if on { self.timer(T_FIT, 350); self.fit_views(); } else { self.untimer(T_FIT); }
+    }
+    /// 各屏分别判断最大化状态，只有实际占位变化时才通知 Explorer 重新布局。
+    fn fit_views(&mut self) {
+        let mut changed = false;
+        self.each(|a| {
+            let before = a.cfg.top_reserve(a.bar.blocked);
+            a.fit();
+            changed |= before != a.cfg.top_reserve(a.bar.blocked);
+        });
+        if changed { self.arrange_views(crate::desk::Change::AutoHide); }
     }
     /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
     pub fn bar_busy(&self) -> bool {
@@ -1385,7 +1405,7 @@ impl App {
                     }
                 }
             }
-            Ev::Timer(T_FIT) => self.each(|a| a.fit()),
+            Ev::Timer(T_FIT) => self.fit_views(),
             Ev::Timer(T_SPRING) => self.spring_go(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
