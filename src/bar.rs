@@ -186,18 +186,19 @@ fn slot(rs: &[R], from: usize, x: f32) -> usize {
 fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
     let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
+    let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
     let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
     if sum(r) > half {
         // 菜单可以让位，算空间时不计
         let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
         let mut i = 0;
         while i < r.len() && sum(r) > half {
-            if plug(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
+            if movable(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
         }
     } else {
         for i in (0..l.len()).rev() {
             if sum(l) <= half { break; }
-            if plug(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
+            if movable(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
         }
     }
     while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
@@ -258,13 +259,20 @@ impl App {
             }
             "plugins" => {
                 let mut v: Vec<Piece> = self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|i| !self.stands(&self.plugins.list[*i])).flat_map(|i| self.plug_piece(i)).collect();
-                if !self.away() && c.tray_host && self.plugins.has_slots() {
+                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone().is_none() {
                     let w = tray::slot_snap().total_w;
                     v.push(Piece { w, hit: Hit::Gap, d: D::Slot });
                 }
                 v
             }
-            m if m.starts_with('@') => self.plugins.list.iter().position(|p| p.id == m[1..]).and_then(|i| self.plug_piece(i)).into_iter().collect(),
+            m if m.starts_with('@') => {
+                let id = &m[1..];
+                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone() == Some(id) {
+                    vec![Piece { w: tray::slot_snap().total_w, hit: Hit::Gap, d: D::Slot }]
+                } else {
+                    self.plugins.list.iter().position(|p| p.id == id).and_then(|i| self.plug_piece(i)).into_iter().collect()
+                }
+            }
             // 应用只能查到一个图标位置，托盘只放在主位
             "tray" if self.away() => vec![],
             "tray" => {
@@ -328,6 +336,10 @@ impl App {
     }
     /// 不跟着「插件」模块走的：单独放在顶栏某处，或者代替了某个内置模块
     fn stands(&self, p: &crate::plugin::Plugin) -> bool { self.cfg.alone(&p.id) || p.replaces.iter().any(|m| self.cfg.in_zones(m)) }
+    /// 若有已启用的插槽插件单独放在顶栏某处（@id），由首个插槽承载共享的 D::Slot 占位
+    fn slot_alone(&self) -> Option<&str> {
+        self.plugins.list.iter().find(|p| p.on && p.is_slot() && self.cfg.alone(&p.id)).map(|p| p.id.as_str())
+    }
     /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
     fn stand_in(&self, m: &str) -> Option<Piece> {
         let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
@@ -1323,6 +1335,16 @@ mod tests {
         let v = run(vec![p(350.0, Hit::App)], vec![p(200.0, Hit::Clock), p(200.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))]);
         assert_eq!((v[0].len(), v[1].len()), (1, 3));
         assert!(v[1].iter().map(|p| p.0).sum::<i32>() <= 400);
+        // 声明式插槽：右侧放不下时可挪到左侧，但不被文字压缩逻辑压窄
+        let mut l = vec![p(80.0, Hit::Logo)];
+        let mut r = vec![Piece { w: 260.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
+        balance(&mut l, &mut r, 400.0);
+        assert_eq!(l.iter().map(|p| (p.w.round() as i32, matches!(p.d, D::Slot))).collect::<Vec<_>>(), vec![(80, false), (260, true)]);
+        assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![220]);
+        let mut l = vec![p(250.0, Hit::App)];
+        let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
+        balance(&mut l, &mut r, 400.0);
+        assert_eq!(r[0].w.round() as i32, 240);
     }
     #[test]
     fn menu_text() {

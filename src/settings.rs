@@ -1515,8 +1515,8 @@ impl App {
                         "需要开启「系统 → 接管托盘图标」".into()
                     } else if !self.cfg.bar_on() {
                         "需要开启顶栏显示".into()
-                    } else if !self.cfg.in_zones("plugins") {
-                        "需要在「顶栏 → 模块位置」启用「插件」".into()
+                    } else if !self.cfg.in_zones("plugins") && !self.plugins.list.iter().any(|q| q.on && q.is_slot() && self.cfg.alone(&q.id)) {
+                        "需要在「顶栏 → 模块位置」启用「插件」或为插槽插件指定位置".into()
                     } else if !s.host_on {
                         "托盘宿主未就绪".into()
                     } else if self.full || self.bar.hidden() {
@@ -1650,6 +1650,9 @@ impl App {
             let z = self.cfg.zone_of(m);
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
             r.end();
+        }
+        if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
+            r.note("多个声明式插槽共用同一个托盘子窗口占位，仅首个单独指定位置的插槽生效。");
         }
         if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
         if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }
@@ -2128,7 +2131,16 @@ impl App {
                 self.cfg.hotkeys.retain(|h| h.target != ":apps");
                 if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
             }
-            Act::Place(m, z) => self.cfg.place(m, z),
+            Act::Place(m, z) => {
+                let is_slot = self.plugins.list.iter().any(|p| p.is_slot() && config::own(&p.id) == Some(m));
+                if is_slot && z == 2 && self.cfg.zone_of(m) != 2 {
+                    let tray_id = MODS.iter().position(|x| x.0 == "tray").map(|i| i as u8);
+                    let at = tray_id.and_then(|t| self.cfg.zones[2].iter().position(|x| *x == t)).unwrap_or(0);
+                    self.cfg.place_at(m, 2, at);
+                } else {
+                    self.cfg.place(m, z);
+                }
+            }
             Act::PlugShift(id, d) => {
                 let row = self.plugins.row(&id);
                 self.cfg.plug_shift(&id, d, &row);

@@ -9,10 +9,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRectRgnIndirect, DeleteObject, SetWindowRgn, RGN_OR};
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Gdi::{BeginPaint, CombineRgn, CreateRectRgn, CreateRectRgnIndirect, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect, SetWindowRgn, BLACK_BRUSH, HBRUSH, PAINTSTRUCT, RGN_OR};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[repr(C)]
@@ -154,7 +156,8 @@ static BOOST: AtomicUsize = AtomicUsize::new(0);
 const WM_BOOST: u32 = WM_APP + 9;
 const WM_RESYNC: u32 = WM_APP + 10;
 const WM_SLOTS: u32 = WM_APP + 12;
-const SLOT_TIMER: usize = 2;
+/// 避开 timer 1（托盘收集/置顶）与 timer 2（WM_AUDIT 对账）
+const SLOT_TIMER: usize = 3;
 static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// 顶栏上报的托管插槽宿主区域（物理屏幕坐标）
@@ -257,12 +260,14 @@ struct SlotRt {
     task_sw: Option<HWND>,
     task_list: Option<HWND>,
     timer_on: bool,
+    fast_timer: bool,
     visible: bool,
     anchor: i32,
     bar_h: i32,
     classic: bool,
     last_pos: Option<(i32, i32, i32, i32)>,
     last_overlap: bool,
+    reloc_until: Option<Instant>,
 }
 thread_local! {
     static SLOT_RT: RefCell<SlotRt> = RefCell::new(SlotRt::default());
@@ -272,6 +277,13 @@ thread_local! {
 unsafe extern "system" fn dummy_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let _ = FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         _ => DefWindowProcW(h, m, w, l),
     }
@@ -285,6 +297,7 @@ struct SlotPlan {
     h_h: i32,
     anchor: i32,
     rgn_rects: Vec<RECT>,
+    relocating: bool,
     state: SlotState,
 }
 
@@ -293,7 +306,7 @@ fn rect_intersects(a: RECT, b: RECT) -> bool {
 }
 
 /// 计算代理 Shell_TrayWnd 窗口的位置、锚点、裁剪并集和顶栏占位宽度
-fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(usize, RECT)]) -> SlotPlan {
+fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(usize, RECT)], was_relocating: bool) -> SlotPlan {
     let scale = host.scale.max(0.5);
     let bar_w = (host.bar.right - host.bar.left).max(2);
     let bar_h = (host.bar.bottom - host.bar.top).max(1);
@@ -306,7 +319,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
     let min_floor = (200.0 * scale).round() as i32;
     // 右区/中区保持稳定锚点避免托盘增减导致抖动；左区按 room_left 收敛，避免盖住左侧模块
     let desired = max_anchor.min(sum_max_px.max(base)).min(room_left.max(min_floor)).max(1);
-    let anchor = if cur_anchor >= min_floor.min(max_anchor) && cur_anchor <= max_anchor && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
+    let anchor = if cur_anchor >= min_floor.min(max_anchor) && cur_anchor <= max_anchor && cur_anchor <= room_left && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
         cur_anchor
     } else {
         desired
@@ -321,7 +334,42 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
             h_h: bar_h,
             anchor,
             rgn_rects: vec![],
+            relocating: false,
             state: SlotState { total_w: 0.0, items, overlap: false, host_on: true, shown: false },
+        };
+    }
+
+    let h_w = (anchor + 1).min(bar_w);
+    let max_left = (host.bar.right - h_w).max(host.bar.left);
+    // 锚点骤缩（如从右/中切换到左侧）后，子窗口可能尚未跟上新的 TrayNotifyWnd；
+    // 过渡期内保留未裁剪宽度并暂隐裁剪区，避免触发「宽度骤降 -> slot_right 左移 -> 彻底消失」的负反馈塌缩
+    if (cur_anchor > anchor || was_relocating) && matched.iter().any(|&(_, r)| r.right > anchor) {
+        let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+        for (idx, item) in items.iter_mut().enumerate() {
+            let (mut l, mut r) = (i32::MAX, i32::MIN);
+            for &(i, rc) in matched {
+                if i == idx && rc.right > rc.left && rc.bottom > rc.top { l = l.min(rc.left); r = r.max(rc.right); }
+            }
+            if r > l {
+                let cap_px = (specs[idx].max_w * scale).round() as i32;
+                item.found = true;
+                item.capped = r - l > cap_px;
+                item.w = (((r - l) as f32) / scale).min(specs[idx].max_w);
+                min_x = min_x.min(l);
+                max_x = max_x.max(r);
+            }
+        }
+        let total_px = if max_x > min_x { (max_x - min_x).min(sum_max_px) } else { 0 };
+        let total_w = (total_px as f32) / scale;
+        return SlotPlan {
+            h_left: (host.slot_right - anchor).clamp(host.bar.left, max_left),
+            h_top: host.bar.top,
+            h_w,
+            h_h: bar_h,
+            anchor,
+            rgn_rects: vec![],
+            relocating: true,
+            state: SlotState { total_w, items, overlap: false, host_on: true, shown: total_w > 0.0 },
         };
     }
 
@@ -359,8 +407,6 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         }
     }
 
-    let h_w = (anchor + 1).min(bar_w);
-    let max_left = (host.bar.right - h_w).max(host.bar.left);
     // 代理窗口必须始终落在显示器/顶栏边界内：越界哪怕 1px，部分任务栏监控会误判为自动隐藏并加上 WS_EX_TRANSPARENT 导致鼠标穿透
     let (h_left, total_w, rgn_rects) = if max_x > min_x {
         let total_px = (max_x - min_x).min(sum_max_px);
@@ -380,6 +426,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         h_h: bar_h,
         anchor,
         rgn_rects,
+        relocating: false,
         state: SlotState { total_w, items, overlap, host_on: true, shown: total_w > 0.0 },
     }
 }
@@ -489,6 +536,7 @@ unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     if rt.timer_on {
         let _ = KillTimer(Some(h), SLOT_TIMER);
         rt.timer_on = false;
+        rt.fast_timer = false;
     }
     retire_dummy(&mut rt.task_list, &skip, closing);
     retire_dummy(&mut rt.task_sw, &skip, closing);
@@ -516,6 +564,7 @@ unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     rt.bar_h = 0;
     rt.classic = false;
     rt.last_overlap = false;
+    rt.reloc_until = None;
     SLOT_RT.with(|c| *c.borrow_mut() = rt);
 }
 
@@ -596,11 +645,13 @@ unsafe fn sync_slots(h: HWND) {
         if rt.timer_on {
             let _ = KillTimer(Some(h), SLOT_TIMER);
             rt.timer_on = false;
+            rt.fast_timer = false;
         }
         if rt.visible {
             let _ = ShowWindow(h, SW_HIDE);
             rt.visible = false;
         }
+        rt.reloc_until = None;
         SLOT_RT.with(|c| *c.borrow_mut() = rt);
         let mut st = SLOT_STATE.lock().unwrap();
         if st.shown || !st.host_on {
@@ -616,6 +667,7 @@ unsafe fn sync_slots(h: HWND) {
     if !rt.timer_on {
         SetTimer(Some(h), SLOT_TIMER, 250, None);
         rt.timer_on = true;
+        rt.fast_timer = false;
     }
     let classic = specs.iter().any(|s| s.classic != Some(false));
     let mut cur_r = RECT::default();
@@ -629,10 +681,28 @@ unsafe fn sync_slots(h: HWND) {
     let mut ctx = EnumCtx { specs: &specs, skip, origin: POINT { x: cur_r.left, y: cur_r.top }, out: vec![] };
     let _ = EnumChildWindows(Some(h), Some(enum_slot_child), LPARAM(&mut ctx as *mut _ as isize));
 
-    let plan = plan_slots(&specs, host, rt.anchor, &ctx.out);
+    let was_relocating = rt.reloc_until.is_some_and(|t| Instant::now() < t);
+    let plan = plan_slots(&specs, host, rt.anchor, &ctx.out, was_relocating);
+    if plan.relocating {
+        if !was_relocating {
+            rt.reloc_until = Some(Instant::now() + Duration::from_millis(1200));
+        }
+        if !rt.fast_timer {
+            SetTimer(Some(h), SLOT_TIMER, 60, None);
+            rt.fast_timer = true;
+        }
+    } else {
+        rt.reloc_until = None;
+        if rt.fast_timer {
+            SetTimer(Some(h), SLOT_TIMER, 250, None);
+            rt.fast_timer = false;
+        }
+    }
     let pos = (plan.h_left, plan.h_top, plan.h_w, plan.h_h);
     if rt.last_pos != Some(pos) {
+        let resized = rt.last_pos.is_none_or(|p| (p.2, p.3) != (pos.2, pos.3));
         let _ = SetWindowPos(h, None, pos.0, pos.1, pos.2, pos.3, SWP_NOZORDER | SWP_NOACTIVATE);
+        if resized { let _ = InvalidateRect(Some(h), None, false); }
         rt.last_pos = Some(pos);
     }
     ensure_bounds(h, &mut rt, plan.anchor, plan.h_h, classic);
@@ -844,8 +914,12 @@ unsafe fn host() {
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(band_proc), hInstance: hi, lpszClassName: w!("DeskGlazeBand"), ..Default::default() });
     let mut r = RECT::default();
     let _ = GetWindowRect(ex, &mut r);
-    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP,
+    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP | WS_CLIPCHILDREN,
         r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hi), None) else { return };
+    // 将代理宿主的客户区扩展为透明 DWM 帧（无模糊）并在 WM_PAINT 清零为 alpha=0，
+    // 防止缩放/移动后未绘制的 GDI 重定向表面在 WS_EX_LAYERED 子窗口背后露出白/黑条带
+    let glass = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    let _ = DwmExtendFrameIntoClientArea(h, &glass);
     if let Ok(b) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeBand"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
         for m in WM_USER..WM_USER + 100 { let _ = ChangeWindowMessageFilterEx(b, m, MSGFLT_ALLOW, None); }
         BAND.store(b.0 as isize, Ordering::SeqCst);
@@ -1196,6 +1270,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_SLOTS => { sync_slots(h); LRESULT(0) }
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let _ = FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
         WM_TIMER if w.0 == SLOT_TIMER => { sync_slots(h); LRESULT(0) }
         WM_TIMER => {
             raise();
@@ -1834,12 +1915,12 @@ mod tests {
         let host = SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true };
         let specs = [spec("monitor_a", 600.0)];
         let r = RECT { left: 740, top: 0, right: 956, bottom: 30 };
-        let p = plan_slots(&specs, host, 0, &[(0, r)]);
+        let p = plan_slots(&specs, host, 0, &[(0, r)], false);
         assert_eq!((p.anchor, p.h_left, p.h_w, p.h_h), (960, 1580 - 956, 961, 30));
         assert_eq!((p.state.total_w, p.state.overlap, p.state.shown, p.state.items[0].found, p.state.items[0].w), (216.0, false, true, true, 216.0));
         assert_eq!(p.rgn_rects, vec![r]);
         // 托盘增减导致 slot_right 左移时，anchor 保持稳定不抖动
-        let p2 = plan_slots(&specs, SlotHost { slot_right: 1552, ..host }, p.anchor, &[(0, r)]);
+        let p2 = plan_slots(&specs, SlotHost { slot_right: 1552, ..host }, p.anchor, &[(0, r)], false);
         assert_eq!((p2.anchor, p2.h_left), (960, 1552 - 956));
     }
     #[test]
@@ -1848,7 +1929,7 @@ mod tests {
         let specs = [spec("a", 600.0), spec("b", 400.0)];
         let ra = RECT { left: 656, top: 0, right: 872, bottom: 32 };
         let rb = RECT { left: 876, top: 0, right: 996, bottom: 32 };
-        let p = plan_slots(&specs, host, 1000, &[(0, ra), (1, rb)]);
+        let p = plan_slots(&specs, host, 1000, &[(0, ra), (1, rb)], false);
         assert_eq!(p.anchor, 1000);
         assert_eq!((p.state.total_w, p.state.overlap), (340.0, false));
         assert_eq!((p.state.items[0].w, p.state.items[1].w), (216.0, 120.0));
@@ -1860,7 +1941,7 @@ mod tests {
         let specs = [spec("a", 600.0), spec("b", 600.0)];
         let ra = RECT { left: 900, top: 0, right: 1100, bottom: 30 };
         let rb = RECT { left: 1000, top: 0, right: 1180, bottom: 30 };
-        let p = plan_slots(&specs, host, 1200, &[(0, ra), (1, rb)]);
+        let p = plan_slots(&specs, host, 1200, &[(0, ra), (1, rb)], false);
         assert!(p.state.overlap && p.state.items[0].overlap && p.state.items[1].overlap);
         assert_eq!(p.state.total_w, 280.0);
         assert_eq!(p.rgn_rects, vec![ra, rb]);
@@ -1869,19 +1950,26 @@ mod tests {
     fn slot_anchor_clamp_and_hidden() {
         let specs = [spec("a", 400.0)];
         let host = SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 260, scale: 1.0, visible: true };
-        let p = plan_slots(&specs, host, 0, &[]);
+        let p = plan_slots(&specs, host, 0, &[], false);
         // 左区收敛至 room_left，不越出顶栏且不压住左侧已有模块
         assert_eq!((p.anchor, p.h_left, p.state.total_w), (260, 0, 0.0));
+        // room_left 小幅收窄（小于 64px 滞回阈值）时也必须立即收缩锚点，防止右侧超出 slot_right
+        let shrunk = plan_slots(&specs, SlotHost { slot_right: 230, ..host }, 260, &[], false);
+        assert_eq!(shrunk.anchor, 230);
+        // 锚点骤缩且子窗口尚未搬迁完成时，保留未裁剪宽度并暂隐裁剪区，避免负反馈塌缩消失
+        let reloc = plan_slots(&[spec("a", 400.0)], SlotHost { slot_right: 600, ..host }, 960, &[(0, RECT { left: 610, top: 0, right: 950, bottom: 30 })], false);
+        assert!(reloc.relocating && reloc.rgn_rects.is_empty() && reloc.state.shown);
+        assert_eq!((reloc.anchor, reloc.state.total_w), (600, 340.0));
         // 200% DPI / 窄顶栏下 anchor == bar_w - 1，保证 h_left + h_w <= bar.right
-        let narrow = plan_slots(&[spec("a", 1000.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 800, bottom: 30 }, slot_right: 800, scale: 1.0, visible: true }, 0, &[]);
+        let narrow = plan_slots(&[spec("a", 1000.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 800, bottom: 30 }, slot_right: 800, scale: 1.0, visible: true }, 0, &[], false);
         assert!(narrow.h_w <= 800 && narrow.h_left + narrow.h_w <= 800);
         // 超出 slot_max 时裁剪矩形同步收窄，不溢出覆盖其他顶栏模块
-        let capped = plan_slots(&[spec("a", 200.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true }, 960, &[(0, RECT { left: 300, top: 0, right: 900, bottom: 30 })]);
+        let capped = plan_slots(&[spec("a", 200.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true }, 960, &[(0, RECT { left: 300, top: 0, right: 900, bottom: 30 })], false);
         assert_eq!((capped.state.total_w, capped.state.items[0].capped, capped.rgn_rects), (200.0, true, vec![RECT { left: 700, top: 0, right: 900, bottom: 30 }]));
         // 右侧贴边时也不能越过 bar.right
-        let edge = plan_slots(&specs, SlotHost { slot_right: 1920, ..host }, 0, &[(0, RECT { left: 740, top: 0, right: 956, bottom: 30 })]);
+        let edge = plan_slots(&specs, SlotHost { slot_right: 1920, ..host }, 0, &[(0, RECT { left: 740, top: 0, right: 956, bottom: 30 })], false);
         assert!(edge.h_left >= 0 && edge.h_left + edge.h_w <= 1920);
-        let hidden = plan_slots(&specs, SlotHost { visible: false, ..host }, p.anchor, &[(0, RECT { left: 100, top: 0, right: 300, bottom: 30 })]);
+        let hidden = plan_slots(&specs, SlotHost { visible: false, ..host }, p.anchor, &[(0, RECT { left: 100, top: 0, right: 300, bottom: 30 })], false);
         assert!(hidden.rgn_rects.is_empty() && !hidden.state.shown && hidden.state.host_on);
     }
 }
