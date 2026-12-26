@@ -39,7 +39,6 @@ pub const T_CORNER: usize = 19;
 pub const T_TIP: usize = 20;
 pub const T_SHOP: usize = 21;
 pub const T_PANEL: usize = 22;
-pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
 pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
@@ -615,7 +614,7 @@ impl App {
     /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
     fn plug_seen(&mut self) -> [bool; 3] {
         let mut s = [false, false, !self.full && self.island.as_ref().is_some_and(|i| i.visible())];
-        self.each(|a| if !a.full { s[0] |= a.cfg.bar_on() && !a.bar.tucked; s[1] |= a.cfg.dock_on() && !a.dock.hidden(); });
+        self.each(|a| if !a.full { s[0] |= a.cfg.bar_on() && !a.bar.hidden(); s[1] |= a.cfg.dock_on() && !a.dock.hidden(); });
         s
     }
 
@@ -654,7 +653,7 @@ impl App {
         self.beating = self.dance || self.level.iter().any(|v| *v > 0.02);
         if !self.beating { self.level = Default::default(); }
         let (s, level) = (self.scale, self.level);
-        if let Some(r) = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full && !self.bar.tucked) {
+        if let Some(r) = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full && self.bar.hide < 0.02) {
             if self.eq.is_none() { self.eq = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
             if let Some(q) = &mut self.eq {
                 q.place(self.screen.left + (r.x * s) as i32, self.screen.top + (r.y * s) as i32 + self.bar.surf.y - self.screen.top, (r.w * s).round() as i32, (r.h * s).round() as i32);
@@ -663,6 +662,9 @@ impl App {
                 self.g.ink.set(0);
                 q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(s, r.h * 0.25 * s, (r.w - 2.0) * s, r.h * 0.5 * s), s, &level, c));
             }
+        } else {
+            // 顶栏滑走时立即隐藏悬浮音柱，避免停在半空
+            self.eq = None;
         }
         let Some(i) = &mut self.island else { self.eq2 = None; return };
         let vol = i.beat_c;
@@ -997,29 +999,21 @@ impl App {
     fn fit_arm(&mut self) {
         self.fit = Default::default();
         let mut on = self.cfg.bar_max != 0;
-        self.each(|a| if a.cfg.dodge() { on = true } else { a.dock.blocked = false });
+        self.each(|a| {
+            if a.cfg.dodge() { on = true } else { a.dock.blocked = false }
+            if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
+            a.bar.dirty = true;
+        });
         if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
-        if self.cfg.bar && self.cfg.bar_autohide { self.timer(T_TUCK, 200); } else {
-            self.untimer(T_TUCK);
-            let was = self.bar.tucked;
-            self.each(|a| if std::mem::take(&mut a.bar.tucked) { a.draw_bar(); });
-            // 顶栏重新显示时会跑到最上面，把灵动岛放回它上面，否则岛收不到鼠标
-            if was { self.eq = None; self.isle_top(); self.plug_tick(); }
-        }
     }
-    /// 自动隐藏顶栏：这块屏上有窗口最大化时收起，都还原、最小化或关闭后显示。
-    /// 收起后鼠标移到屏幕边缘也不出来，否则会挡住窗口自己的最小化、关闭按钮
-    fn tuck(&mut self) {
-        if self.full || !self.cfg.bar_on() { return; }
-        // 菜单、面板还开着，或正按着/拖动图标时先不收
-        let busy = !self.bar.tucked && (self.pop.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some());
-        let on = !busy && self.maxed();
-        if on == self.bar.tucked { return; }
-        self.bar.tucked = on;
-        if on { self.bar.hover = None; }
-        self.draw_bar();
-        if !self.away() { self.eq = None; self.isle_top(); }
-        self.plug_tick();
+    /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
+    pub fn bar_busy(&self) -> bool {
+        !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
+    }
+    fn view_bar_opts(&self, id: &str) -> crate::config::Opts {
+        let mut c = self.cfg.o;
+        c.no_bar = !self.cfg.on_screen(id).0;
+        c
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
     pub fn fit(&mut self) {
@@ -1029,6 +1023,11 @@ impl App {
             let r = rect(self.fg);
             let n = (self.fg, unsafe { IsZoomed(tasks::hw(self.fg)) }.as_bool(), [r.left, r.top, r.right, r.bottom]);
             if n != self.fit { self.fit = n; self.over(); }
+        }
+        if self.cfg.bar_dodge() {
+            let b = self.bar_area();
+            let on = if self.cfg.bar_hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, b)) } else { self.maxed() };
+            if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
         if !self.cfg.dodge() { return; }
         let d = self.dock_area();
@@ -1080,10 +1079,15 @@ impl App {
             if full == a.full { return; }
             any = true;
             a.full = full;
-            if full { a.close_pop(); }
-            a.bar.surf.show(!full && a.cfg.bar_on() && !a.bar.tucked);
+            if full {
+                a.close_pop();
+                a.bar.mouse = false;
+                a.bar.hover = None;
+                a.bar.surf.show(false);
+                a.bar.sensor.show(false);
+            }
             a.dock.surf.show(!full && a.cfg.dock_on());
-            if !full { a.draw_bar(); a.dock.dirty = true; }
+            if !full { a.bar.dirty = true; a.draw_bar(); a.dock.dirty = true; }
         });
         if !any { return; }
         // 每块屏都全屏时插件全部暂停，退出后继续
@@ -1126,7 +1130,15 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool { self.beating || self.prefs_moving() || self.bar.moving() || self.rest.iter().any(|v| v.bar.moving()) || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving()) }
+    pub fn animating(&self) -> bool {
+        let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
+            || self.rest.iter().any(|v| {
+                let c = self.view_bar_opts(&v.id);
+                let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                v.bar.dirty || v.bar.moving(&c, busy)
+            });
+        self.beating || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
+    }
 
     pub fn tick(&mut self) {
         if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
@@ -1139,7 +1151,27 @@ impl App {
             self.glide.part.set(None);
         }
         for i in std::iter::once(None).chain((0..self.rest.len()).map(Some)) {
-            if match i { Some(i) => &self.rest[i].bar, None => &self.bar }.moving() { self.at_view(i, |a| a.draw_bar()); }
+            let run_bar = match i {
+                Some(i) => {
+                    let v = &self.rest[i];
+                    let c = self.view_bar_opts(&v.id);
+                    let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                    v.bar.dirty || v.bar.moving(&c, busy)
+                }
+                None => self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy()),
+            };
+            if run_bar {
+                self.at_view(i, |a| {
+                    let was = a.bar.hidden();
+                    let busy = a.bar_busy();
+                    a.bar.step(&a.cfg.o, busy);
+                    a.draw_bar();
+                    if was != a.bar.hidden() {
+                        if !a.away() { a.eq = None; a.isle_top(); }
+                        a.plug_tick();
+                    }
+                });
+            }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.dirty && !d.moving(&self.cfg) { continue; }
             self.at_view(i, |a| { let was = a.dock.hidden(); a.dock.step(&a.cfg.o); if was != a.dock.hidden() { a.plug_tick(); } a.draw_dock(); });
@@ -1284,7 +1316,6 @@ impl App {
                 }
             }
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
-            Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
@@ -1416,13 +1447,20 @@ impl App {
         }
     }
 
-    /// 鼠标离开一会儿了：收回 Dock 的放大和窗口预览
+    /// 鼠标离开一会儿了：收回 Dock 的放大、顶栏和窗口预览
     fn leave_check(&mut self) {
         let over_dock = self.dock.cursor_over() || self.dock.cursor_at().is_some();
-        if !over_dock && !self.bar.cursor_over() {
+        let over_bar = self.bar.cursor_over();
+        if !over_dock && !over_bar {
             self.dock.hover_mute = None;
         } else if self.dock.hover_mute.is_some() && self.dock.mouse.is_none() && self.bar.hover.is_none() {
             // 动画遮罩等导致 WM_MOUSELEAVE 已触发而光标尚在区域内时，继续跟进直到真正离开或重新收到移动消息
+            self.timer(T_LEAVE, 220);
+        }
+        if self.bar.mouse && !over_bar {
+            self.bar.mouse = false;
+            self.bar.dirty = true;
+        } else if self.bar.mouse && over_bar && self.cfg.bar_autohide && self.bar.hover.is_none() {
             self.timer(T_LEAVE, 220);
         }
         if self.dock.mouse.is_some() && self.dock.drag.is_none() && !over_dock { self.dock.mouse = None; self.dock.dirty = true; }
@@ -1445,6 +1483,7 @@ impl App {
             self.prefs = None;
             if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
                 self.bar.surf = b.surf;
+                self.bar.sensor = b.sensor;
                 self.dock.surf = d.surf;
                 self.dock.sensor = d.sensor;
             }
@@ -1458,6 +1497,7 @@ impl App {
             crate::lens::set(true, self.ctl);
             if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
                 self.bar.surf = b.surf;
+                self.bar.sensor = b.sensor;
                 self.dock.surf = d.surf;
                 self.dock.sensor = d.sensor;
             }
@@ -1486,11 +1526,12 @@ impl App {
     fn rebuild_one(&mut self) {
         if let (Ok(b), Ok(d)) = (Bar::new(&self.g, self.scale), Dock::new(&self.g, self.scale)) {
             self.bar.surf = b.surf;
+            self.bar.sensor = b.sensor;
             self.dock.surf = d.surf;
             self.dock.sensor = d.sensor;
         }
     }
-    fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
+    pub fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
 
     pub fn note(&mut self, n: usize) {
         match n {
