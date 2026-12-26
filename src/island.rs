@@ -683,8 +683,7 @@ impl App {
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
             Do::Quick(k) => {
-                use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Keys(vec![VK_LWIN, VK_SHIFT, VK_S]), 4 => Act::Lock, _ => Act::Monitor });
+                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
                 return self.island_draw();
             }
             Do::Focus(h) => { self.win_show(h); return; }

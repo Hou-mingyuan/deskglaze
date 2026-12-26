@@ -378,7 +378,7 @@ impl App {
         let f = self.front();
         let mut v = vec![
             mi(t!("menu.minimize"), Act::Min(f)), mi(t!("menu.zoom"), Act::Zoom(f)), sep(), mi(t!("menu.left"), Act::Keys(vec![VK_LWIN, VK_LEFT])).hint("Win+←"), mi(t!("menu.right"), Act::Keys(vec![VK_LWIN, VK_RIGHT])).hint("Win+→"),
-            sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
+            sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), l(":desktop")).hint("Win+D"),
             mi(t!("menu.desk.new"), Act::Keys(vec![VK_LWIN, VK_CONTROL, VK_D])),
         ];
         // 贴靠布局是 Windows 11 才有的
@@ -1162,7 +1162,7 @@ impl App {
                     let ic = own.as_ref().map_or(ic, |o| o.1);
                     let a = match id {
                         _ if own.is_some() => own.as_ref().unwrap().2.clone(),
-                        "shot" => win(&[VK_SHIFT, VK_S]), "record" if crate::sys::win10() => win(&[VK_G]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
+                        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
                         "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
                         "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };

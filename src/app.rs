@@ -623,7 +623,7 @@ impl App {
             ":notes" => self.open_notes(),
             ":calendar" => self.open_by_code(2),
             ":tasks" => tasks::keys(&[VK_LWIN, VK_TAB]),
-            ":desktop" => tasks::keys(&[VK_LWIN, VK_D]),
+            ":desktop" | ":shot" | ":record" | ":cast" => tasks::system(target),
             ":lock" => sys::lock(),
             ":dnd" => self.flip("dnd"),
             ":dark" => sys::set_dark(!sys::dark()),
@@ -1049,7 +1049,7 @@ impl App {
         let c = &self.cfg;
         let win = |k| tasks::keys(&[VK_LWIN, k]);
         match [c.hot_a, c.hot_b, c.hot_c, c.hot_d][k as usize - 1] {
-            1 => self.open_by_code(3), 2 => self.open_by_code(1), 3 => self.open_notes(), 4 => win(VK_TAB), 5 => win(VK_D), 6 => sys::lock(), 7 => self.open_by_code(10), 8 => win(VK_S),
+            1 => self.open_by_code(3), 2 => self.open_by_code(1), 3 => self.open_notes(), 4 => win(VK_TAB), 5 => tasks::system(":desktop"), 6 => sys::lock(), 7 => self.open_by_code(10), 8 => win(VK_S),
             _ => {}
         }
     }
