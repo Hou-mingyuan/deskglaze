@@ -427,18 +427,18 @@ fn shield_take(id: isize) -> bool {
         false
     }
 }
-fn send_shield(sh: isize, msg: u32, sync: bool, ms: u32) -> bool {
+fn send_shield(sh: isize, msg: u32, sync: bool, ms: u32, wp: usize, lp: isize) -> bool {
     if sh == 0 { return false; }
     unsafe {
         if sync {
-            SendMessageTimeoutW(hw(sh), msg, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0
+            SendMessageTimeoutW(hw(sh), msg, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0
         } else {
-            PostMessageW(Some(hw(sh)), msg, WPARAM(0), LPARAM(0)).is_ok()
+            PostMessageW(Some(hw(sh)), msg, WPARAM(wp), LPARAM(lp)).is_ok()
         }
     }
 }
 fn shield_down(id: isize, sync: bool) {
-    let (sh, need_hide) = {
+    let (sh, need_hide, shown_gen) = {
         let mut st = SHIELD.lock().unwrap();
         if id != 0 && st.target != id { return; }
         st.gen = st.gen.wrapping_add(1);
@@ -447,9 +447,12 @@ fn shield_down(id: isize, sync: bool) {
         }
         st.target = 0;
         st.until = None;
-        (st.hwnd, st.visible)
+        (st.hwnd, st.visible, st.shown_gen)
     };
-    if need_hide { send_shield(sh, WM_SHIELD_HIDE, sync, 100); }
+    if need_hide {
+        let (wp, lp) = if sync { (0, 0) } else { (shown_gen as usize, 1) };
+        send_shield(sh, WM_SHIELD_HIDE, sync, 100, wp, lp);
+    }
 }
 fn shield_tick() -> bool {
     let expired = {
@@ -520,7 +523,7 @@ fn shield_up(id: isize) -> bool {
         (st.hwnd, st.visible)
     };
     if need_hide {
-        if !send_shield(sh, WM_SHIELD_HIDE, true, 100) { return false; }
+        if !send_shield(sh, WM_SHIELD_HIDE, true, 100, 0, 0) { return false; }
         unsafe { let _ = DwmFlush(); }
     }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -569,7 +572,8 @@ fn shield_up(id: isize) -> bool {
         st.until = Some(Instant::now() + SHIELD_WAIT);
         g
     };
-    let sent = send_shield(sh, WM_SHIELD_SHOW, true, 150);
+    let sent = send_shield(sh, WM_SHIELD_SHOW, true, 150, 0, 0);
+    let mut need_hide = false;
     let ok = {
         let mut st = SHIELD.lock().unwrap();
         if sent && st.gen == my_gen && st.shown_gen == my_gen && st.target == id && st.visible {
@@ -585,10 +589,14 @@ fn shield_up(id: isize) -> bool {
                 st.target = 0;
                 st.until = None;
             }
+            need_hide = st.visible && st.shown_gen == my_gen;
             false
         }
     };
-    if !ok { return false; }
+    if !ok {
+        if need_hide { send_shield(sh, WM_SHIELD_HIDE, false, 100, my_gen as usize, 1); }
+        return false;
+    }
     unsafe { let _ = DwmFlush(); }
     let tid = EYE_TID.load(Ordering::Relaxed);
     if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, EYE_TICK, WPARAM(0), LPARAM(0)); } }
@@ -639,8 +647,16 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_SHIELD_HIDE => {
-            let _ = ShowWindow(sh, SW_HIDE);
-            SHIELD.lock().unwrap().visible = false;
+            let hide = {
+                let mut st = SHIELD.lock().unwrap();
+                if lp.0 != 0 && st.shown_gen != wp.0 as u64 {
+                    false
+                } else {
+                    st.visible = false;
+                    true
+                }
+            };
+            if hide { let _ = ShowWindow(sh, SW_HIDE); }
             LRESULT(0)
         }
         _ => DefWindowProcW(sh, msg, wp, lp),
@@ -757,7 +773,7 @@ pub fn eye(ui: HWND) {
                 shield_down(0, false);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
                 let v = std::mem::take(&mut *PREP.lock().unwrap());
-                for (id, _, _, faded) in v { if faded && awake(hw(id), 5) { fade(hw(id), false); } quiet(hw(id), false); }
+                for (id, _, _, faded) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
                 let old: Vec<(isize, Instant, bool)> = v.iter().filter(|x| x.1.elapsed() > HOLD).copied().collect();
@@ -789,6 +805,23 @@ pub fn eye(ui: HWND) {
 static TICK: AtomicUsize = AtomicUsize::new(0);
 /// 眼线程的定时器：只在有窗口要照看时开着
 fn tick() { if TICK.load(Ordering::Relaxed) == 0 { TICK.store(unsafe { SetTimer(None, 0, 10, None) }, Ordering::Relaxed); } }
+/// 在眼线程上立即恢复窗口原样；若它暂未响应且被淡出过，交给 HELD 定时器稍后重试
+fn release_or_defer(id: isize, faded: bool) {
+    let h = hw(id);
+    if !faded || !unsafe { IsWindow(Some(h)) }.as_bool() || awake(h, 5) {
+        if faded { fade(h, false); }
+        quiet(h, false);
+        return;
+    }
+    {
+        let mut v = HELD.lock().unwrap();
+        match v.iter_mut().find(|x| x.0 == id) {
+            Some(x) => x.2 = true,
+            None => v.push((id, Instant::now(), true)),
+        }
+    }
+    tick();
+}
 /// 窗口处于「未显示」或「已最小化」状态时，点击托盘图标还原前都可以提前隐藏并接管展开动效
 fn can_prep(visible: bool, iconic: bool) -> bool { !visible || iconic }
 /// 用户即将左键点击托盘图标：在把点击交给对方程序之前，先把它仍在 PREP 里的（或 DeskGlaze 启动前就已藏在托盘 / 最小化的）
@@ -914,9 +947,8 @@ fn sweep() {
     for (id, faded) in &now {
         if seen.contains(id) {
             PREP.lock().unwrap().retain(|x| x.0 != *id);
-            if *faded && awake(hw(*id), 5) { fade(hw(*id), false); }
             shield_down(*id, false);
-            quiet(hw(*id), false);
+            release_or_defer(*id, *faded);
             miss("打开", hw(*id), "没收到窗口显示的通知，已恢复原样");
         }
     }
@@ -965,16 +997,14 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     let Some((since, done, faded)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3) }) }) else { return };
     // 遮了很久才揭开：多半是从别的虚拟桌面切回来，不是刚打开
     if ev == EVENT_OBJECT_UNCLOAKED && since.elapsed() > WAIT {
-        if faded && awake(h, 5) { fade(h, false); }
         shield_down(id, false);
-        quiet(h, false);
+        release_or_defer(id, faded);
         return;
     }
     let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
     if hold(h, at, done, faded, fresh) { return; }
-    if faded && awake(h, 5) { fade(h, false); }
     shield_down(id, false);
-    quiet(h, false);
+    release_or_defer(id, faded);
 }
 
 // ---------- 系统代管标题栏的应用 ----------

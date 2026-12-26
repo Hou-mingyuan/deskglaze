@@ -1204,14 +1204,22 @@ impl App {
         let k = it.key.clone();
         self.home(|a| a.pending_launch = Some((k, a.fg, Instant::now())));
         if it.wins.is_empty() && !it.folder() && unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0 && self.genie_ok() {
-            let exe = if !it.exe.is_empty() {
-                it.exe.clone()
-            } else if it.target.to_lowercase().ends_with(".lnk") {
-                tasks::resolve_link(&it.target).map(|x| x.0).unwrap_or_default()
-            } else {
-                tasks::env_path(it.target.strip_prefix("runas:").unwrap_or(&it.target))
-            };
-            if exe.to_lowercase().ends_with(".exe") { crate::fx::prep_exe(&exe); }
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
+            let (exe_hint, target, args) = (it.exe.clone(), it.target.clone(), it.args.clone());
+            let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+                unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+                let exe = if !exe_hint.is_empty() {
+                    exe_hint
+                } else if target.to_lowercase().ends_with(".lnk") {
+                    tasks::resolve_link(&target).map(|x| x.0).unwrap_or_default()
+                } else {
+                    tasks::env_path(target.strip_prefix("runas:").unwrap_or(&target))
+                };
+                if exe.to_lowercase().ends_with(".exe") { crate::fx::prep_exe(&exe); }
+                tasks::launch(&target, &args);
+                unsafe { windows::Win32::System::Com::CoUninitialize(); }
+            });
+            return;
         }
         tasks::launch(&it.target, &it.args);
     }

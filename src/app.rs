@@ -1284,8 +1284,8 @@ impl App {
         } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
             return self.in_pop_child(h, |a| a.route(e));
         }
-        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
+        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         self.route(e)
     }
 
