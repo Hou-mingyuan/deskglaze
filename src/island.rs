@@ -112,6 +112,8 @@ impl Island {
         Ok(Island { surf, cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
+    /// 画布重建后封面要重新读
+    pub fn forget_cover(&mut self) { self.cover = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
     /// 正要变成的大小
     pub fn size(&self) -> (f32, f32) { self.to }
@@ -505,6 +507,7 @@ impl App {
         let was = self.island_gap();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(self.stage().0), self.feat("bounce"));
         let Some(i) = &mut self.island else { return };
+        let going = i.moving();
         i.springy = springy;
         if i.open && i.flash.is_none() && c.is_some() { i.full = (bw, big); }
         i.to = match c { Some(_) if i.open && i.flash.is_none() => (bw, big), Some(c) => c, None => (0.0, 0.0) };
@@ -514,8 +517,10 @@ impl App {
         // 给回弹留一点余量
         let room = |a: f32, b: f32| a.max(b) + (a - b).abs() * 0.08 + 2.0;
         i.canvas = (room(i.cur.0, i.to.0), room(i.cur.1, i.to.1));
-        i.last = Instant::now();
-        self.island_draw();
+        // 正在动的时候只是换了内容：计时接着走，否则这一段时间就凭空丢了，看着像顿了一下
+        if !going { i.last = Instant::now(); }
+        // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
+        if !i.moving() { self.island_draw(); }
         if self.island_gap() != was { self.draw_bar(); }
     }
     pub fn island_flash(&mut self, f: Flash) {

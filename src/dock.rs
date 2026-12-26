@@ -325,6 +325,8 @@ impl Dock {
     /// 静止时底板宽度：内容宽度与「最小宽度」设置取大者
     fn rest(base: f32, c: &Opts, sw: f32) -> f32 { (base + 2.0 * PAD).max(sw * c.dock_w / 100.0).min(sw) }
 
+    /// 画布重建后封面要重新读
+    pub fn forget_cover(&mut self) { self.cover = None; }
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     /// 完全露在外面，没有收起也不在半路
@@ -336,7 +338,8 @@ impl Dock {
     fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        // 歇着的时候不走这里，隔了很久才来的第一步只算半帧，否则一上来就跳掉大半截
+        let dt = match self.last.elapsed().as_secs_f32() { e if e > 0.1 => 0.008, e => e.min(0.034) };
         self.last = Instant::now();
         let go = |v: f32, to: f32, t: f32| { let n = v + (to - v) * (1.0 - (-dt / t).exp()); if (n - to).abs() < 0.004 { to } else { n } };
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);

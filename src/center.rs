@@ -225,6 +225,9 @@ impl App {
             let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * rh, cw, rh - 2.0);
             let today = p.month == 0 && d == t.wDay as i32;
             if today { g.circle(r.x + cw / 2.0, r.y + r.h / 2.0, r.h / 2.0, rgba(0xFF3B30, 1.0)); }
+            // 鼠标指着的那一天；登记一下这一格，鼠标换了格子才会重画
+            hits.push((r, Act::None));
+            if !today && r.has(mx, my) { g.fill(R::new(r.x + (cw - r.h) / 2.0, r.y, r.h, r.h), r.h / 2.0, g.hover()); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if today { rgba(0xFFFFFF, 1.0) } else if c % 7 >= 5 { g.fg2() } else { g.fg() }) };
             if !lunar { g.text(&s.to_string(), r, 13.0, today, Al::C, col); continue; }

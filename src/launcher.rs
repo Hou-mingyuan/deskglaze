@@ -786,8 +786,13 @@ impl App {
         if let Some(b) = own { return g.image(&b, q, alpha); }
         match self.icons.app(g, &a.target) {
             AppIcon::Ready(b) => g.image(&b, q, alpha),
-            // 还没到：只留一块淡淡的底，不拿字母顶替
-            AppIcon::Wait => g.fill(q.inset(q.w * 0.05), q.w * 0.22, g.card()),
+            // 还没到：一块淡淡的底上有微光扫过，看得出正在读；不拿字母顶替
+            AppIcon::Wait => {
+                let q = q.inset(q.w * 0.05);
+                if !self.fx_ok() { return g.fill(q, q.w * 0.22, g.card()); }
+                self.loading.set(true);
+                g.shine(q, q.w * 0.22, ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0));
+            }
             // 应用没有自己的图标：按分类给一个
             AppIcon::Missing => {
                 let k = self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize;

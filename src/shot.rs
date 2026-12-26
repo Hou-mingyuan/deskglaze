@@ -23,6 +23,13 @@ pub fn trace(e: &Ev) {
 }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
+thread_local! {
+    /// 耗时探针（毫秒）：0 排版 1 绘制 2 取像素 3 提交 4 画了几次 5 只挪位置的提交 6 其中底板 7 绑定画布 8 收尾
+    pub static LAP: std::cell::Cell<[f32; 9]> = const { std::cell::Cell::new([0.0; 9]) };
+}
+pub fn lap(i: usize, t: Instant) -> Instant { let mut v = LAP.get(); v[i] += t.elapsed().as_secs_f32() * 1000.0; LAP.set(v); Instant::now() }
+pub fn count(i: usize) { let mut v = LAP.get(); v[i] += 1.0; LAP.set(v); }
+
 fn pump(ms: u64) -> (Duration, Duration) {
     let end = Instant::now() + Duration::from_millis(ms);
     let (mut worst, mut sum) = (Duration::ZERO, Duration::ZERO);
@@ -867,7 +874,7 @@ pub fn run() {
                     let (t, mut v) = (Instant::now(), vec![]);
                     while t.elapsed().as_millis() < ms {
                         with(|a| if a.animating() { a.tick(); });
-                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        crate::vsync();
                         let p = gfx::Surface::peek_at(at);
                         v.push(format!("{}:{}", t.elapsed().as_millis(), diff(&p, &bare) * 100 / all));
                     }
@@ -886,12 +893,81 @@ pub fn run() {
                         let t = Instant::now();
                         with(|a| if a.animating() { a.tick(); });
                         cost.push(t.elapsed().as_secs_f32() * 1000.0);
-                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        crate::vsync();
                     }
                 }
                 cost.sort_by(f32::total_cmp);
                 say(format!("动画 {k} 每帧 中位 {:.2} ms 最慢 {:.2} ms", cost[cost.len() / 2], cost[cost.len() - 1]));
                 pump(300);
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            },
+            // 假装显卡坏了：画布和图片应当自动重建，画面照旧
+            "lose" => { with(|a| a.g.lose()); pump(400); with(|a| say(format!("画布重建后用的是 {}，还标着坏={}", a.g.kind, a.g.lost.get()))); }
+            // 设置窗口和面板的逐帧耗时，真实上屏、按正式主循环的节奏走：perf 或 perf:只统计名字里带这个词的
+            "perf" => {
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.cfg.panel_fx = true);
+                let run = |name: &str, ms: u128, act: &mut dyn FnMut()| {
+                    if !v.is_empty() && !name.contains(v) { act(); pump(ms as u64); return; }
+                    LAP.set([0.0; 9]);
+                    let t0 = Instant::now();
+                    act();
+                    let (first, l0) = (t0.elapsed().as_secs_f32() * 1000.0, LAP.get());
+                    let (mut cost, mut gap, mut msg, mut wait, mut last) = (vec![], vec![], vec![], vec![], Instant::now());
+                    while t0.elapsed().as_millis() < ms {
+                        let mut m = MSG::default();
+                        let t = Instant::now();
+                        unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                        let ms_msg = t.elapsed().as_secs_f32() * 1000.0;
+                        let (mut busy, t) = (false, Instant::now());
+                        with(|a| if a.animating() { busy = true; a.tick(); });
+                        let c = t.elapsed().as_secs_f32() * 1000.0;
+                        let t = Instant::now();
+                        crate::vsync();
+                        if busy { cost.push(c); gap.push(last.elapsed().as_secs_f32() * 1000.0); msg.push(ms_msg); wait.push(t.elapsed().as_secs_f32() * 1000.0); }
+                        last = Instant::now();
+                    }
+                    let (l, n) = (LAP.get(), cost.len());
+                    let late = gap.iter().filter(|g| **g > 20.0).count();
+                    for v in [&mut cost, &mut gap, &mut msg, &mut wait] { v.sort_by(f32::total_cmp); }
+                    let at = |v: &[f32], k: f32| v.get(((v.len() as f32 * k) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                    say(format!("性能 {name}: 动作 {first:.1} ms（排版 {:.1} 绑定 {:.1} 绘制 {:.1} 其中底板 {:.1} 收尾 {:.1} 提交 {:.1}，画 {} 次）；之后 {n} 帧，帧间隔 中位 {:.1} P95 {:.1} 最长 {:.1}，超过 20 ms 的 {late} 帧；每帧 动画 中位 {:.1} 最慢 {:.1}，消息 中位 {:.1} 最慢 {:.1}，等合成 中位 {:.1} 最慢 {:.1}；这段时间合计 排版 {:.1} 绑定 {:.1} 绘制 {:.1}（底板 {:.1}）收尾 {:.1} 提交 {:.1} 挪位置 {:.1}，共画 {} 次",
+                        l0[0], l0[7], l0[1], l0[6], l0[8], l0[3], l0[4], at(&gap, 0.5), at(&gap, 0.95), at(&gap, 1.0), at(&cost, 0.5), at(&cost, 1.0), at(&msg, 0.5), at(&msg, 1.0), at(&wait, 0.5), at(&wait, 1.0),
+                        l[0] - l0[0], l[7] - l0[7], l[1] - l0[1], l[6] - l0[6], l[8] - l0[8], l[3] - l0[3], l[5], l[4] - l0[4]));
+                };
+                let spot = |f: &dyn Fn(&popup::Act) -> bool| { let mut p = None; with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(f) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } }); p };
+                let click = |f: &dyn Fn(&popup::Act) -> bool| if let Some((h, x, y)) = spot(f) { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); };
+                pump(600);
+                for n in 1..=2 {
+                    run(&format!("打开设置{n}"), 600, &mut || with(|a| a.open_prefs()));
+                    for i in [1usize, 2, 4, 0] { run(&format!("切到第{i}页"), 450, &mut || click(&|a| matches!(a, popup::Act::Tab(t) if *t == i))); }
+                    run("切小节", 450, &mut || click(&|a| matches!(a, popup::Act::Sec(1))));
+                    let mut h = 0;
+                    with(|a| h = a.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
+                    // 找最长的一页来滚
+                    let (mut long, mut most) = (0usize, 0.0f32);
+                    for i in (0..11usize).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(long))));
+                    pump(400);
+                    run(&format!("滚轮（第{long}页，可滚 {most:.0}）"), 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, -120)); });
+                    run("滚回", 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, 120)); });
+                    // 找一个无害的开关：角标、农历、秒
+                    let safe = |a: &popup::Act| matches!(a, popup::Act::Toggle("badges" | "lunar" | "secs" | "clock_lunar" | "stack" | "glance" | "tray_drag"));
+                    for i in (0..11usize).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
+                    for k in ["开关", "开关还原"] { run(k, 500, &mut || click(&safe)); }
+                    // 鼠标在页面上划过：每次移动的处理耗时
+                    let (mut sz, mut mv) = ((0, 0), vec![]);
+                    with(|a| if let Some(p) = &a.prefs { sz = (p.surf.w, p.surf.h); });
+                    LAP.set([0.0; 9]);
+                    for i in 0..60 { let t = Instant::now(); emit(Ev::Move(h, sz.0 * 2 / 3, sz.1 / 6 + i * sz.1 / 90)); mv.push(t.elapsed().as_secs_f32() * 1000.0); pump(8); }
+                    mv.sort_by(f32::total_cmp);
+                    say(format!("性能 鼠标划过 {}x{}: 每次移动 中位 {:.1} ms 最慢 {:.1} ms，60 次移动画了 {} 次", sz.0, sz.1, mv[30], mv[59], LAP.get()[4]));
+                    run(&format!("关闭设置{n}"), 500, &mut || click(&|a| matches!(a, popup::Act::Win(0))));
+                }
+                for k in [1usize, 2, 3] {
+                    run(&format!("打开面板{k}"), 600, &mut || with(|a| a.open_by_code(k)));
+                    run(&format!("关闭面板{k}"), 450, &mut || with(|a| { a.close_pop(); a.pop_fx(); }));
+                }
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
             },
             // 开始菜单压住时，鼠标在 Dock 上也要收起；关掉后回来
@@ -1329,6 +1405,14 @@ pub fn run() {
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
             "wait" => { pump(v.parse().unwrap_or(1000)); }
+            // 鼠标移到面板里的某处：popat:横,竖（逻辑像素）
+            "popat" => {
+                let (x, y) = v.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+                let mut at = None;
+                with(|a| if let Some(p) = &a.pop { at = Some((p.surf.hwnd.0 as isize, (x * a.scale) as i32, (y * a.scale) as i32)); });
+                if let Some((h, x, y)) = at { emit(Ev::Move(h, x, y)); }
+                pump(100);
+            }
             "save" => save(v),
             // 鼠标停在设置窗口的某处：setpoint:x,y
             "setpoint" => with(|a| { let (x, y) = v.split_once(',').unwrap_or((v, "0")); if let Some(p) = &mut a.prefs { p.mouse = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0)); } a.draw_prefs(); }),

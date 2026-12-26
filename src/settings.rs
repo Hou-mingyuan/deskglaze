@@ -75,8 +75,8 @@ impl Preset {
 
 /// 设置里的卡片、按钮：比面板的更实，加一圈细边，分组才看得清
 fn plate(g: &Gfx, r: R, rad: f32) {
-    g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.075) } else { rgba(0xFFFFFF, 0.78) });
-    g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0, 0.06) }, 0.8);
+    g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
+    g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
 }
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
@@ -599,9 +599,9 @@ impl App {
         let cw = ww - SIDE;
         let (cx, w) = Self::column(ww);
         let rad = self.pop_rad(&p.kind);
-        // 内容区近乎不透明，边栏透出玻璃
+        // 内容区不透光：浅灰的底上放白卡片（深色时是近黑的底上放稍亮的卡片），颜色不受壁纸影响；边栏透出磨砂玻璃
         g.clip(Some(R::new(CX, M, cw, h)));
-        let ground = if g.pal > 0 { g.base(0.90) } else if g.dark { rgba(0x1E1E20, 0.88) } else { rgba(0xF1F1F4, 0.90) };
+        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
         g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
         g.clip(None);
         g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
@@ -639,15 +639,16 @@ impl App {
         }
         let find = p.finding && !p.find.trim().is_empty();
 
-        // 选中的底色滑到新的一项，文字颜色跟着它变。窗口矮时每项收窄一点
+        // 窗口矮时每项收窄一点
         let ty = M + TOP + 36.0;
         let step = ((h - (ty - M) - 8.0) / TABS.len() as f32).min(34.0);
-        let at = if g.dry.get() { p.tab as f32 } else { self.glide.at_in("#tab", p.tab as f32, R::new(M, ty - 2.0, SIDE, TABS.len() as f32 * step + 4.0)) };
-        if !find { g.fill(R::new(M + 10.0, ty + at * step, SIDE - 20.0, step - 2.0), 9.0, g.accent); }
         for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
             let t = tr(t);
             let r = R::new(M + 10.0, ty + i as f32 * step, SIDE - 20.0, step - 2.0);
-            let on = if find { 0.0 } else { (1.0 - (at - i as f32).abs()).max(0.0) };
+            // 选中的底色在原地亮起来，上一项同时暗下去
+            let want = if !find && p.tab == i { 1.0 } else { 0.0 };
+            let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
+            if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
             if (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
             let k = (r.h - 5.0).min(21.0);
             let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
@@ -710,14 +711,13 @@ impl App {
 
         let (top, bot) = (M + TOP + if secs.is_empty() { 0.0 } else { 34.0 }, M + h - 1.0);
         if g.dry.get() { self.tall.borrow_mut().clear(); }
-        // 换页时新内容淡入，同时往上靠一点
+        // 换页时新内容整页原地淡入
         let k = if g.dry.get() { 1.0 } else { self.glide.page(&if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
-        let drop = (1.0 - k) * 10.0;
         let view = R::new(CX, top, cw, bot - top);
-        if !g.dry.get() && (k < 1.0 || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
+        if !g.dry.get() && (self.glide.turning() || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
-        let y0 = top - p.scroll + drop;
+        let y0 = top - p.scroll;
         let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref() };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
@@ -731,7 +731,7 @@ impl App {
             }
         }
         r.end();
-        let max = (r.y - drop + p.scroll - bot + 14.0).max(0.0);
+        let max = (r.y + p.scroll - bot + 14.0).max(0.0);
         g.clip(None);
         if k < 1.0 { g.unlayer(); }
         // 还有内容时在边缘淡出，不生硬地切断
@@ -1405,6 +1405,9 @@ impl App {
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
+        r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
+        let now = match self.g.kind { crate::gfx::RENDER_GPU => t!("set.render.gpu"), crate::gfx::RENDER_CPU => t!("set.render.cpu"), _ => t!("set.render.old") };
+        r.note(&t!("set.render.now", now));
     }
 
     /// 打开应用面板的快捷键：应用面板页和快捷键页都有
@@ -2063,6 +2066,8 @@ impl App {
         self.pop_fx();
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
+            // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
+            self.glide = Default::default();
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
         }
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }

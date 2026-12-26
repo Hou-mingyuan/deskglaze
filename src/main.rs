@@ -59,6 +59,7 @@ mod wall;
 mod weather;
 mod wifi;
 mod winkey;
+mod quiet;
 mod tasks;
 mod tray;
 
@@ -67,6 +68,25 @@ use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
+
+/// 等到屏幕下一次刷新。Windows 11 有专门的节拍可等，比等一次合成提交准；没有时照旧
+pub fn vsync() {
+    type Wait = unsafe extern "system" fn(u32, *const core::ffi::c_void, u32) -> u32;
+    static CLOCK: std::sync::OnceLock<Option<Wait>> = std::sync::OnceLock::new();
+    let clock = CLOCK.get_or_init(|| unsafe {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        if std::env::var("DESKGLAZE_PACE").as_deref() == Ok("flush") { return None; }
+        let f = GetProcAddress(LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?, windows::core::s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(f))
+    });
+    unsafe {
+        match clock {
+            // 返回 0 是到点了；别的（超时、出错）就按旧办法等，免得空转
+            Some(f) if f(0, std::ptr::null(), 100) == 0 => {}
+            _ => if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
+        }
+    }
+}
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -118,6 +138,8 @@ pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
+/// 不抢焦点的面板开着时，点到了别处或按了 Esc
+pub const NOTE_AWAY: usize = 60;
 /// 插件文件变了，见 hot.rs
 pub const NOTE_HOT: usize = 41;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
@@ -413,8 +435,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 DispatchMessageW(&m);
             }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
-            // 与显示器刷新同步
-            if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
+            vsync();
         } else {
             if !GetMessageW(&mut m, None, 0, 0).as_bool() { return Ok(()); }
             let _ = TranslateMessage(&m);

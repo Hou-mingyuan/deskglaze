@@ -38,6 +38,8 @@ pub const T_FIT: usize = 18;
 pub const T_CORNER: usize = 19;
 pub const T_TIP: usize = 20;
 pub const T_SHOP: usize = 21;
+/// 图标还在读时让微光动起来
+pub const T_LOAD: usize = 77;
 pub const T_PANEL: usize = 22;
 pub const T_DESK: usize = 24;
 pub const T_BIN: usize = 90;
@@ -413,6 +415,8 @@ pub struct App {
     pub caret: std::cell::Cell<(f32, f32)>,
     /// 刚画的这一帧里有图片在加载或淡入
     pub shimmer: std::cell::Cell<bool>,
+    /// 面板里还有图标没读好，微光要接着动
+    pub loading: std::cell::Cell<bool>,
     /// 设置窗口的过渡
     pub glide: crate::glide::Glide,
     /// 商店图片第一次显示的时间，用来淡入
@@ -516,7 +520,7 @@ impl App {
         if !cfg.plugins.is_empty() { plugins.load(&cfg, false); }
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
-        let mut g = Gfx::new()?;
+        let mut g = Gfx::new(cfg.render)?;
         look(&mut g, &cfg, ctl);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
@@ -526,7 +530,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -771,6 +775,8 @@ impl App {
         if self.away() { return self.home(|a| a.apply(old)); }
         // 配置可能整份换过
         self.mask();
+        // 换了绘制方式：画布和存着的图片都要重建，先做，后面才画得出来
+        if self.cfg.render != old.render { self.repaint(); }
         if self.cfg.lang != old.lang {
             // 农历没改过默认值时，跟着语言开关
             let same = self.cfg.lunar == crate::lang::zh();
@@ -912,6 +918,23 @@ impl App {
         }
     }
 
+    /// 收起不抢焦点的面板
+    pub fn quiet_close(&mut self) {
+        if !self.fades().any(|p| p.kind.quiet()) { return; }
+        self.each(|a| if a.pop.as_ref().is_some_and(|p| p.kind.quiet()) { a.close_pop(); });
+    }
+    /// 画布重建之后：存着的图片都是旧画布上的，全部丢掉重新读，再整个重画
+    pub fn repaint(&mut self) {
+        if self.away() { return self.home(|a| a.repaint()); }
+        if let Err(e) = self.g.revive(self.cfg.render) { return log(&format!("重建画布失败: {e}")); }
+        self.icons.clear();
+        self.each(|a| { a.bar.tray.borrow_mut().clear(); a.dock.forget_cover(); });
+        if let Some(i) = &mut self.island { i.forget_cover(); }
+        self.redraw_all();
+        self.island_update();
+        self.draw_toast();
+        self.layer_redraw();
+    }
     pub fn redraw_all(&mut self) {
         self.each(|a| { a.draw_bar(); a.layout_dock(); a.draw_pop(); });
         self.draw_prefs();
@@ -936,6 +959,8 @@ impl App {
             let id = f.0 as isize;
             if self.fg != id {
                 self.fg = id;
+                // 换了应用（Alt+Tab、弹出了新窗口）：不抢焦点的面板不会自己知道，这里替它收起
+                if !crate::quiet::fresh() { self.quiet_close(); }
                 if self.plugins.wants_window() { self.plugins.window(&tasks::title_of(f), &tasks::exe_of(taskbar::pid_of(f)).unwrap_or_default()); }
             }
             self.mru.retain(|h| *h != id);
@@ -1285,6 +1310,7 @@ impl App {
         crate::fade::set(if self.cfg.panel_fx && on.as_bool() && !sys::saver() { self.cfg.speed } else { 0.0 });
     }
     pub fn tick(&mut self) {
+        if self.g.lost.get() { self.repaint(); }
         crate::fade::tick();
         for p in [&mut self.pop, &mut self.sub, &mut self.prefs, &mut self.toast].into_iter().chain(self.rest.iter_mut().flat_map(|v| [&mut v.pop, &mut v.sub])).flatten() { p.fade_step(); }
         if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
@@ -1354,7 +1380,8 @@ impl App {
         self.at_view(to, |a| {
             if matches!(e, Ev::Down(..) | Ev::Dbl(..)) { a.close_others(); }
             a.handle_here(e)
-        })
+        });
+        if self.g.lost.get() { self.repaint(); }
     }
     fn handle_here(&mut self, e: Ev) {
         let h = match &e {
@@ -1540,6 +1567,12 @@ impl App {
             Ev::Timer(T_SEEK) => self.seek_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
             Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.draw_prefs(); }
+            Ev::Timer(T_LOAD) => {
+                self.untimer(T_LOAD);
+                // 面板还在淡入淡出时不重画：那一下要十几毫秒，会让动画顿一下。先保证跟手
+                if self.fades().any(|p| p.fading()) { return self.timer(T_LOAD, 40); }
+                self.on_pop(|a| if a.pop.is_some() { a.draw_pop(); });
+            }
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
@@ -1556,6 +1589,8 @@ impl App {
             }
             Ev::Timer(T_ICONS) => {
                 self.untimer(T_ICONS);
+                // 面板还在淡入：重画一次要十几毫秒，夹在动画中间就是一顿。等它开完再补图标
+                if self.fades().any(|p| matches!(p.kind, Kind::Apps) && p.fading()) { return self.timer(T_ICONS, 40); }
                 self.icons_due = false;
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); });
             }
@@ -1796,6 +1831,7 @@ impl App {
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); }); self.icons.apps_fill(); }
             // 显卡出错等：退回系统模糊
             NOTE_LENS => { self.each(|a| a.close_pop()); self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
+            NOTE_AWAY => self.quiet_close(),
             // 面板或横幅的玻璃画好了第一帧
             NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_BIN => {

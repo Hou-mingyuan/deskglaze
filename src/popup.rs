@@ -80,6 +80,8 @@ impl Mi {
 #[derive(Clone, Debug)]
 pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan) }
 impl Kind {
+    /// 不用打字的面板不抢焦点，见 quiet.rs
+    pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
     pub fn id(&self) -> u32 {
         match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12 }
     }
@@ -596,7 +598,8 @@ impl App {
             self.icons.apps_open(self.ctl, false);
             self.used = crate::launcher::used();
         }
-        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive, self.scale) else { return };
+        let quiet = kind.quiet();
+        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { return };
         let h = surf.hwnd;
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
@@ -609,7 +612,8 @@ impl App {
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
         self.draw_pop();
-        if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
+        if quiet { crate::quiet::watch(true, self.ctl); }
+        else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
         self.apps_focus();
         self.dock.dirty = true;
     }
@@ -622,6 +626,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        if p.kind.quiet() { crate::quiet::watch(false, self.ctl); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
         self.timer(T_TRIM, 5000);
@@ -905,7 +910,7 @@ impl App {
         self.shimmer_tick();
     }
     /// 商店里有图片正在加载或淡入时每秒 30 帧，都好了就停
-    fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } }
+    fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } if self.loading.take() { self.timer(T_LOAD, 33); } }
     /// 九宫格应用面板的可用逻辑边界 (left, top, right, bottom)，扣除常显的侧边/底部 Dock 与顶栏
     pub(crate) fn apps_bounds(&self) -> (f32, f32, f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -939,7 +944,11 @@ impl App {
         let c = &self.cfg;
         match k {
             Kind::Apps if c.apps_style > 0 => (c.apps_style - 1, c.apps_alpha),
-            Kind::Settings => self.g.panel(),
+            // 设置窗口字多、开得久：不用实时折射的玻璃，边栏是磨砂的，而且浓一些，什么壁纸上都看得清
+            Kind::Settings => match self.g.panel() {
+                (crate::config::LIQUID | crate::config::FROST, a) => (crate::config::FROST, a.max(if self.g.dark { 0.66 } else { 0.72 })),
+                x => x,
+            },
             _ if c.panel_style > 0 => (c.panel_style - 1, c.panel_alpha),
             _ => self.g.panel(),
         }
@@ -962,7 +971,9 @@ impl App {
         self.g.look.set(kind);
         p.surf.liquid.set(kind == crate::config::LIQUID);
         self.g.dry.set(true);
+        #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
+        #[cfg(feature = "shot")] crate::shot::lap(0, lap);
         self.g.dry.set(false);
         if self.apps_folder_active(p) {
             p.folder_max = max;
@@ -1014,24 +1025,13 @@ impl App {
             (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
         };
         let was = (p.surf.w, p.surf.h);
-        // 从打开它的地方滑出来；铺满屏幕的只淡入
-        let (ux, uy) = match apps_pos {
-            1..=3 => (0.0, -1.0),
-            7..=9 => (0.0, 1.0),
-            4 => (-1.0, 0.0),
-            6 => (1.0, 0.0),
-            5 => (0.0, 1.0),
-            _ => match p.at {
-                _ if full => (0.0, 0.0),
-                _ if spot => (0.0, -1.0),
-                At::Below(_) | At::BelowRight(_) | At::Mid(_) => (0.0, if self.cfg.low() { 1.0 } else { -1.0 }),
-                At::Beside(_, _, right) => (if right { 1.0 } else { -1.0 }, 0.0),
-                At::Corner(1) => (0.0, -1.0),
-                At::Corner(2) => (-1.0, 0.0),
-                At::Corner(_) => (1.0, 0.0),
-                At::Point(..) | At::Side(..) => (0.0, -0.5),
-                At::Above(..) | At::Free(..) | At::Center => (0.0, 1.0),
-            },
+        // 面板、菜单、设置都在原地淡入淡出；只有通知横幅从屏幕边上滑进来。
+        // 实时折射的玻璃也不滑：每滑一步玻璃都要跟着重画，实测掉帧多出一半
+        let (ux, uy) = match p.at {
+            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.refracts() => (0.0, 0.0),
+            At::Corner(1) => (0.0, -1.0),
+            At::Corner(2) => (-1.0, 0.0),
+            _ => (1.0, 0.0),
         };
         p.fade.from = (ux * crate::fade::SLIDE, uy * crate::fade::SLIDE);
         p.surf.fx.set(p.fade.pose(s));
@@ -1051,7 +1051,9 @@ impl App {
         hits.clear();
         thumbs.clear();
         p.surf.draw_in(&self.g, 255, part, |g| {
+            #[cfg(feature = "shot")] let lap = std::time::Instant::now();
             if !loose && !bare { g.plate(plate, rad, look); }
+            #[cfg(feature = "shot")] { g.flush(); crate::shot::lap(6, lap); }
             self.content(g, p, &mut hits, &mut thumbs);
         });
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }

@@ -156,6 +156,8 @@ impl App {
         }
         self.layer_draw();
     }
+    /// 画布重建后全部重画
+    pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }
     pub fn layer_draw(&mut self) {
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
         let (s, q) = (self.scale, self.screen);
