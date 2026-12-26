@@ -16,6 +16,10 @@ const HEAD: f32 = 40.0;
 const LINE: f32 = 24.0;
 /// 插件页里标题下面最多多高，再多的到插件自己的面板里看
 const TALL: f32 = 164.0;
+/// 插件声明了 bare（不要标题、画布也上岛）时最多多高；屏幕矮的话还会再收
+const TALL_BARE: f32 = 340.0;
+/// 收起时画布的逻辑高度：胶囊的高矮随外观变，画布总在正中间，放不下就等比缩小
+const THIN: f32 = 26.0;
 /// 歌词换句滑动的秒数
 pub const SLIDE: f64 = 0.42;
 const GREEN: u32 = 0x30D158;
@@ -108,7 +112,11 @@ impl Island {
         Ok(Island { surf, cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
+    /// 画布重建后封面要重新读
+    pub fn forget_cover(&mut self) { self.cover = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
+    /// 正要变成的大小
+    pub fn size(&self) -> (f32, f32) { self.to }
     fn step(&mut self) {
         let dt = self.last.elapsed().as_secs_f32().min(0.04);
         self.last = Instant::now();
@@ -241,7 +249,37 @@ fn using_scan(cap: &str) -> Option<String> {
     None
 }
 
+/// 媒体会话或名单里的 app 是不是这个程序：打包应用报 AUMID，桌面应用多半报 exe 名
+fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
+    let base = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || base(app) == base(exe))
+}
+/// 不上岛的应用，存成「应用?显示名/应用?显示名」，这两个符号都不会出现在文件名里
+pub fn hush_list(s: &str) -> Vec<(&str, &str)> { s.split('/').filter_map(|x| x.split_once('?')).filter(|x| !x.0.is_empty()).collect() }
+/// 名单里没有就加上，有就去掉
+pub fn hush_flip(s: &str, app: &str, name: &str) -> String {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '?')).collect::<String>();
+    let (app, name) = (clean(app), clean(name));
+    let mut v = hush_list(s);
+    let n = v.len();
+    v.retain(|x| !x.0.eq_ignore_ascii_case(&app));
+    if v.len() == n && !app.is_empty() { v.push((&app, &name)); }
+    v.iter().map(|x| format!("{}?{}", x.0, x.1)).collect::<Vec<_>>().join("/")
+}
+
 impl App {
+    /// 正在播放的内容能不能上岛：视频默认不上，主人还可以单独去掉某个应用
+    pub fn isle_hears(&self) -> bool {
+        let set = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        media::get(|n| (!n.video || set(plugin::ISLE_VIDEO) == "1") && !hush_list(set(plugin::ISLE_NOPLAY)).iter().any(|x| x.0.eq_ignore_ascii_case(&n.app))).unwrap_or(true)
+    }
+    /// 岛上有正在播放的内容
+    fn isle_plays(&self) -> bool { media::playing() && self.isle_hears() }
+    /// 这个窗口的任务栏进度不上岛：主人去掉的，或者它是正在用的播放器，报的是播放进度。浏览器报的只会是下载
+    fn job_hushed(&self, w: &tasks::Win, player: &str) -> bool {
+        same_app(player, &w.exe, &w.aumid) && !crate::dock::is_browser(&w.exe)
+            || hush_list(self.cfg.val(plugin::ISLE, plugin::ISLE_NOJOB).unwrap_or("")).iter().any(|x| same_app(x.0, &w.exe, &w.aumid))
+    }
     /// 岛的功能和外观只听官方的灵动岛插件：别的插件不能改，也不会把主人关掉的又打开
     fn feat(&self, k: &str) -> bool { self.plugins.isle().is_some_and(|p| p.feats.iter().any(|f| f == k)) }
 
@@ -259,7 +297,7 @@ impl App {
             let Some(i) = self.plugins.list.iter().position(|p| p.id == if music { plugin::ISLE } else { id }) else { continue };
             let p = &self.plugins.list[i];
             if music {
-                if p.place != Place::Island || !p.visible() { continue; }
+                if p.place != Place::Island || !p.visible() || !self.isle_hears() { continue; }
                 if media::playing() { v.push(A::Music(i)); } else { paused = Some(A::Music(i)); }
             } else {
                 match p.on_isle() { Some(plugin::Level::Passive) => low.push(A::Plug(i)), Some(_) => v.push(A::Plug(i)), None => {} }
@@ -290,7 +328,7 @@ impl App {
     /// 只当小圆点的插件
     fn minor(&self, a: A) -> bool { matches!(a, A::Plug(k) if self.plugins.list.get(k).is_none_or(|p| p.on_isle() == Some(plugin::Level::Passive))) }
     /// 只有暂停的音乐、不要紧的插件，没有别的活动：收起时回到平常的样子，它们缩成小圆点
-    fn resting(&self) -> bool { !media::playing() && self.acts().iter().all(|a| matches!(a, A::Music(_) | A::Tools) || self.minor(*a)) }
+    fn resting(&self) -> bool { !self.isle_plays() && self.acts().iter().all(|a| matches!(a, A::Music(_) | A::Tools) || self.minor(*a)) }
     /// 没有活动，又关掉了「平常也显示」：收起时只留一条细线
     fn isle_quiet(&self) -> bool { !self.feat("idle") && self.island.as_ref().is_some_and(|i| i.flash.is_none()) && self.resting() }
     fn isle_line(&self) -> bool { self.isle_quiet() && !self.island.as_ref().is_some_and(|i| i.open) }
@@ -361,10 +399,14 @@ impl App {
             A::Privacy => h + tw(self.isle.cam.as_ref().or(self.isle.mic.as_ref()).map(String::as_str).unwrap_or(""), 12.0).min(160.0) + 16.0,
             A::Music(k) | A::Plug(k) => {
                 let p = &self.plugins.list[k];
-                let b = p.isle_bar();
-                let lead = if p.cover || b.icon != 0 || b.value.is_some() { h } else { 14.0 };
-                // 宽度取整，歌词换行时不频繁抖动
-                lead + tw(&b.text, 24.0).clamp(24.0, 300.0) + if p.anim { 34.0 } else { 14.0 }
+                if !p.isle_draw().is_empty() {
+                    p.isle_w()
+                } else {
+                    let b = p.isle_bar();
+                    let lead = if p.cover || b.icon != 0 || b.value.is_some() { h } else { 14.0 };
+                    // 宽度取整，歌词换行时不频繁抖动
+                    lead + tw(&b.text, 24.0).clamp(24.0, 300.0) + if p.anim { 34.0 } else { 14.0 }
+                }
             }
         };
         Some((w, h))
@@ -386,20 +428,38 @@ impl App {
             A::Job(_) => 8.0 + s.jobs.len().min(5) as f32 * 42.0,
             A::Shelf => if s.shelf.is_empty() { 92.0 } else { 46.0 + s.shelf.len().min(12).div_ceil(6) as f32 * 78.0 },
             A::Clips => if s.clips.is_empty() { 64.0 } else { 44.0 + s.clips.len().min(6).div_ceil(2) as f32 * 30.0 },
-            A::Plug(k) => 62.0 + self.isle_els(k).1,
+            A::Plug(k) => {
+                let (els, h) = self.isle_els(k);
+                (if self.plugins.list[k].isle_bare() && !els.is_empty() { 14.0 } else { 62.0 }) + h
+            }
             A::Privacy => 12.0 + (s.mic.is_some() as u8 + s.cam.is_some() as u8).max(1) as f32 * 36.0,
             A::Tools => 128.0,
         }
     }
 
-    /// 插件页标题下面的内容：取插件面板里岛上放得下的几种元素，返回 (元素和位置, 高度)
+    /// 插件页标题下面的内容：取插件面板里岛上放得下的几种元素。画布只在插件声明了 bare 时才要，否则会把原来显示的几行挤掉。返回 (元素和位置, 高度)
     fn isle_els(&self, k: usize) -> (Vec<(El, R)>, f32) {
         let Some(p) = self.plugins.list.get(k) else { return (vec![], 0.0) };
-        let v: Vec<El> = p.els().iter().filter(|e| matches!(e.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell)).take(24).cloned().collect();
+        let bare = p.isle_bare();
+        let v: Vec<El> = p.els().iter().filter(|e| matches!(e.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell) || bare && e.tag == Tag::Canvas).take(24).cloned().collect();
+        let cap = if bare { TALL_BARE.min((self.screen.bottom - self.screen.top) as f32 / self.scale - HEAD - 14.0 - 24.0) } else { TALL };
         let l = panel::lay(&v, -panel::PAD, self.isle_w() - 36.0 + 2.0 * panel::PAD, |_, _| 1);
-        let v: Vec<(El, R)> = l.at.into_iter().filter(|(_, r)| r.y + r.h <= TALL).map(|(i, r)| (v[i].clone(), r)).collect();
+        let v: Vec<(El, R)> = l.at.into_iter().filter(|(_, r)| r.y + r.h <= cap).map(|(i, r)| (v[i].clone(), r)).collect();
         let h = v.iter().map(|(_, r)| r.y + r.h).fold(0.0, f32::max);
         (v, if h > 0.0 { h + 4.0 } else { 0.0 })
+    }
+    /// 岛上正在用的图片，清理缓存时要留着
+    pub fn isle_pics(&self) -> Vec<String> {
+        let Some(i) = &self.island else { return vec![] };
+        let open = i.open || i.moving();
+        self.plugins.list.iter().filter(|p| p.on_isle().is_some()).flat_map(|p| {
+            let page = p.els().iter().filter(move |e| open && p.isle_bare() && e.tag == Tag::Canvas).flat_map(|e| &e.draw);
+            p.isle_draw().iter().chain(page).filter_map(|o| match o { crate::canvas::Op::Img(_, f) => panel::pic_file(&p.id, &p.dir, f), _ => None })
+        }).map(|f| f.to_string_lossy().into_owned()).collect()
+    }
+    /// 图片读好后岛要不要补画：展开着，或者收起时的画布里有图片
+    pub fn isle_pic_due(&self) -> bool {
+        self.island.as_ref().is_some_and(|i| i.open || i.visible() && matches!(self.stage().0, A::Plug(k) | A::Music(k) if self.plugins.list[k].isle_draw().iter().any(|o| matches!(o, crate::canvas::Op::Img(..)))))
     }
     /// 正展开着看的插件：它面板里的变量要跟着更新
     pub fn isle_plug(&self) -> Option<String> {
@@ -419,7 +479,7 @@ impl App {
             if self.cfg.dnd || self.full || self.island.as_ref().is_none_or(|i| i.open) { continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == id && p.on_isle().is_some()) else { continue };
             let b = p.isle_bar();
-            let f = Flash::Msg(if b.icon != 0 { b.icon } else { 0xEA86 }, b.color.unwrap_or(0x0A84FF), b.text.clone(), p.isle_sub().into(), Some(Act::PlugOpen(id)));
+            let f = Flash::Msg(if b.icon != 0 { b.icon } else { 0xEA86 }, b.color.unwrap_or(0x0A84FF), p.isle_text().into(), Some(p.isle_sub()).filter(|s| *s != p.isle_text()).unwrap_or("").into(), Some(Act::PlugOpen(id)));
             self.island_flash(f);
         }
     }
@@ -447,6 +507,7 @@ impl App {
         let was = self.island_gap();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(self.stage().0), self.feat("bounce"));
         let Some(i) = &mut self.island else { return };
+        let going = i.moving();
         i.springy = springy;
         if i.open && i.flash.is_none() && c.is_some() { i.full = (bw, big); }
         i.to = match c { Some(_) if i.open && i.flash.is_none() => (bw, big), Some(c) => c, None => (0.0, 0.0) };
@@ -456,8 +517,10 @@ impl App {
         // 给回弹留一点余量
         let room = |a: f32, b: f32| a.max(b) + (a - b).abs() * 0.08 + 2.0;
         i.canvas = (room(i.cur.0, i.to.0), room(i.cur.1, i.to.1));
-        i.last = Instant::now();
-        self.island_draw();
+        // 正在动的时候只是换了内容：计时接着走，否则这一段时间就凭空丢了，看着像顿了一下
+        if !going { i.last = Instant::now(); }
+        // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
+        if !i.moving() { self.island_draw(); }
         if self.island_gap() != was { self.draw_bar(); }
     }
     pub fn island_flash(&mut self, f: Flash) {
@@ -473,7 +536,7 @@ impl App {
         self.island_update();
         self.draw_bar();
     }
-    fn say(&mut self, ic: u32, c: u32, t: &str, s: &str) { self.island_flash(Flash::Msg(ic, c, t.into(), s.into(), None)); }
+    pub fn say(&mut self, ic: u32, c: u32, t: &str, s: &str) { self.island_flash(Flash::Msg(ic, c, t.into(), s.into(), None)); }
     pub fn island_tick(&mut self) {
         #[cfg(feature = "shot")]
         let t = Instant::now();
@@ -551,14 +614,15 @@ impl App {
     /// 应用在任务栏上报告的进度（下载、复制、安装、转码……）
     pub fn isle_progress(&mut self) {
         let mut v = vec![];
+        let player = media::get(|n| n.app.clone()).unwrap_or_default();
         if self.island.is_some() && self.feat("jobs") {
             let t = tray::TASKS.lock().unwrap();
-            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.state != 0) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
+            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.state != 0 && !self.job_hushed(w, &player)) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
         }
         if v == self.isle.jobs { return; }
         let old = std::mem::replace(&mut self.isle.jobs, v);
-        // 走到接近末尾后消失，视为完成
-        if let Some(j) = old.iter().find(|o| o.pct > 0.9 && !self.isle.jobs.iter().any(|n| n.win == o.win)) {
+        // 走到接近末尾后消失，视为完成；刚被去掉的不算
+        if let Some(j) = old.iter().find(|o| o.pct > 0.9 && !self.wins.iter().any(|w| w.hwnd == o.win && self.job_hushed(w, &player)) && !self.isle.jobs.iter().any(|n| n.win == o.win)) {
             let (n, w) = (j.name.clone(), j.win);
             self.island_flash(Flash::Msg(0xE73E, GREEN, n, t!("island.job.done").into(), Some(Act::Activate(w))));
         } else { self.island_update(); }
@@ -598,6 +662,8 @@ impl App {
                 match self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) {
                     // 面板里的动作：带着它重新运行脚本，岛不收起
                     Some((id, Act::Ui(x))) => { self.plugins.act(self.ctl, &id, &x, ""); self.island_draw(); }
+                    // 画布要知道点在哪里，见 isle_at
+                    Some((_, Act::UiAt(..))) => {}
                     Some((_, a)) => self.run(a),
                     None => {}
                 }
@@ -622,8 +688,7 @@ impl App {
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
             Do::Quick(k) => {
-                use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Keys(vec![VK_LWIN, VK_SHIFT, VK_S]), 4 => Act::Lock, _ => Act::Monitor });
+                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
                 return self.island_draw();
             }
             Do::Focus(h) => { self.win_show(h); return; }
@@ -649,7 +714,8 @@ impl App {
         let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return };
         if let Some(h) = self.wins.iter().find(|w| w.aumid.to_lowercase() == app || w.exe.to_lowercase().ends_with(&app)).map(|w| w.hwnd) { return self.win_show(h); }
         if app.contains('!') { return tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); }
-        if let Some(it) = self.dock.items.iter().find(|i| i.key.to_lowercase().ends_with(&app) || i.target.to_lowercase().ends_with(&app)).cloned() { self.start_app(&it); }
+        let it = crate::dock::flat(&self.dock.items).find(|i| i.key.to_lowercase().ends_with(&app) || i.target.to_lowercase().ends_with(&app)).cloned();
+        if let Some(it) = it { self.start_app(&it); }
     }
 
     /// 自检：([主活动, 小圆点…], 音乐条之外的页签, 能点的元素)
@@ -683,8 +749,8 @@ impl App {
         // 文件图标：读好之前先画通用图标
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("{}{f}", crate::app::SHELF), f, 0, 64)).collect() } else { vec![] };
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
-        let (g, s, st, plugins) = (&self.g, self.scale, &self.isle, &self.plugins.list);
-        let (notch, blend) = (self.notch(), self.isle_opt("blend"));
+        let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
+        let (notch, blend, hid) = (self.notch(), self.isle_opt("blend"), self.bar.hidden());
         let Some(i) = &mut self.island else { return };
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             if i.surf.shown.get() { i.surf.show(false); }
@@ -746,7 +812,8 @@ impl App {
             _ => rgba(0, 0.97),
         };
         // 顶栏有底色时，收起的岛是嵌在顶栏里的同色小胶囊，展开时渐变成深色面板
-        let soft = top && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
+        // 顶栏收起后没有东西可融，字色又是照顶栏挑的，留着会在深色窗口上看不清
+        let soft = top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
         let dk = if i.flash.is_some() { 1.0 } else { (p / 0.22).min(1.0) };
         g.ink.set(self.bar.ink);
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
@@ -877,7 +944,9 @@ impl App {
                     hits.push((q, Do::Page(*a)));
                 }
                 let mut ex = r.x + r.w - 14.0;
-                for (ic, d, on) in [(0xE713, Do::Prefs, false), (if st.keep { 0xE77A } else { 0xE718 }, Do::Keep, st.keep)] {
+                // 没有标题可点的插件页，打开面板的按钮放在这里
+                let own = match act { A::Plug(k) if plugins[k].isle_bare() && !els.is_empty() && !plugins[k].panel.is_empty() => Some((0xE8A7, Do::Panel(k), false)), _ => None };
+                for (ic, d, on) in [(0xE713, Do::Prefs, false), (if st.keep { 0xE77A } else { 0xE718 }, Do::Keep, st.keep)].into_iter().chain(own) {
                     ex -= 30.0;
                     let q = R::new(ex, r.y + 6.0, 28.0, 28.0);
                     if over(q) || on { g.fill(q, 14.0, faint); }
@@ -1008,25 +1077,41 @@ impl App {
                     },
                     A::Plug(k) => {
                         let p = &plugins[k];
-                        // 有自己面板的，点标题打开
-                        let head = R::new(x - 6.0, y0 - 2.0, iw + 12.0, 50.0);
-                        let more = if p.panel.is_empty() { 0.0 } else { 24.0 };
-                        if more > 0.0 {
-                            if over(head) { g.fill(head, 12.0, rgba(0xFFFFFF, 0.10)); }
-                            g.glyph(0xE76C, R::new(x + iw - 20.0, y0 + 13.0, 20.0, 20.0), 11.0, dim);
-                            hits.push((head, Do::Panel(k)));
-                        }
-                        badge(g, act, R::new(x, y0 + 2.0, 42.0, 42.0));
-                        // 圆环中间放得下图标
-                        if let Line { value: Some(_), icon: 1.., .. } = p.isle_bar() { g.glyph(p.isle_bar().icon, R::new(x, y0 + 2.0, 42.0, 42.0), 16.0, white); }
-                        g.text(&p.isle_bar().text, R::new(x + 56.0, y0, iw - 56.0 - more, 26.0), 15.0, true, Al::L, white);
-                        g.text(p.isle_sub(), R::new(x + 56.0, y0 + 26.0, iw - 56.0 - more, 18.0), 12.0, false, Al::L, dim);
+                        let top_off = if p.isle_bare() && !els.is_empty() {
+                            2.0
+                        } else {
+                            // 有自己面板的，点标题打开
+                            let head = R::new(x - 6.0, y0 - 2.0, iw + 12.0, 50.0);
+                            let more = if p.panel.is_empty() { 0.0 } else { 24.0 };
+                            if more > 0.0 {
+                                if over(head) { g.fill(head, 12.0, rgba(0xFFFFFF, 0.10)); }
+                                g.glyph(0xE76C, R::new(x + iw - 20.0, y0 + 13.0, 20.0, 20.0), 11.0, dim);
+                                hits.push((head, Do::Panel(k)));
+                            }
+                            badge(g, act, R::new(x, y0 + 2.0, 42.0, 42.0));
+                            // 圆环中间放得下图标
+                            if let Line { value: Some(_), icon: 1.., .. } = p.isle_bar() { g.glyph(p.isle_bar().icon, R::new(x, y0 + 2.0, 42.0, 42.0), 16.0, white); }
+                            g.text(p.isle_text(), R::new(x + 56.0, y0, iw - 56.0 - more, 26.0), 15.0, true, Al::L, white);
+                            g.text(p.isle_sub(), R::new(x + 56.0, y0 + 26.0, iw - 56.0 - more, 18.0), 12.0, false, Al::L, dim);
+                            48.0
+                        };
                         // 动作执行中：顶边一条细线，和面板一样
                         if p.waiting() { g.fill(R::new(r.x + r.w / 2.0 - 18.0, y0 - 4.0, 36.0, 2.5), 1.2, vol); }
                         for (e, q) in &els {
-                            let q = R::new(x + q.x, y0 + 48.0 + q.y, q.w, q.h);
-                            element(g, e, q, over(q), white, dim, faint, vol);
-                            if let Some(a) = e.click() { hits.push((q, Do::El(acts.len()))); acts.push((p.id.clone(), a)); }
+                            let q = R::new(x + q.x, y0 + top_off + q.y, q.w, q.h);
+                            if e.tag == Tag::Canvas {
+                                // 岛有三种宽度，画布按原大小居中，放不下才缩小：高度是定死的，放大会被裁掉
+                                let ck = if e.w > 0.0 { (q.w / e.w).min(1.0) } else { 1.0 };
+                                let cw = if e.w > 0.0 { e.w * ck } else { q.w };
+                                let cq = R::new(q.x + (q.w - cw) / 2.0, q.y, cw, q.h - 4.0);
+                                g.ink.set(1);
+                                crate::canvas::draw(g, cq, ck, s, &e.draw, |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
+                                g.ink.set(0);
+                                if !e.act.is_empty() { hits.push((cq, Do::El(acts.len()))); acts.push((p.id.clone(), Act::UiAt(e.act.clone(), cq, ck))); }
+                            } else {
+                                element(g, e, q, over(q), white, dim, faint, vol);
+                                if let Some(a) = e.click() { hits.push((q, Do::El(acts.len()))); acts.push((p.id.clone(), a)); }
+                            }
                         }
                     }
                     A::Tools => {
@@ -1104,14 +1189,26 @@ impl App {
                     A::Shelf => { badge(g, act, q); line(g, &t!("island.files", st.shelf.len()), white, tx, e); }
                     A::Privacy => { badge(g, act, q); line(g, st.cam.as_ref().or(st.mic.as_ref()).map(String::as_str).unwrap_or(""), white, tx, e); }
                     A::Music(k) | A::Plug(k) => {
-                        let (p, b) = (&plugins[k], plugins[k].isle_bar());
-                        let (text, lead) = (&b.text, p.cover || b.icon != 0 || b.value.is_some());
-                        if lead { badge(g, act, q); }
-                        // 歌词换句时从下面滑上来
-                        let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
-                        let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
-                        g.text(text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
-                        if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }
+                        let p = &plugins[k];
+                        if !p.isle_draw().is_empty() {
+                            let iw = p.isle_w();
+                            let ck = (r.w / iw).min(r.h / THIN).clamp(0.01, 1.0);
+                            let dw = iw * ck;
+                            let cr = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - THIN * ck) / 2.0, dw, THIN * ck);
+                            g.ink.set(if soft && !lit { 2 } else { 1 });
+                            // 伸缩途中图片按最终大小取，不必每帧重新读一份
+                            crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
+                            g.ink.set(0);
+                        } else {
+                            let b = p.isle_bar();
+                            let (text, lead) = (&b.text, p.cover || b.icon != 0 || b.value.is_some());
+                            if lead { badge(g, act, q); }
+                            // 歌词换句时从下面滑上来
+                            let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
+                            let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
+                            g.text(text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
+                            if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }
+                        }
                     }
                 }
             }
@@ -1222,6 +1319,7 @@ impl App {
             // 点一下胶囊立即展开；中键播放 / 暂停
             (0, None) if !i.open => { i.open = true; i.flash = None; self.island_update(); self.anim(); self.isle_show(); self.timer(T_ISLE, 600); }
             (2, _) => self.isle_do(Do::Media(1)),
+            (0, Some(Do::El(n))) if self.isle_at(n, m) => {}
             (0, Some(d)) => self.isle_do(d),
             // 右键插件的活动或小圆点是那个插件的菜单，其他地方是岛的
             (1, d) => {
@@ -1234,6 +1332,13 @@ impl App {
             _ => {}
         }
     }
+    /// 点了岛上的画布：告诉插件点在画布的哪里。第 n 个元素不是画布时返回 false
+    fn isle_at(&mut self, n: usize, m: (f32, f32)) -> bool {
+        let Some((id, Act::UiAt(x, r, k))) = self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) else { return false };
+        self.plugins.act(self.ctl, &id, &x, &format!("{:.0},{:.0}", (m.0 - r.x) / k, (m.1 - r.y) / k));
+        self.island_draw();
+        true
+    }
     pub fn isle_menu(&self, a: A) -> Option<Vec<popup::Mi>> {
         if let A::Plug(k) = a {
             let mut m = self.plugin_menu(k);
@@ -1242,7 +1347,20 @@ impl App {
             return Some(m);
         }
         let k = self.plugins.list.iter().position(|p| p.on && p.id == plugin::ISLE)?;
+        // 正在看的播放、进度：可以让这个应用以后不上岛
+        let hush = match a {
+            A::Music(_) => media::get(|n| n.app.clone()).filter(|a| !a.is_empty()).map(|app| {
+                let name: String = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| self.name_of(w)).unwrap_or_else(|| app.split(['!', '_']).next().unwrap_or("").trim_end_matches(".exe").into());
+                (t!("island.hush.play", name), Act::IsleHush(false, app, name))
+            }),
+            A::Job(k) => self.isle.jobs.get(k).and_then(|j| self.wins.iter().find(|w| w.hwnd == j.win).map(|w| {
+                let app = w.exe.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                (t!("island.hush.job", j.name), Act::IsleHush(true, app, j.name.clone()))
+            })),
+            _ => None,
+        };
         let mut m = vec![popup::mi(t!("island.timer5"), Act::Isle(Do::Timer(300))), popup::mi(t!("island.timer25"), Act::Isle(Do::Timer(1500))), popup::mi(t!("island.watch"), Act::Isle(Do::Watch)), popup::sep()];
+        if let Some((t, act)) = hush { m.extend([popup::mi(&t, act), popup::sep()]); }
         m.extend(self.plugin_menu(k));
         Some(m)
     }
@@ -1361,5 +1479,26 @@ mod tests {
         assert!(s.running() && s.left().unwrap() > 59.0);
         s.timer.as_mut().unwrap().2 = Some(12.0);
         assert!(!s.running() && s.left() == Some(12.0));
+    }
+}
+
+#[cfg(test)]
+mod hush_tests {
+    use super::*;
+    #[test]
+    fn matches_players() {
+        let qq = r"C:\Program Files\QQMusic\QQMusic.exe";
+        assert!(same_app("QQMusic.exe", qq, "") && same_app("qqmusic.EXE", qq, "x"));
+        assert!(same_app("Chrome", r"C:\a\chrome.exe", "Chrome"));
+        assert!(!same_app("", "", "") && !same_app("Music.exe", qq, ""));
+    }
+    #[test]
+    fn flips_the_list() {
+        let a = hush_flip("", "Chrome", "谷歌/浏览器?");
+        assert_eq!(hush_list(&a), [("Chrome", "谷歌浏览器")]);
+        let b = hush_flip(&a, "mpv.exe", "mpv");
+        assert_eq!(hush_list(&b).len(), 2);
+        assert_eq!(hush_flip(&b, "chrome", ""), "mpv.exe?mpv");
+        assert_eq!((hush_flip(&a, "Chrome", "x"), hush_flip("", "", "x")), (String::new(), String::new()));
     }
 }

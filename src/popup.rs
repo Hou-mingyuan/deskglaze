@@ -3,7 +3,7 @@
 use crate::app::*;
 use crate::bar::{clean, vol_glyph, wifi_glyph, Hit};
 use crate::config::Pin;
-use crate::dock::K;
+use crate::dock::{flat, K};
 use crate::gfx::*;
 use crate::jump::Jump;
 use crate::notify::Note;
@@ -53,17 +53,17 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
-    None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
-    Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
+    None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
+    Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
-    Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
+    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
     Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
-    /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(usize), StoreClear, PlugDrop(String),
+    /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
 
@@ -78,10 +78,12 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String) }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan) }
 impl Kind {
+    /// 不用打字的面板不抢焦点，见 quiet.rs
+    pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12 }
     }
 }
 
@@ -153,6 +155,86 @@ pub fn valid_thumb_size(cx: i32, cy: i32, iconic: bool) -> bool {
     cx > 0 && cy > 0 && (!iconic || cx > 200 || cy > 48)
 }
 
+/// 设置窗口只认在当前页按下的左键，切页或失焦后松手不算点击。
+fn accept_up(kind: &Kind, b: u8, pressed: &mut bool, dragging: bool) -> bool {
+    if !matches!(kind, Kind::Settings) { return true; }
+    if b != 0 { return !dragging; }
+    std::mem::take(pressed)
+}
+
+/// 点通知切到应用后短暂忽略该程序的任务栏/托盘闪烁（毫秒），避免激活过渡期误弹「有新消息」
+const NOTE_OPEN_GRACE_MS: u128 = 3000;
+/// 同一应用刚发过真实系统通知后的闪烁去重窗口（100ns FILETIME 单位：15 秒）
+const SYS_NOTE_DEDUP_FT: i64 = 15 * 10_000_000;
+/// 闪烁代记合并等待时长（毫秒）：给同毫秒到达的系统通知或应用自绘弹窗留出落定时间，消除双弹窗与竞态误弹
+const ALERT_DEFER_MS: u128 = 220;
+
+fn is_pwa_aumid(aumid: &str) -> bool { aumid.contains("_crx_") || aumid.contains("-pwa") }
+
+fn recently_opened(log: &[(String, Instant)], exe: &str, now: Instant) -> bool {
+    !exe.is_empty() && log.iter().any(|(e, t)| e.eq_ignore_ascii_case(exe) && now.saturating_duration_since(*t).as_millis() < NOTE_OPEN_GRACE_MS)
+}
+
+fn is_recent_system_note(n: &Note, now_ft: i64) -> bool {
+    n.is_system() && n.time > 0 && now_ft.saturating_sub(n.time) <= SYS_NOTE_DEDUP_FT
+}
+
+/// 同应用开着多个窗口时，用窗口标题中除去应用名后的有效片段与通知标题/正文做通用子串匹配（返回最长匹配字符数）
+fn title_match_score(win_title: &str, app: &str, note_title: &str, note_body: &str) -> usize {
+    let hay = format!("{}\n{}", note_title.to_lowercase(), note_body.to_lowercase());
+    if hay.trim().is_empty() { return 0; }
+    let app_low = app.trim().to_lowercase();
+    let wt_low = win_title.to_lowercase();
+    let mut best = 0usize;
+    for seg in win_title.split(" - ").flat_map(|s| s.split(" — ")).flat_map(|s| s.split(" | ")) {
+        let s = seg.trim().to_lowercase();
+        let chars = s.chars().count();
+        if chars < 2 || (!app_low.is_empty() && s == app_low) { continue; }
+        if hay.contains(&s) { best = best.max(chars); }
+    }
+    let nt = note_title.trim().to_lowercase();
+    if nt.chars().count() >= 2 && (app_low.is_empty() || nt != app_low) && wt_low.contains(&nt) {
+        best = best.max(nt.chars().count());
+    }
+    best
+}
+
+/// 为通知选出最合适的已运行窗口：先按精确 AUMID 匹配（UWP/MSIX/PWA/Chrome），
+/// 再按桌面程序 exe 匹配；同应用多窗口时优先正在闪烁的，其次标题与通知内容最贴合的，最后按最近使用（MRU）
+fn pick_note_window(wins: &[tasks::Win], flash: &std::collections::HashSet<isize>, mru: &[isize], aumid: &str, exe: Option<&str>, note_hint: Option<(&str, &str, &str)>) -> Option<isize> {
+    let mut cand: Vec<isize> = if !aumid.is_empty() && !aumid.contains(":\\") {
+        wins.iter().filter(|w| !w.aumid.is_empty() && w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd).collect()
+    } else {
+        vec![]
+    };
+    if cand.is_empty() && !is_pwa_aumid(aumid) {
+        if let Some(exe) = exe.filter(|e| !e.is_empty()) {
+            if !aumid.is_empty() && !aumid.contains(":\\") {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && (w.aumid.is_empty() || w.aumid.eq_ignore_ascii_case(aumid))).map(|w| w.hwnd).collect();
+            } else {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && !is_pwa_aumid(&w.aumid)).map(|w| w.hwnd).collect();
+            }
+            if cand.is_empty() {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd).collect();
+            }
+        }
+    }
+    if cand.is_empty() { return None; }
+    let flashing: Vec<isize> = cand.iter().copied().filter(|h| flash.contains(h)).collect();
+    let pool = if !flashing.is_empty() { flashing } else { cand };
+    let pool = if pool.len() > 1 {
+        if let Some((app, title, body)) = note_hint {
+            let scored: Vec<(isize, usize)> = pool.iter().map(|&h| {
+                let sc = wins.iter().find(|w| w.hwnd == h).map_or(0, |w| title_match_score(&w.title, app, title, body));
+                (h, sc)
+            }).collect();
+            let top = scored.iter().map(|x| x.1).max().unwrap_or(0);
+            if top > 0 { scored.into_iter().filter(|x| x.1 == top).map(|x| x.0).collect() } else { pool }
+        } else { pool }
+    } else { pool };
+    mru.iter().find(|h| pool.contains(h)).copied().or_else(|| pool.first().copied())
+}
+
 pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
@@ -164,6 +246,7 @@ pub struct Popup {
     pub max: f32,
     pub query: String,
     pub month: i32,
+    pub prefs_pressed: bool,
     pub drag: Option<(R, Act)>,
     /// 插件的滑块：现在拖到哪；上次告诉插件的时间和值
     pub slid: Option<f32>, pub sent: Option<(std::time::Instant, String)>,
@@ -173,6 +256,10 @@ pub struct Popup {
     pub apps_drag: Option<crate::launcher::AppsDrag>,
     /// Esc 取消拖拽后，吞掉对应的一次左键抬起，避免误触发点击
     pub apps_drag_cancel: bool,
+    /// Win11 文件夹分组模式下当前展开的分组浮层及其滚动偏移与上限
+    pub folder: Option<String>,
+    pub folder_scroll: f32,
+    pub folder_max: f32,
     /// 应用面板悬停提示气泡状态
     pub tip_key: String,
     pub tip_ready: bool,
@@ -181,13 +268,24 @@ pub struct Popup {
     /// 菜单级联展开的二级子菜单及其在父菜单中对应的行矩形
     pub child: Option<Box<Popup>>,
     pub child_at: Option<R>,
-    thumbs: Vec<isize>,
+    /// 正按原大小看着的窗口；鼠标停着、还没到时间的
+    glance: Option<crate::glance::Glance>,
+    glancing: isize,
+    /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
+    pub pull: Option<crate::fan::Pull>,
+    thumbs: Vec<crate::fade::Thumb>,
+    pub fade: crate::fade::Fade,
     pub sel: usize,
     /// 以下只有设置窗口使用：插件子页面、正在输入的键、最小化、最大化、拖动起点、最大化前的位置
     pub page: Option<String>,
-    /// 商店里选中的分类
+    /// Wi-Fi 面板：密码显示出来
     pub pick: usize,
+    /// 商店、插件页选中的分类，见 Shop::fits
+    pub shop: String,
+    pub plug: String,
     pub focus: Option<String>,
+    /// 插件文本框的草稿。别的插件保存时不能一起写出去。
+    pub draft: Option<String>,
     pub min: bool,
     pub zoom: bool,
     pub grab: (i32, i32),
@@ -202,11 +300,34 @@ pub struct Popup {
     from: isize,
 }
 impl Drop for Popup {
-    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); } for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
+    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); }
+        if !self.min { crate::fade::bury(&mut self.surf, &self.thumbs, std::mem::replace(&mut self.fade, crate::fade::Fade::new())); }
+    }
 }
 impl Popup {
+    pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
+    pub fn editing_set(&self, id: &str, key: &str) -> bool {
+        self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
+            || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
+    }
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+    }
+    /// 打开、关闭动画还没走完（含级联子菜单）
+    pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
+    pub fn fade_step(&mut self) {
+        if let Some(c) = &mut self.child { c.fade_step(); }
+        if !self.fade.moving() { return; }
+        self.fade.step();
+        let (a, dx, dy) = self.fade.pose(self.surf.scale);
+        self.surf.pose(a, dx, dy);
+        for t in &self.thumbs { t.fade(a); }
+        if self.fade.gone() { self.surf.show(false); }
+    }
+    /// 设置窗口最小化：淡出后才真的藏起来
+    pub fn minimize(&mut self) {
+        self.min = true;
+        if crate::fade::on() { self.fade.leave(); } else { self.surf.show(false); }
     }
     /// 检查窗口句柄是否属于当前菜单或其任意深度的级联子菜单
     pub fn has_hwnd(&self, h: isize) -> bool {
@@ -327,13 +448,13 @@ impl App {
         v.extend([sep(), mi(&t!("menu.hide.app", shorten(&n, 20)), Act::MinAll(mine.clone())), mi(t!("menu.hide.others"), Act::MinAll(others)), sep(), mi(&t!("menu.quit.app", shorten(&n, 20)), Act::CloseAll(mine)).hint("Alt+F4")]);
         v
     }
-    fn launch_target(&self, w: &tasks::Win) -> String { self.dock.items.iter().find(|i| i.key == w.key).map(|i| i.target.clone()).unwrap_or(w.exe.clone()) }
+    fn launch_target(&self, w: &tasks::Win) -> String { flat(&self.dock.items).find(|i| i.key == w.key).map(|i| i.target.clone()).unwrap_or(w.exe.clone()) }
 
     pub fn window_menu(&self) -> Vec<Mi> {
         let f = self.front();
         let mut v = vec![
             mi(t!("menu.minimize"), Act::Min(f)), mi(t!("menu.zoom"), Act::Zoom(f)), sep(), mi(t!("menu.left"), Act::Keys(vec![VK_LWIN, VK_LEFT])).hint("Win+←"), mi(t!("menu.right"), Act::Keys(vec![VK_LWIN, VK_RIGHT])).hint("Win+→"),
-            sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), Act::Keys(vec![VK_LWIN, VK_D])).hint("Win+D"),
+            sep(), mi(t!("menu.taskview"), Act::Keys(vec![VK_LWIN, VK_TAB])).hint("Win+Tab"), mi(t!("menu.desktop"), l(":desktop")).hint("Win+D"),
             mi(t!("menu.desk.new"), Act::Keys(vec![VK_LWIN, VK_CONTROL, VK_D])),
         ];
         // 贴靠布局是 Windows 11 才有的
@@ -345,9 +466,16 @@ impl App {
         v
     }
 
-    pub fn dock_menu(&self, i: usize) -> Vec<Mi> {
-        let it = &self.dock.items[i];
+    pub fn dock_menu(&self, i: usize) -> Vec<Mi> { self.item_menu(&self.dock.items[i]) }
+    pub fn item_menu(&self, it: &crate::dock::Item) -> Vec<Mi> {
         match it.k {
+            K::Group => {
+                let mut v = vec![head(&shorten(&it.name, 40))];
+                v.extend(it.kids.iter().map(|k| mi(&shorten(&k.name, 38), Act::Kid(k.key.clone())).check(k.wins.contains(&self.fg))));
+                v.extend([sep(), mi(t!("menu.ungroup"), Act::Ungroup(it.key.clone())), mi(t!("menu.unpin"), Act::Unpin(it.key.clone()))]);
+                if !it.wins.is_empty() { v.extend([sep(), mi(t!("menu.hide"), Act::MinAll(it.wins.clone())), mi(t!("menu.exit"), Act::CloseAll(it.wins.clone()))]); }
+                v
+            }
             K::Bin => vec![mi(t!("menu.open"), l("shell:RecycleBinFolder")), sep(), Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }],
             K::Apps | K::Sep | K::Prefs => self.dock_self_menu(),
             K::Plug => self.plugins.list.iter().position(|p| p.id == it.target).map(|i| self.plugin_menu(i)).unwrap_or_default(),
@@ -375,10 +503,13 @@ impl App {
                     v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
                 }
+                if !it.group.is_empty() { v.push(mi(t!("menu.eject"), Act::Ungroup(it.key.clone()))); }
                 v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
                 if !it.icon.is_empty() { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
                 if !exe.is_empty() && !id.contains('!') { v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{exe}\"")))); }
                 if !it.wins.is_empty() { v.extend([sep(), mi(t!("menu.hide"), Act::MinAll(it.wins.clone())), mi(t!("menu.exit"), Act::CloseAll(it.wins.clone()))]); }
+                let who = crate::end::targets(&it.wins);
+                if !who.is_empty() { v.push(mi(t!("menu.end"), Act::Confirm(t!("menu.end.ask", shorten(&it.name, 20)), Box::new(Act::End(it.name.clone(), who))))); }
                 v
             }
         }
@@ -448,6 +579,7 @@ impl App {
 
     pub fn open(&mut self, kind: Kind, at: At) {
         self.pop_from.clear();
+        self.pop_fx();
         if matches!(kind, Kind::Settings) { return self.open_prefs(); }
         if !matches!(kind, Kind::Toast(_)) { self.close_others(); }
         // 从一个面板直接换到另一个时，沿用前一个记下的
@@ -466,7 +598,8 @@ impl App {
             self.icons.apps_open(self.ctl, false);
             self.used = crate::launcher::used();
         }
-        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive, self.scale) else { return };
+        let quiet = kind.quiet();
+        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { return };
         let h = surf.hwnd;
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
@@ -479,27 +612,31 @@ impl App {
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
         self.draw_pop();
-        if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
+        if quiet { crate::quiet::watch(true, self.ctl); }
+        else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
         self.apps_focus();
         self.dock.dirty = true;
     }
 
-    pub fn close_pop(&mut self) {
+    pub fn close_pop(&mut self) { self.close_pop_ex(true); }
+    fn close_pop_ex(&mut self, restore_fg: bool) {
         self.tray_menu = None;
         self.untimer(T_TRAY_MENU);
         self.untimer(T_APPS_TIP);
         self.cancel_menu_sub();
+        self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        if p.kind.quiet() { crate::quiet::watch(false, self.ctl); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
-        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.icons.drop_pics(self.prefs.is_some()); }
+        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
-        if front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
+        if restore_fg && front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
         // 正在处理右键菜单时 sub 里换进来的是面板，不能动
         if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
         drop(p);
@@ -509,6 +646,8 @@ impl App {
             self.seek_close();
             self.sync_dock();
         }
+        if !self.bar.cursor_over() { self.bar.mouse = false; }
+        self.bar.dirty = true;
         self.dock.dirty = true;
     }
 
@@ -566,19 +705,166 @@ impl App {
         let _ = std::fs::write(config::dir().join("dump.txt"), o);
     }
 
-    /// 打开已经在运行的程序：有窗口就切过去；收在托盘里的点它的托盘图标，跟主人自己点一样
-    fn open_exe(&mut self, exe: &str) {
-        if let Some(h) = self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd) { return self.win_show(h); }
-        let i = tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| (i.hwnd, i.uid));
-        match i { Some((h, u)) => self.tray_click(h, u, 0), None => tasks::launch(exe, "") }
+    /// 解析通知对应的桌面程序路径：优先直接取路径或 AppsFolder 目标，其次从已匹配窗口/托盘反查（排除 UWP 宿主）
+    fn note_exe(&self, aumid: &str) -> Option<String> {
+        if let Some(e) = tasks::aumid_exe(aumid) { return Some(e); }
+        if aumid.is_empty() { return None; }
+        let real_exe = |e: &str| (!e.is_empty() && !e.to_ascii_lowercase().ends_with("\\applicationframehost.exe")).then(|| e.to_string());
+        self.wins.iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).and_then(|w| real_exe(&w.exe))
+            .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.aumid.eq_ignore_ascii_case(aumid)).and_then(|i| real_exe(&i.exe)))
     }
-    /// 应用用闪烁提醒有新消息：记进通知中心，并弹横幅
+    fn note_matches_exe(&self, n: &Note, exe: &str) -> bool {
+        if exe.is_empty() || n.aumid.is_empty() || n.plug().is_some() { return false; }
+        if n.aumid.eq_ignore_ascii_case(exe) { return true; }
+        self.note_exe(&n.aumid).is_some_and(|e| e.eq_ignore_ascii_case(exe))
+    }
+    fn remember_note_open(&mut self, exe: &str) {
+        if exe.is_empty() { return; }
+        let now = Instant::now();
+        self.note_opened.retain(|(e, t)| !e.eq_ignore_ascii_case(exe) && now.saturating_duration_since(*t).as_millis() < NOTE_OPEN_GRACE_MS);
+        self.note_opened.push((exe.to_ascii_lowercase(), now));
+    }
+    fn is_fg_exe(&self, exe: &str) -> bool {
+        if self.wins.iter().any(|w| w.hwnd == self.fg && w.exe.eq_ignore_ascii_case(exe)) { return true; }
+        if cfg!(feature = "shot") { return false; }
+        let f = unsafe { GetForegroundWindow() };
+        if f.0.is_null() { return false; }
+        let fh = f.0 as isize;
+        if self.wins.iter().any(|w| w.hwnd == fh && w.exe.eq_ignore_ascii_case(exe)) { return true; }
+        let pid = taskbar::pid_of(f);
+        pid != 0 && pid != std::process::id() && tasks::exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(exe))
+    }
+    /// 同一应用正显示着或刚收到过真实系统通知，则不必再用「有新消息」重复提醒
+    fn has_recent_sys_note(&self, exe: &str) -> bool {
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_system() && self.note_matches_exe(n, exe)) {
+            return true;
+        }
+        let fresh: Vec<Note> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).cloned().collect();
+        if fresh.iter().any(|n| self.note_matches_exe(n, exe)) { return true; }
+        let now_ft = notify::now_filetime();
+        let recent: Vec<Note> = notify::LIST.lock().unwrap().iter().filter(|n| is_recent_system_note(n, now_ft)).cloned().collect();
+        recent.iter().any(|n| self.note_matches_exe(n, exe))
+    }
+    /// 该应用此刻是否在屏幕上挂着自己的贴边浮动消息弹窗（QQ、微信、飞书、Telegram 等自绘通知卡）
+    pub fn has_own_popup(&self, exe: &str) -> bool {
+        let exclude: Vec<isize> = self.wins.iter().map(|w| w.hwnd).collect();
+        tasks::has_floating_popup(exe, &exclude)
+    }
+    /// 真实系统通知到达时，清掉同一应用代记的「有新消息」（含正在显示的通用横幅与待落定队列），避免重复提醒或双卡片
+    pub fn dedup_local_notes(&mut self) {
+        let fresh_sys: Vec<String> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).map(|n| n.aumid.clone()).collect();
+        if fresh_sys.is_empty() { return; }
+        let mut seen_aumids: Vec<String> = vec![];
+        for aumid in fresh_sys {
+            if seen_aumids.iter().any(|a| a.eq_ignore_ascii_case(&aumid)) { continue; }
+            seen_aumids.push(aumid.clone());
+            let Some(exe) = self.note_exe(&aumid) else { continue };
+            self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
+            notify::seen(&exe);
+            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && n.aumid.eq_ignore_ascii_case(&exe)) {
+                self.toast = None;
+                self.untimer(T_TOAST);
+            }
+        }
+    }
+    /// 点击通知：有协议链接走链接；有 launch 参数交给应用激活器直达对应页面；
+    /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
+    fn open_note(&mut self, id: u32, m: String) {
+        self.leave = self.sub.is_some();
+        let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
+        let go = notify::open_action_now(id);
+        let pwa = is_pwa_aumid(&m);
+        let exe = self.note_exe(&m);
+        let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
+        // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
+        let win_hit = pick_note_window(&self.wins, &self.flash, &self.mru, &m, exe.as_deref(), hint);
+        let tray_hit = (!pwa).then(|| {
+            exe.as_deref().and_then(tray::target_for).or_else(|| tray::target_for(&m))
+        }).flatten();
+        let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
+        let m_cmp = m.clone();
+        let same_app = |n: &Note| {
+            if n.aumid.is_empty() || n.plug().is_some() { return false; }
+            if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
+            if is_pwa_aumid(&n.aumid) { return false; }
+            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
+        };
+        // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
+        notify::opened_match(same_app);
+        if let Some(e) = &exe {
+            self.pending_alerts.retain(|(p, _)| !p.eq_ignore_ascii_case(e));
+            if !pwa { notify::seen(e); }
+            self.remember_note_open(e);
+        }
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if same_app(n)) {
+            self.toast = None;
+            self.untimer(T_TOAST);
+        }
+        self.flash.retain(|h| {
+            !self.wins.iter().any(|w| {
+                w.hwnd == *h
+                    && ((!m.is_empty() && !m.contains(":\\") && w.aumid.eq_ignore_ascii_case(&m))
+                        || (!pwa && exe.as_deref().is_some_and(|e| w.exe.eq_ignore_ascii_case(e) && !is_pwa_aumid(&w.aumid))))
+            })
+        });
+        match go {
+            Some(notify::Open::Protocol(u)) => {
+                notify::dismiss_ui(id);
+                return notify::follow(id, u, m, win_hit, tray_hit);
+            }
+            Some(notify::Open::Launch(args)) if !m.is_empty() => {
+                notify::dismiss_ui(id);
+                return notify::activate_launch(id, m, args, win_hit, tray_hit);
+            }
+            Some(notify::Open::Tag(tag)) if !m.is_empty() && (win_hit.is_some() || tray_hit.is_some()) => {
+                notify::dismiss_ui(id);
+                return notify::activate_tag(id, m, tag, exe, win_hit, tray_hit);
+            }
+            _ => {}
+        }
+        notify::send(notify::Cmd::Remove(id));
+        if m.is_empty() { return; }
+        if let Some(h) = win_hit { return self.win_show(h); }
+        match tray_hit {
+            Some((h, u)) => self.tray_click(h, u, 0),
+            None => tasks::launch(&notify::target(&m), ""),
+        }
+    }
+    /// 应用用闪烁提醒有新消息：短暂合并去抖后落定，给同刻到达的系统通知或应用自绘弹窗留出时间
     pub fn alert(&mut self, exe: &str) {
-        if !self.cfg.tray_notes || exe.is_empty() || self.wins.iter().any(|w| w.hwnd == self.fg && w.exe.eq_ignore_ascii_case(exe)) { return; }
+        if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(exe) { return; }
+        if recently_opened(&self.note_opened, exe, Instant::now()) || self.has_recent_sys_note(exe) { return; }
+        if cfg!(feature = "shot") { return self.commit_alert(exe); }
+        if !self.pending_alerts.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe)) {
+            self.pending_alerts.push((exe.to_string(), Instant::now()));
+        }
+        notify::poll();
+        let wait = self.pending_alerts.iter().map(|(_, t)| ALERT_DEFER_MS.saturating_sub(t.elapsed().as_millis())).min().unwrap_or(ALERT_DEFER_MS);
+        self.timer(T_ALERT, (wait as u32).max(16));
+    }
+    pub fn flush_alerts(&mut self) {
+        let now = Instant::now();
+        let mut ready = vec![];
+        let mut keep = vec![];
+        for (exe, at) in std::mem::take(&mut self.pending_alerts) {
+            if now.saturating_duration_since(at).as_millis() >= ALERT_DEFER_MS { ready.push(exe); } else { keep.push((exe, at)); }
+        }
+        self.pending_alerts = keep;
+        if let Some(wait) = self.pending_alerts.iter().map(|(_, t)| ALERT_DEFER_MS.saturating_sub(now.saturating_duration_since(*t).as_millis())).min() {
+            self.timer(T_ALERT, (wait as u32).max(16));
+        } else {
+            self.untimer(T_ALERT);
+        }
+        for exe in ready { self.commit_alert(&exe); }
+    }
+    fn commit_alert(&mut self, exe: &str) {
+        if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(exe) { return; }
+        if recently_opened(&self.note_opened, exe, Instant::now()) || self.has_recent_sys_note(exe) { return; }
+        let banner = !self.has_own_popup(exe);
         let name = self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w))
             .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| i.name()))
             .unwrap_or_else(|| std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().into());
-        notify::local(&name, exe);
+        notify::local(&name, exe, banner);
     }
 
     // ---------- 横幅 ----------
@@ -592,6 +878,7 @@ impl App {
         let n = { let mut f = notify::FRESH.lock().unwrap(); if f.is_empty() { None } else { Some(f.remove(0)) } };
         let Some(n) = n else { return };
         if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { return self.next_toast(); }
+        if n.is_local() && self.has_own_popup(&n.aumid) { return self.next_toast(); }
         if !self.cfg.own_toasts || self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
         self.show_note(n);
     }
@@ -623,7 +910,18 @@ impl App {
         self.shimmer_tick();
     }
     /// 商店里有图片正在加载或淡入时每秒 30 帧，都好了就停
-    fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } }
+    fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } if self.loading.take() { self.timer(T_LOAD, 33); } }
+    /// 九宫格应用面板的可用逻辑边界 (left, top, right, bottom)，扣除常显的侧边/底部 Dock 与顶栏
+    pub(crate) fn apps_bounds(&self) -> (f32, f32, f32, f32) {
+        let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+        let gap = 6.0;
+        let c = &self.cfg;
+        let side = |pos: u8| if c.dock_on() && c.dock_pos == pos && !c.autohide { self.dock.reserve(c) } else { 0.0 };
+        let (l, r) = (side(1) + gap, sw - side(2) - gap);
+        let t = c.top_reserve(self.bar.blocked) + gap;
+        let b = sh - self.floor(true) - gap;
+        (l, t, r, b)
+    }
     /// 圆角：没有指定时，液态玻璃更圆；设置是普通窗口
     pub fn pop_rad(&self, k: &Kind) -> f32 {
         let soft = self.pop_look(k).0 == crate::config::LIQUID;
@@ -646,7 +944,11 @@ impl App {
         let c = &self.cfg;
         match k {
             Kind::Apps if c.apps_style > 0 => (c.apps_style - 1, c.apps_alpha),
-            Kind::Settings => self.g.panel(),
+            // 设置窗口字多、开得久：不用实时折射的玻璃，边栏是磨砂的，而且浓一些，什么壁纸上都看得清
+            Kind::Settings => match self.g.panel() {
+                (crate::config::LIQUID | crate::config::FROST, a) => (crate::config::FROST, a.max(if self.g.dark { 0.66 } else { 0.72 })),
+                x => x,
+            },
             _ if c.panel_style > 0 => (c.panel_style - 1, c.panel_alpha),
             _ => self.g.panel(),
         }
@@ -669,10 +971,17 @@ impl App {
         self.g.look.set(kind);
         p.surf.liquid.set(kind == crate::config::LIQUID);
         self.g.dry.set(true);
+        #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
+        #[cfg(feature = "shot")] crate::shot::lap(0, lap);
         self.g.dry.set(false);
-        p.max = max;
-        p.scroll = p.scroll.clamp(0.0, max);
+        if self.apps_folder_active(p) {
+            p.folder_max = max;
+            p.folder_scroll = p.folder_scroll.clamp(0.0, max);
+        } else {
+            p.max = max;
+            p.scroll = p.scroll.clamp(0.0, max);
+        }
         let s = self.scale;
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
@@ -682,25 +991,50 @@ impl App {
         // 全屏的应用面板铺满屏幕
         let full = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 2;
         let spot = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 6;
-        let (x, y) = match if full { At::Center } else { p.at } {
-            _ if spot => ((sw - fw) / 2.0, sh * 0.20),
-            At::Below(x) => (x - M, hang(4.0)),
-            At::BelowRight(x) => (x - w - M, hang(6.0)),
-            At::Mid(x) => (x - fw / 2.0, hang(6.0)),
-            At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
-            At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
-            At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
-            At::Corner(2) => (4.0 - M, top + 6.0 - M),
-            At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
-            At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
-            // 至少留一截标题栏在屏幕内
-            At::Free(x, y) => (x - M, y - M),
-            At::Point(x, y) => (if x + w > sw - 6.0 { x - w - M } else { x - M }, if y + h > sh - 6.0 { (y - h - M).max(6.0 - M) } else { y - M }),
-            At::Side(pl, pr, py) => cascade_pos(pl, pr, py, w, h, sw, sh),
-            At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
+        let apps_pos = if matches!(p.kind, Kind::Apps) && !full { self.cfg.apps_pos } else { 0 };
+        let apps_box = (apps_pos > 0).then(|| self.apps_bounds());
+        let (x, y) = if let Some((l, t, r, b)) = apps_box {
+            let idx = apps_pos - 1;
+            let vx = match idx % 3 { 0 => l, 1 => (l + r - w) / 2.0, _ => r - w };
+            let vy = match idx / 3 { 0 => t, 1 => (t + b - h) / 2.0, _ => b - h };
+            (vx - M, vy - M)
+        } else {
+            match if full { At::Center } else { p.at } {
+                _ if spot => ((sw - fw) / 2.0, sh * 0.20),
+                At::Below(x) => (x - M, hang(4.0)),
+                At::BelowRight(x) => (x - w - M, hang(6.0)),
+                At::Mid(x) => (x - fw / 2.0, hang(6.0)),
+                At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
+                At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
+                At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
+                At::Corner(2) => (4.0 - M, top + 6.0 - M),
+                At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
+                At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
+                // 至少留一截标题栏在屏幕内
+                At::Free(x, y) => (x - M, y - M),
+                At::Point(x, y) => (if x + w > sw - 6.0 { x - w - M } else { x - M }, if y + h > sh - 6.0 { (y - h - M).max(6.0 - M) } else { y - M }),
+                At::Side(pl, pr, py) => cascade_pos(pl, pr, py, w, h, sw, sh),
+                At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
+            }
         };
-        let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
+        let (x, y) = if let Some((l, t, r, b)) = apps_box {
+            (x.clamp(l - M, (r - w - M).max(l - M)), y.clamp(t - M, (b - h - M).max(t - M)))
+        } else if matches!(p.at, At::Free(..)) {
+            (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0))
+        } else {
+            (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
+        };
         let was = (p.surf.w, p.surf.h);
+        // 面板、菜单、设置都在原地淡入淡出；只有通知横幅从屏幕边上滑进来。
+        // 实时折射的玻璃也不滑：每滑一步玻璃都要跟着重画，实测掉帧多出一半
+        let (ux, uy) = match p.at {
+            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.refracts() => (0.0, 0.0),
+            At::Corner(1) => (0.0, -1.0),
+            At::Corner(2) => (-1.0, 0.0),
+            _ => (1.0, 0.0),
+        };
+        p.fade.from = (ux * crate::fade::SLIDE, uy * crate::fade::SLIDE);
+        p.surf.fx.set(p.fade.pose(s));
         p.surf.place(self.screen.left + (x * s).round() as i32, self.screen.top + (y * s).round() as i32, (fw * s).round() as i32, (fh * s).round() as i32);
         // 大小变了是一张新的空画布，必须整个画
         let part = self.glide.part.get().filter(|_| matches!(p.kind, Kind::Settings) && was == (p.surf.w, p.surf.h));
@@ -712,18 +1046,21 @@ impl App {
         let (blur, op) = (look.0 < crate::config::CLEAR, if look.0 == crate::config::LIQUID { self.g.blur.max(0.75) } else { 1.0 });
         // 通知中心由一张张分离的卡片组成，没有整块底板
         let loose = matches!(p.kind, Kind::Notes);
-        if !loose { p.surf.glass(blur.then_some(plate), rad, op); }
+        let bare = App::fan_loose(&p.kind);
+        if !loose { p.surf.glass((blur && !bare).then_some(plate), rad, op); }
         hits.clear();
         thumbs.clear();
         p.surf.draw_in(&self.g, 255, part, |g| {
-            if !loose { g.plate(plate, rad, look); }
+            #[cfg(feature = "shot")] let lap = std::time::Instant::now();
+            if !loose && !bare { g.plate(plate, rad, look); }
+            #[cfg(feature = "shot")] { g.flush(); crate::shot::lap(6, lap); }
             self.content(g, p, &mut hits, &mut thumbs);
         });
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }
         self.g.look.set(255);
         p.hits = hits;
         if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
-        for t in p.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } }
+        p.thumbs.clear();
         for (src, r, iconic) in thumbs {
             unsafe {
                 let Ok(t) = DwmRegisterThumbnail(p.surf.hwnd, tasks::hw(src)) else { continue };
@@ -732,7 +1069,7 @@ impl App {
                     let k = (r.w / sz.cx as f32).min(r.h / sz.cy as f32);
                     let (tw, th) = (sz.cx as f32 * k, sz.cy as f32 * k);
                     let (tx, ty) = (r.x + (r.w - tw) / 2.0, r.y + (r.h - th) / 2.0);
-                    if DwmUpdateThumbnailProperties(t, &DWM_THUMBNAIL_PROPERTIES {
+                    let at = DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                         rcDestination: RECT {
                             left: (tx * s).round() as i32,
@@ -740,9 +1077,10 @@ impl App {
                             right: ((tx + tw) * s).round() as i32,
                             bottom: ((ty + th) * s).round() as i32,
                         },
-                        opacity: 255, fVisible: true.into(), ..Default::default()
-                    }).is_ok() {
-                        p.thumbs.push(t);
+                        opacity: (p.surf.fx.get().0 * 255.0) as u8, fVisible: true.into(), ..Default::default()
+                    };
+                    if DwmUpdateThumbnailProperties(t, &at).is_ok() {
+                        p.thumbs.push(crate::fade::Thumb::new(t, tasks::hw(src), at));
                         continue;
                     }
                 }
@@ -789,6 +1127,7 @@ impl App {
             Kind::Monitor => self.monitor(g, p, hits),
             Kind::Wifi => self.wifi(g, p, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
+            Kind::Fan(f) => self.fan(g, p, f, hits),
             Kind::Notes => self.notes(g, p, hits),
             Kind::Apps => self.apps(g, p, hits),
             Kind::Settings => self.settings(g, p, hits),
@@ -884,7 +1223,7 @@ impl App {
                 let (rad_card, rad_img) = if liquid { (9.0, 6.0) } else { (7.0, 5.0) };
                 let edge = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0, 0.10) };
                 let app_icon = (!g.dry.get()).then(|| {
-                    self.dock.items.iter().chain(&self.dock.others).find(|i| i.key == *key).and_then(|it| {
+                    flat(&self.dock.items).chain(&self.dock.others).find(|i| i.key == *key).and_then(|it| {
                         let target = if it.icon.is_empty() { &it.target } else { &it.icon };
                         self.icons.get(&it.icon_key(), target, it.wins.first().copied().unwrap_or(0), 64)
                     })
@@ -1048,7 +1387,7 @@ impl App {
                     let ic = own.as_ref().map_or(ic, |o| o.1);
                     let a = match id {
                         _ if own.is_some() => own.as_ref().unwrap().2.clone(),
-                        "shot" => win(&[VK_SHIFT, VK_S]), "record" if crate::sys::win10() => win(&[VK_G]), "record" => win(&[VK_SHIFT, VK_R]), "cast" => win(&[VK_K]), "clip" => win(&[VK_V]), "desk" => win(&[VK_D]), "emoji" => win(&[VK_OEM_PERIOD]),
+                        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
                         "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
                         "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };
@@ -1096,7 +1435,23 @@ impl App {
                 slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
                 70.0
             }
-            "battery" => self.battery_card(g, r),
+            "battery" => {
+                let h = self.battery_card(g, r);
+                if inf.gear.is_empty() { return h; }
+                // 外设各占一行，放在同一张卡片里
+                let c = R::new(r.x, y + h, cw, 12.0 + 28.0 * inf.gear.len() as f32);
+                g.fill(c, g.soft(14.0), g.card());
+                for (i, d) in inf.gear.iter().enumerate() {
+                    let t = c.y + 6.0 + i as f32 * 28.0;
+                    g.glyph(crate::gear::icon(&d.name), R::new(c.x + 14.0, t, 28.0, 28.0), 15.0, g.fg());
+                    g.text(&d.name, R::new(c.x + 54.0, t, cw - 170.0, 28.0), 12.5, false, Al::L, g.fg());
+                    let b = R::new(c.x + cw - 104.0, t + 12.0, 44.0, 4.0);
+                    g.fill(b, 2.0, g.track());
+                    g.fill(R { w: (b.w * d.pct as f32 / 100.0).max(4.0), ..b }, 2.0, if d.pct <= 20 { rgba(0xFF453A, 1.0) } else { rgba(0x30D158, 1.0) });
+                    g.text(&format!("{}%", d.pct), R::new(c.x + cw - 58.0, t, 44.0, 28.0), 12.0, false, Al::R, g.fg2());
+                }
+                h + c.h + 8.0
+            }
             "stats" => {
                 let (cpu, mem) = crate::monitor::SNAP.lock().unwrap().as_ref().and_then(|s| Some((s.cpu.back()?.round() as u32, s.mem.back()?.round() as u32))).unwrap_or_else(crate::plugin::load);
                 let r = R { h: 52.0, ..r };
@@ -1143,11 +1498,22 @@ impl App {
     fn is_toast(&self, h: isize) -> bool { self.toast.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
+        if self.layer_mouse(h, "move", 0) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
+        if h == self.bar.sensor.hwnd.0 as isize {
+            self.bar.mouse = true;
+            self.bar.dirty = true;
+            self.timer(T_LEAVE, 400);
+            return;
+        }
         if h == self.bar.surf.hwnd.0 as isize {
+            if !self.bar.mouse {
+                self.bar.mouse = true;
+                self.bar.dirty = true;
+            }
             if self.bar_drag(x, y) { return; }
             let n = self.bar_hit(x, y);
             self.tray_hover(n.as_ref());
@@ -1157,8 +1523,6 @@ impl App {
             if n != self.bar.hover || unmuted {
                 let changed = n != self.bar.hover;
                 self.bar.hover = n.clone();
-                // 菜单已展开时，滑过相邻标题直接切换
-                let menuish = matches!(n, Some(Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_)));
                 let task = matches!(n, Some(Hit::Task(_) | Hit::Win(_)));
                 let has_win = n.as_ref().and_then(|h| self.bar_item(h)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
                 let muted = self.dock.hover_mute.is_some();
@@ -1170,14 +1534,21 @@ impl App {
                 } else if !dock_armed {
                     self.untimer(T_HOVER);
                 }
-                if changed && menuish && matches!(&self.pop, Some(Popup { kind: Kind::Menu(_), at: At::Below(_), .. })) { self.bar_click(0, x, y); }
-                if changed { self.draw_bar(); }
+                // 菜单阴影覆盖顶栏边缘时会收到离开再移入；只有换到别的标题才切换。
+                if changed {
+                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_))),
+                            Some(Popup { kind: Kind::Menu(_), at: At::Below(anchor), .. })) = (&n, &self.pop) {
+                        if self.bar.rect(hit).x != *anchor { self.bar_click(0, x, y); }
+                    }
+                    self.draw_bar();
+                }
             }
             return;
         }
         let toast = self.is_toast(h);
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
         let m = p.surf.to_logical(x, y);
+        if p.pull.is_some() { p.mouse = m; return self.pull_move(x, y); }
         if !toast && matches!(p.kind, Kind::Apps) && p.apps_drag.is_some() {
             p.mouse = m;
             let mut active = false;
@@ -1222,12 +1593,35 @@ impl App {
                 if is_apps { self.sync_apps_tip(); }
             }
         }
+        if !toast { self.glance_sync(); }
+    }
+    /// 鼠标换了预览卡片：已经在看完整窗口的直接换，否则停一下才出现。卡片之间的缝隙不算离开
+    fn glance_sync(&mut self) {
+        let on = self.cfg.glance;
+        let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Preview(_))) else { return };
+        let want = match p.hit_act() { Some(Act::Activate(h) | Act::CloseWin(h)) if on => h, _ if on && p.mouse.0 >= 0.0 => return, _ => 0 };
+        if want == p.glancing { return; }
+        p.glancing = want;
+        let live = p.glance.is_some();
+        if want == 0 { p.glance = None; self.untimer(T_GLANCE); } else if live { self.glance_show(); } else { self.timer(T_GLANCE, crate::glance::WAIT); }
+    }
+    pub fn glance_show(&mut self) {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        // 垫在 Dock、顶栏和预览下面
+        let under = if self.cfg.dock_on() { self.dock.surf.hwnd } else { self.bar.surf.hwnd };
+        let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Preview(_)) && p.glancing != 0) else { return };
+        if p.glance.as_ref().is_some_and(|g| g.win == p.glancing) { return; }
+        p.glance = crate::glance::Glance::new(p.glancing, under).ok();
+        // 预览要一直在最上面
+        unsafe { let _ = SetWindowPos(p.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     }
 
     pub fn on_leave(&mut self, h: isize) {
+        if self.layer_mouse(h, "leave", 0) { return; }
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
-            if self.dock.drag.is_none() { self.dock.mouse = None; }
+            if self.dock.drag.is_none() { self.dock_left(); }
             if !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.dock.dirty = true;
             self.dock.armed = false;
@@ -1236,9 +1630,15 @@ impl App {
             self.timer(T_LEAVE, 220);
         } else if h == self.dock.sensor.hwnd.0 as isize {
             self.timer(T_LEAVE, 300);
+        } else if h == self.bar.sensor.hwnd.0 as isize {
+            self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
             // 拖着的时候鼠标在外面也算
             if self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
+            if !self.bar.cursor_over() {
+                self.bar.mouse = false;
+                self.bar.dirty = true;
+            }
             self.bar.hover = None;
             if !self.bar.cursor_over() && !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.tray_hover(None);
@@ -1254,12 +1654,14 @@ impl App {
             self.untimer(T_APPS_TIP);
             if self.menu_sub_hwnd == h { self.cancel_menu_sub(); }
             if let Some(p) = &mut self.pop { p.mouse = (-1.0, -1.0); p.tip_key.clear(); p.tip_ready = false; }
+            self.glance_sync();
             self.draw_pop();
             self.timer(T_LEAVE, 220);
         }
     }
 
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if self.layer_mouse(h, "down", b) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
         if self.is_isle(h) { return self.island_down(b, x, y); }
@@ -1269,6 +1671,8 @@ impl App {
         if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
             p.mouse = p.surf.to_logical(x, y);
             if b == 0 { p.apps_drag_cancel = false; }
+            if b == 0 && matches!(p.kind, Kind::Settings) { p.prefs_pressed = true; }
+            if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
             if matches!(p.kind, Kind::Apps) {
                 clear_tip = true;
                 p.tip_key.clear();
@@ -1282,7 +1686,7 @@ impl App {
                 } else if b == 0 && matches!(p.kind, Kind::Apps) && !crate::launcher::naming(p) && crate::launcher::picking(p).is_none() && self.sub.is_none() {
                     let blocked = matches!(
                         a,
-                        Act::Group(crate::launcher::Do::AddMenu(_) | crate::launcher::Do::ManageMenu(_) | crate::launcher::Do::New(_) | crate::launcher::Do::NameOk | crate::launcher::Do::NameCancel | crate::launcher::Do::NameFocus)
+                        Act::Group(crate::launcher::Do::AddMenu(_) | crate::launcher::Do::ManageMenu(_) | crate::launcher::Do::New(_) | crate::launcher::Do::NameOk | crate::launcher::Do::NameCancel | crate::launcher::Do::NameFocus | crate::launcher::Do::CloseFolder | crate::launcher::Do::SetGroupView(_) | crate::launcher::Do::GroupStyleMenu)
                             | Act::AppsTab(_) | Act::AppsViews | Act::AppsSortMenu | Act::AppsFocus | Act::AppsClear | Act::AppsJump(_)
                     );
                     if !blocked {
@@ -1343,13 +1747,20 @@ impl App {
     }
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if self.layer_mouse(h, "up", b) { return; }
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
         if self.is_isle(h) { return self.island_up(b, x, y); }
         let toast = self.is_toast(h);
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
+        if !accept_up(&p.kind, b, &mut p.prefs_pressed, p.drag.is_some()) { return; }
         p.mouse = p.surf.to_logical(x, y);
+        (p.glance, p.glancing) = (None, 0);
+        if let Some(q) = p.pull.take() {
+            unsafe { let _ = ReleaseCapture(); }
+            if q.on { return self.pull_drop(&q.key, x, y); }
+        }
         if !toast && b == 0 {
             if let Some(d) = p.apps_drag.take() {
                 unsafe { let _ = ReleaseCapture(); }
@@ -1362,8 +1773,9 @@ impl App {
             unsafe { let _ = ReleaseCapture(); }
             if let Act::ModGrip(m) = a { return self.mod_drop(m, x, y); }
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
-            if matches!(a, Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
-            if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
+            if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
+            if matches!(a, Act::Slide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
+            if matches!(a, Act::WinSize(_)) { self.save_cfg(); }
             // 松手才告诉插件，拖的时候只在这边跟手
             if let Act::CtlSlide(id) = &a {
                 let e = self.plugins.list.iter().find(|p| p.id == *id).and_then(|p| p.ctl.clone());
@@ -1396,7 +1808,8 @@ impl App {
         match (b, a) {
             (0, a) => self.run(a),
             (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
-            (1, Act::Group(crate::launcher::Do::Menu(n) | crate::launcher::Do::AddMenu(n) | crate::launcher::Do::ManageMenu(n) | crate::launcher::Do::Fold(n))) => self.run(Act::Group(crate::launcher::Do::Menu(n))),
+            (1, Act::Kid(k)) => self.kid_menu(&k, x, y),
+            (1, Act::Group(crate::launcher::Do::Menu(n) | crate::launcher::Do::AddMenu(n) | crate::launcher::Do::ManageMenu(n) | crate::launcher::Do::Fold(n) | crate::launcher::Do::OpenFolder(n))) => self.run(Act::Group(crate::launcher::Do::Menu(n))),
             (1, Act::Tab(_)) if is_apps => {
                 let gname = self.apps_geo.borrow().groups.iter().find(|s| s.sidebar && s.header.has(m.0, m.1)).map(|s| s.name.clone());
                 if let Some(n) = gname { self.run(Act::Group(crate::launcher::Do::Menu(n))); }
@@ -1406,7 +1819,7 @@ impl App {
                 let mut own = vec![mi(t!("group.to"), Act::Group(crate::launcher::Do::To(t.clone()))).hint("›")];
                 own.extend(self.cfg.groups.iter().filter(|g| g.items.contains(&t)).map(|g| mi(&t!("group.take", shorten(&g.name, 20)), Act::Group(crate::launcher::Do::Take(g.name.clone(), t.clone())))));
                 let key = tasks::target_key(&t);
-                let pinned = self.dock.items.iter().any(|i| i.pinned && (i.target == t || i.key == key));
+                let pinned = flat(&self.dock.items).any(|i| i.pinned && (i.target == t || i.key == key));
                 // 分组里的文件：没有管理员运行、分类这些
                 if !t.starts_with(crate::launcher::PREFIX) && self.cfg.groups.iter().any(|g| g.items.contains(&t)) {
                     let mut m = vec![];
@@ -1468,6 +1881,12 @@ impl App {
                 *x = (n * 100.0).round() / 100.0;
                 (self.g.alpha, self.g.blur) = (self.cfg.alpha, self.cfg.blur);
                 self.each(|a| { a.layout_dock(); a.draw_bar(); });
+                if k.starts_with("group_") || k.starts_with("apps_") {
+                    if matches!(self.prefs, Some(Popup { kind: Kind::Apps, .. })) {
+                        self.in_prefs(|a| a.draw_pop());
+                    }
+                    self.each(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); });
+                }
             }
             Act::PlugSlide(k) => self.plug_slide(k, v),
             Act::CtlSlide(id) => if let Some(e) = self.plugins.list.iter_mut().find(|p| p.id == *id).and_then(|p| p.ctl.as_mut()) { e.value = format!("{:.0}", v * 100.0); },
@@ -1492,6 +1911,7 @@ impl App {
     }
 
     pub fn pop_wheel(&mut self, d: i32) {
+        let folder_active = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
         let mut clear_tip = false;
         if let Some(p) = &mut self.pop {
             // 日历：滚轮翻月
@@ -1503,7 +1923,11 @@ impl App {
                 let to = self.glide.wheel.get().unwrap_or(p.scroll) - d as f32 / 120.0 * step;
                 return self.glide.wheel.set(Some(to.clamp(0.0, p.max)));
             }
-            p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
+            if folder_active {
+                p.folder_scroll = (p.folder_scroll - d as f32 / 120.0 * step).clamp(0.0, p.folder_max);
+            } else {
+                p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
+            }
         }
         if clear_tip { self.untimer(T_APPS_TIP); }
         self.draw_pop();
@@ -1542,6 +1966,7 @@ impl App {
             // 正在给分组起名
             (VK_ESCAPE, Kind::Apps) if p.page.is_some() => { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); self.draw_pop(); self.apps_focus(); }
             (VK_RETURN, Kind::Apps) if p.page.is_some() => self.group_named(),
+            (VK_ESCAPE, Kind::Apps) if p.folder.is_some() => { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.sel = 0; self.draw_pop(); }
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
@@ -1585,7 +2010,13 @@ impl App {
                     let act = self.apps_geo.borrow().nav.get(p.sel - 1).map(|n| n.act.clone());
                     if let Some(a) = act { return self.run(a); }
                 }
-                let q = p.query.clone();
+                let in_folder = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
+                if in_folder {
+                    let act = self.apps_geo.borrow().nav.first().map(|n| n.act.clone());
+                    if let Some(a) = act { self.run(a); }
+                    return;
+                }
+                let q = self.pop.as_ref().map(|p| p.query.clone()).unwrap_or_default();
                 if let Some(t) = self.apps_first(&q) { return self.run(Act::App(t)); }
                 // 没有应用，只有插件的结果
                 let act = self.apps_geo.borrow().nav.first().map(|n| n.act.clone()).filter(|_| !q.trim().is_empty());
@@ -1625,7 +2056,10 @@ impl App {
                 let is_naming = crate::launcher::naming(p);
                 if p.sel_all { p.query.clear(); p.sel_all = false; }
                 if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
-                if !is_naming { p.scroll = 0.0; }
+                if !is_naming {
+                    p.scroll = 0.0;
+                    if crate::launcher::picking(p).is_none() { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
+                }
                 p.sel = 0;
                 self.draw_pop();
                 self.apps_focus();
@@ -1685,7 +2119,7 @@ impl App {
             Act::AppsTab(i) => {
                 self.cfg.apps_tab = *i;
                 self.cfg.save();
-                if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); p.tip_key.clear(); p.tip_ready = false; }
+                if let Some(p) = &mut self.pop { p.page = None; p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); p.tip_key.clear(); p.tip_ready = false; }
                 self.untimer(T_APPS_TIP);
                 return self.draw_pop();
             }
@@ -1769,8 +2203,19 @@ impl App {
                 if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 return self.flip(k);
             }
-            Act::Plug(_) | Act::IsleAllow(_) | Act::Place(..) | Act::Screen(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
-            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::StoreClear | Act::PlugDrop(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) => return self.setting(a),
+            Act::Drop(k, opts) => {
+                let Some(cur) = self.cfg.pick(k).map(|p| *p.0 as usize) else { return };
+                let Some(p) = &self.pop else { return };
+                let r = p.hit().map(|i| p.hits[i].0).unwrap_or_default();
+                let at = At::Point(
+                    (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
+                    (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
+                );
+                let v = opts.iter().enumerate().map(|(i, s)| mi(crate::lang::tr(s), Act::Pick(k, i as u8)).check(cur == i)).collect();
+                return self.open_sub_at(v, at);
+            }
+            Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
+            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) => return self.setting(a),
             Act::Sub(..) => {
                 self.cascade_current(&a, false);
                 return;
@@ -1787,9 +2232,11 @@ impl App {
             Act::CloseWin(h) => { self.win_close(*h); return; }
             _ => {}
         }
-        if matches!(a, Act::Launch(..) | Act::App(_) | Act::Activate(_)) { self.step_out(); }
-        // 设置是独立窗口，执行其他操作时不关闭
-        if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop(); }
+        let switch = matches!(&a, Act::Launch(t, _) if !t.starts_with(':')) || matches!(a, Act::App(_) | Act::Activate(_) | Act::NoteOpen(..));
+        // 内置命令（截图、锁屏等）也要先从铺满屏幕的游戏手里接过焦点
+        if switch || matches!(a, Act::Launch(..)) { self.step_out(); }
+        // 设置是独立窗口，执行其他操作时不关闭；马上要切到或启动目标应用时不把焦点还回旧窗口，保留前台放行权
+        if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop_ex(!switch); }
         match a {
             Act::Launch(t, x) if t.starts_with(':') => self.command(&t, &x),
             Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
@@ -1804,6 +2251,13 @@ impl App {
                 std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(90)); tasks::keys(&k); });
             }
             Act::Activate(h) => self.win_show(h),
+            Act::End(n, v) => {
+                let left = crate::end::kill(&v);
+                if left > 0 {
+                    crate::config::log(&format!("结束任务：{n} 有 {left} 个进程没能结束"));
+                    self.say(0xE783, 0xFF453A, t!("menu.end.fail"), &t!("menu.end.fail.sub", n));
+                }
+            }
             Act::CloseAll(v) if v.len() == 1 => self.win_close(v[0]),
             Act::CloseAll(v) => v.into_iter().for_each(tasks::close),
             Act::Min(h) => self.win_min(h),
@@ -1824,11 +2278,18 @@ impl App {
                 self.sync_dock();
             }
             Act::Unpin(k) => {
-                if let Some(i) = self.dock.items.iter_mut().find(|i| i.key == k) { i.pinned = false; }
+                // 整个分组一起取消，或者只取消其中一个
+                for i in self.dock.items.iter_mut() {
+                    let all = i.key == k;
+                    if all { i.pinned = false; }
+                    for x in i.kids.iter_mut().filter(|x| all || x.key == k) { x.pinned = false; }
+                }
                 self.save_pins();
                 self.cfg.save();
                 self.sync_dock();
             }
+            Act::Kid(k) => self.kid_click(&k),
+            Act::Ungroup(k) => self.ungroup(&k),
             Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: t, ..Default::default() }); self.cfg.save(); self.sync_dock(); }
             Act::PlugAct(id, x) => self.plugins.act(self.ctl, &id, &x, ""),
             Act::Copy(t) => tasks::copy_text(&t),
@@ -1837,7 +2298,7 @@ impl App {
                 self.cfg.apps_view = i;
                 self.cfg.save();
                 // 菜单执行时面板暂存在 sub 里
-                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); } }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
                 self.draw_prefs();
             }
             Act::Isle(d) => self.isle_do(d),
@@ -1871,16 +2332,7 @@ impl App {
                     tasks::bin_async(HWND(ui as _));
                 });
             }
-            Act::NoteOpen(id, m) => {
-                self.leave = self.sub.is_some();
-                // 应用给了链接就打开链接（比如直接到那个会话），没给才只是打开应用
-                let go = notify::link(id);
-                // 人已经过去了：这个应用排着队的、正显示着的横幅都收掉，不然点完会接着弹下一条
-                notify::opened(&m);
-                if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.aumid == m) { self.toast = None; self.untimer(T_TOAST); }
-                notify::send(notify::Cmd::Remove(id));
-                if let Some(u) = go { notify::follow(u, m); } else if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
-            }
+            Act::NoteOpen(id, m) => self.open_note(id, m),
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),
             _ => {}
@@ -1888,6 +2340,21 @@ impl App {
     }
 
     // ---------- 应用面板的分组、拖拽与提示 ----------
+
+    /// 当前是否处于有效的 Win11 文件夹浮层展开态（统一作为绘制、滚轮、拖拽自动滚动、键盘导航与回车的单一判定源）
+    pub fn apps_folder_active(&self, p: &Popup) -> bool {
+        if !matches!(p.kind, Kind::Apps) || self.cfg.apps_group_view != 0 || crate::launcher::picking(p).is_some() || crate::launcher::creating(p) {
+            return false;
+        }
+        let Some(fname) = p.folder.as_deref() else { return false };
+        if !crate::launcher::naming(p) && !p.query.is_empty() { return false; }
+        let in_view = match self.cfg.apps_view {
+            3 => p.tab == 0,
+            4 | 6 => false,
+            _ => self.cfg.apps_tab == 4,
+        };
+        in_view && self.cfg.groups.iter().any(|g| g.name == fname)
+    }
 
     /// 分栏样式左侧列表中自定义分组的起始下标（取决于是否有「常用」项）
     fn split_group_base(&self) -> usize {
@@ -1915,6 +2382,11 @@ impl App {
             if matches!(p.kind, Kind::Apps) {
                 p.page = Some(page.clone());
                 p.sel = 0;
+                if is_new {
+                    p.folder = None;
+                    p.folder_scroll = 0.0;
+                    p.folder_max = 0.0;
+                }
                 if is_pick {
                     p.scroll = 0.0;
                 } else if let Some(dy) = nudge_y {
@@ -1935,7 +2407,11 @@ impl App {
         let Some((k, name)) = self.pop.as_ref().and_then(|p| Some((p.page.clone()?, config::group_name(&p.query)))) else { return };
         if name.is_empty() { return; }
         let mut tab = None;
-        if let Some(old) = k.strip_prefix('=') { if !self.cfg.group_rename(old, &name) { return; } } else {
+        let mut renamed_from: Option<String> = None;
+        if let Some(old) = k.strip_prefix('=') {
+            if !self.cfg.group_rename(old, &name) { return; }
+            renamed_from = Some(old.to_string());
+        } else {
             self.cfg.group_new(&name);
             self.cfg.group_put(&name, &k[1..]);
             self.cfg.apps_tab = 4;
@@ -1943,7 +2419,12 @@ impl App {
             tab = Some(if self.cfg.apps_view == 4 { base + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
         }
         self.cfg.save();
-        if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); p.tab = tab.unwrap_or(p.tab); }
+        if let Some(p) = &mut self.pop {
+            if let Some(old) = renamed_from.as_deref() {
+                if p.folder.as_deref() == Some(old) { p.folder = Some(name.clone()); }
+            }
+            p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); p.tab = tab.unwrap_or(p.tab);
+        }
         self.draw_pop();
         self.apps_focus();
     }
@@ -1968,13 +2449,23 @@ impl App {
             Do::ManageMenu(n) => {
                 let pos = self.cfg.groups.iter().position(|g| g.name == n);
                 let len = self.cfg.groups.len();
+                let gv = self.cfg.apps_group_view;
                 let has_sort = pos.and_then(|i| self.cfg.groups.get(i)).is_some_and(|g| g.items.len() > 1);
                 let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
                 let mut m = vec![head(&n), go(t!("group.rename"), Do::Rename(n.clone()))];
                 if has_sort { m.push(go(t!("group.sort"), Do::SortMenu(n.clone())).hint("›")); }
                 if let Some(i) = pos.filter(|_| len > 1) {
-                    m.push(Mi { on: i > 0, ..go(t!("group.move.up"), Do::Shift(n.clone(), -1)) });
-                    m.push(Mi { on: i + 1 < len, ..go(t!("group.move.down"), Do::Shift(n.clone(), 1)) });
+                    let (prev_lbl, next_lbl) = if gv == 0 { (t!("group.move.prev"), t!("group.move.next")) } else { (t!("group.move.up"), t!("group.move.down")) };
+                    m.push(Mi { on: i > 0, ..go(prev_lbl, Do::Shift(n.clone(), -1)) });
+                    m.push(Mi { on: i + 1 < len, ..go(next_lbl, Do::Shift(n.clone(), 1)) });
+                }
+                m.extend([
+                    sep(),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ]);
+                if len > 1 {
+                    m.extend([go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
                 }
                 m.extend([sep(), go(t!("group.new"), Do::New(String::new())), sep(), mi(t!("group.del"), del).hint("›")]);
                 return open_menu(self, m);
@@ -1982,36 +2473,110 @@ impl App {
             Do::Menu(n) => {
                 let pos = self.cfg.groups.iter().position(|g| g.name == n);
                 let len = self.cfg.groups.len();
+                let gv = self.cfg.apps_group_view;
                 let has_sort = pos.and_then(|i| self.cfg.groups.get(i)).is_some_and(|g| g.items.len() > 1);
                 let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
-                let mut m = vec![
-                    head(&n),
+                let mut m = vec![head(&n)];
+                if gv == 0 && matches!(self.cfg.apps_view, 0 | 1 | 2 | 3 | 5) { m.push(go(t!("group.open"), Do::OpenFolder(n.clone()))); }
+                m.extend([
                     go(t!("group.apps"), Do::Apps(n.clone())),
                     go(t!("group.files"), Do::Pick(n.clone(), false)),
                     go(t!("group.folders"), Do::Pick(n.clone(), true)),
                     go(t!("group.paste"), Do::Paste(n.clone())),
                     sep(),
                     go(t!("group.rename"), Do::Rename(n.clone())),
-                ];
+                ]);
                 if has_sort { m.push(go(t!("group.sort"), Do::SortMenu(n.clone())).hint("›")); }
                 if let Some(i) = pos.filter(|_| len > 1) {
-                    m.push(Mi { on: i > 0, ..go(t!("group.move.up"), Do::Shift(n.clone(), -1)) });
-                    m.push(Mi { on: i + 1 < len, ..go(t!("group.move.down"), Do::Shift(n.clone(), 1)) });
+                    let (prev_lbl, next_lbl) = if gv == 0 { (t!("group.move.prev"), t!("group.move.next")) } else { (t!("group.move.up"), t!("group.move.down")) };
+                    m.push(Mi { on: i > 0, ..go(prev_lbl, Do::Shift(n.clone(), -1)) });
+                    m.push(Mi { on: i + 1 < len, ..go(next_lbl, Do::Shift(n.clone(), 1)) });
                 }
-                m.extend([sep(), mi(t!("group.del"), del).hint("›")]);
+                m.extend([
+                    sep(),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ]);
+                if len > 1 {
+                    m.extend([go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
+                }
+                m.extend([sep(), go(t!("group.new"), Do::New(String::new())), sep(), mi(t!("group.del"), del).hint("›")]);
                 return open_menu(self, m);
             }
-            Do::BlankMenu => {
-                let mut m = vec![go(t!("group.new"), Do::New(String::new()))];
+            Do::BlankMenu | Do::GroupStyleMenu => {
+                let gv = self.cfg.apps_group_view;
+                let mut m = vec![
+                    head(t!("group.view.title")),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ];
                 if self.cfg.groups.len() > 1 {
-                    m.extend([sep(), go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true)), sep()]);
-                    if self.cfg.groups.iter().any(|g| !g.fold) { m.push(go(t!("group.fold.all"), Do::FoldAll(true))); }
-                    if self.cfg.groups.iter().any(|g| g.fold) { m.push(go(t!("group.unfold.all"), Do::FoldAll(false))); }
+                    m.extend([sep(), go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
+                    if gv == 1 {
+                        m.push(sep());
+                        if self.cfg.groups.iter().any(|g| !g.fold) { m.push(go(t!("group.fold.all"), Do::FoldAll(true))); }
+                        if self.cfg.groups.iter().any(|g| g.fold) { m.push(go(t!("group.unfold.all"), Do::FoldAll(false))); }
+                    }
                 }
+                m.extend([sep(), go(t!("group.new"), Do::New(String::new()))]);
                 return open_menu(self, m);
+            }
+            Do::OpenFolder(n) => {
+                if self.cfg.apps_group_view != 0 || !matches!(self.cfg.apps_view, 0 | 1 | 2 | 3 | 5) { return; }
+                if !self.cfg.groups.iter().any(|g| g.name == n) { return; }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) {
+                        // 正给别的分组起名就先取消，否则接着输入会改到看不见的那个
+                        if p.page.take().is_some() { p.query.clear(); p.sel_all = false; }
+                        p.folder = Some(n.clone());
+                        p.folder_scroll = 0.0;
+                        p.folder_max = 0.0;
+                        p.sel = 0;
+                        p.tip_key.clear();
+                        p.tip_ready = false;
+                    }
+                }
+                self.untimer(T_APPS_TIP);
+                self.draw_pop();
+                return;
+            }
+            Do::CloseFolder => {
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) {
+                        p.folder = None;
+                        p.folder_scroll = 0.0;
+                        p.folder_max = 0.0;
+                        p.sel = 0;
+                        p.tip_key.clear();
+                        p.tip_ready = false;
+                    }
+                }
+                self.untimer(T_APPS_TIP);
+                self.draw_pop();
+                return;
+            }
+            Do::SetGroupView(v) => {
+                let nv = v.min(1);
+                self.cfg.apps_group_view = nv;
+                if nv == 1 {
+                    for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                        if matches!(p.kind, Kind::Apps) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.sel = 0; }
+                    }
+                }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) { p.scroll = 0.0; p.sel = 0; }
+                }
+                self.cfg.save();
+                self.draw_prefs();
+                self.draw_pop();
+                return;
             }
             Do::SortMenu(n) => {
-                self.cascade_current(&Act::Group(Do::SortMenu(n)), false);
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) {
+                    self.cascade_current(&Act::Group(Do::SortMenu(n)), false);
+                } else if let Some(m) = self.menu_child_items(&Act::Group(Do::SortMenu(n)), false) {
+                    open_menu(self, m);
+                }
                 return;
             }
             Do::Sort(n, mode) => {
@@ -2059,7 +2624,12 @@ impl App {
             Do::Rename(n) => { self.group_ask(format!("={n}")); self.draw_pop(); self.apps_focus(); return; }
             Do::Put(n, t) => self.cfg.group_put(&n, &t),
             Do::Take(n, t) => self.cfg.group_take(&n, &t),
-            Do::Del(n) => self.cfg.groups.retain(|g| g.name != n),
+            Do::Del(n) => {
+                self.cfg.groups.retain(|g| g.name != n);
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if p.folder.as_deref() == Some(n.as_str()) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
+                }
+            }
             Do::Paste(n) => for f in tasks::clip_files() { self.cfg.group_put(&n, &f); },
             Do::Pick(n, dir) => {
                 self.leave = self.sub.is_some();
@@ -2142,6 +2712,7 @@ impl App {
             let py = (p.surf.y - self.screen.top) as f32 / s + row.y;
             (pl, pr, py)
         }) else { return false };
+        self.pop_fx();
         let Ok(surf) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return false };
         let first_sel = if select_first { items.iter().position(|i| i.kind == 0 && i.on).map_or(0, |i| i + 1) } else { 0 };
         let mut child = Popup::new(Kind::Menu(items), surf, At::Side(pl, pr, py));
@@ -2269,15 +2840,17 @@ impl App {
 
     /// 拖拽靠近视口上下边缘时计算自动滚动速度（支持检查任意屏幕的弹出面板）
     fn apps_drag_scroll_dy_for(&self, pop: Option<&Popup>) -> f32 {
-        let Some(p) = pop.filter(|p| matches!(p.kind, Kind::Apps) && p.max > 0.0) else { return 0.0 };
+        let Some(p) = pop.filter(|p| matches!(p.kind, Kind::Apps)) else { return 0.0 };
+        let (scroll, max) = if self.apps_folder_active(p) { (p.folder_scroll, p.folder_max) } else { (p.scroll, p.max) };
+        if max <= 0.0 { return 0.0; }
         let Some(d) = p.apps_drag.as_ref().filter(|d| d.on) else { return 0.0 };
         let vp = self.apps_geo.borrow().viewport;
         if vp.h <= 0.0 || d.pos.0 < vp.x || d.pos.0 > vp.x + vp.w { return 0.0; }
         let edge = 36.0;
-        if d.pos.1 >= vp.y - 20.0 && d.pos.1 < vp.y + edge && p.scroll > 0.0 {
+        if d.pos.1 >= vp.y - 20.0 && d.pos.1 < vp.y + edge && scroll > 0.0 {
             let k = ((vp.y + edge - d.pos.1) / (edge + 20.0)).clamp(0.2, 1.0);
             -9.0 * k
-        } else if d.pos.1 > vp.y + vp.h - edge && d.pos.1 <= vp.y + vp.h + 20.0 && p.scroll < p.max {
+        } else if d.pos.1 > vp.y + vp.h - edge && d.pos.1 <= vp.y + vp.h + 20.0 && scroll < max {
             let k = ((d.pos.1 - (vp.y + vp.h - edge)) / (edge + 20.0)).clamp(0.2, 1.0);
             9.0 * k
         } else {
@@ -2291,7 +2864,14 @@ impl App {
     pub fn apps_drag_tick(&mut self) {
         let dy = self.apps_drag_scroll_dy_for(self.pop.as_ref());
         if dy == 0.0 { return; }
-        if let Some(p) = &mut self.pop { p.scroll = (p.scroll + dy).clamp(0.0, p.max); }
+        let in_folder = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
+        if let Some(p) = &mut self.pop {
+            if in_folder {
+                p.folder_scroll = (p.folder_scroll + dy).clamp(0.0, p.folder_max);
+            } else {
+                p.scroll = (p.scroll + dy).clamp(0.0, p.max);
+            }
+        }
         self.draw_pop();
     }
     pub fn apps_drag_cancel(&mut self, suppress_up: bool) -> bool {
@@ -2334,6 +2914,7 @@ impl App {
 
     /// 应用面板方向键导航并自动滚入可视区
     fn apps_nav_key(&mut self, k: u16) {
+        let in_folder = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
         let Some(p) = &mut self.pop else { return };
         let geo = self.apps_geo.borrow();
         let has_q = !p.query.is_empty();
@@ -2342,8 +2923,9 @@ impl App {
         let item = &geo.nav[next - 1];
         let vh = geo.viewport.h;
         if vh > 0.0 {
-            if item.y_top < p.scroll { p.scroll = item.y_top.max(0.0); }
-            else if item.y_bot > p.scroll + vh { p.scroll = (item.y_bot - vh).clamp(0.0, p.max); }
+            let (scroll, max) = if in_folder { (&mut p.folder_scroll, p.folder_max) } else { (&mut p.scroll, p.max) };
+            if item.y_top < *scroll { *scroll = item.y_top.max(0.0); }
+            else if item.y_bot > *scroll + vh { *scroll = (item.y_bot - vh).clamp(0.0, max); }
         }
         drop(geo);
         self.draw_pop();
@@ -2451,6 +3033,49 @@ mod tests {
 
     use super::*;
     #[test]
+    fn prefs_up_needs_a_matching_press() {
+        let mut pressed = false; // 切页或失焦已取消按压
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed, false));
+        pressed = true;
+        assert!(accept_up(&Kind::Settings, 1, &mut pressed, false));
+        assert!(!accept_up(&Kind::Settings, 1, &mut pressed, true));
+        assert!(accept_up(&Kind::Settings, 0, &mut pressed, true));
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed, false));
+        assert!(accept_up(&Kind::Apps, 0, &mut pressed, false));
+    }
+    #[test]
+    fn prefs_busy_during_input_or_press() {
+        let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        assert!(!p.prefs_busy());
+        p.focus = Some("text".into());
+        assert!(p.prefs_busy());
+        p.focus = None;
+        p.draft = Some(String::new());
+        assert!(p.prefs_busy());
+        p.draft = None;
+        p.drag = Some((R::default(), Act::PlugSlide("n".into())));
+        assert!(p.prefs_busy());
+        p.drag = None;
+        p.prefs_pressed = true;
+        assert!(p.prefs_busy());
+        p.prefs_pressed = false;
+        assert!(!p.prefs_busy());
+    }
+    #[test]
+    fn prefs_writeback_while_dragging_with_text_focus() {
+        let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        p.page = Some("a".into());
+        p.focus = Some("text".into());
+        assert!(!p.editing_set("a", "text"));
+        p.draft = Some("draft".into());
+        p.drag = Some((R::default(), Act::PlugSlide("n".into())));
+        assert!(p.editing_set("a", "text") && p.editing_set("a", "n"));
+        assert!(!p.editing_set("b", "text") && !p.editing_set("b", "n") && !p.editing_set("a", "other"));
+        p.draft = None;
+        p.drag = None;
+        assert!(!p.editing_set("a", "text") && !p.editing_set("a", "n"));
+    }
+    #[test]
     fn calendar() {
         assert_eq!(weekday(2026, 12, 23), 3);
         assert_eq!(weekday(2024, 2, 29), 4);
@@ -2523,5 +3148,54 @@ mod tests {
         assert_eq!(cascade_pos(1700.0, 1880.0, 200.0, 180.0, 120.0, 1920.0, 1080.0), (1516.0 - M, 195.0 - M));
         // 靠屏幕底部放不下：自动向上收齐不越屏
         assert_eq!(cascade_pos(400.0, 580.0, 1020.0, 180.0, 140.0, 1920.0, 1080.0), (584.0 - M, 934.0 - M));
+    }
+    #[test]
+    fn note_window_picker_handles_desktop_uwp_pwa_and_mru() {
+        let win = |hwnd, exe: &str, aumid: &str, title: &str| tasks::Win { hwnd, exe: exe.into(), aumid: aumid.into(), title: title.into(), ..Default::default() };
+        let wins = vec![
+            win(10, "C:\\Apps\\Antigravity.exe", "", "DeskGlaze Capybara 插件优化 - Antigravity"),
+            win(11, "C:\\Apps\\Antigravity.exe", "", "OtherRepo - Antigravity"),
+            win(20, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "Chrome", "GitHub - Google Chrome"),
+            win(21, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "Chrome._crx_mail", "Mail"),
+            win(30, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "Microsoft.Settings_8wekyb3d8bbwe!App", "设置"),
+            win(31, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "OpenAI.Codex_2p2nqsd0c76g0!App", "Codex"),
+        ];
+        let mut flash = std::collections::HashSet::new();
+        let mru = vec![20, 11, 10];
+        // 桌面 Electron 应用无窗口 AUMID，通过反查的 exe 命中，且无标题提示时按 MRU 选最近用过的
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("c:\\apps\\antigravity.exe"), None), Some(11));
+        // 多窗口且通知正文提到另一窗口的工作区/会话标题时，精准切到匹配的那一扇
+        assert_eq!(
+            pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("c:\\apps\\antigravity.exe"), Some(("Antigravity", "Antigravity", "Agent finished: DeskGlaze Capybara 插件优化"))),
+            Some(10)
+        );
+        // 若另一扇窗口正在闪烁，优先切到正在闪烁的那扇
+        flash.insert(10);
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("C:\\Apps\\Antigravity.exe"), None), Some(10));
+        // 普通 Chrome 与 PWA 互相隔离；未打开的 PWA 不误切到普通 Chrome
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome._crx_mail", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(21));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome._crx_closed", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), None);
+        // UWP / MSIX 按精确 AUMID 匹配，不误命中同为 ApplicationFrameHost 的其他应用
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "OpenAI.Codex_2p2nqsd0c76g0!App", None, None), Some(31));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Other.Uwp_8wekyb3d8bbwe!App", None, None), None);
+        // 闪烁代记（路径直接作 aumid）也能按 exe 命中并避开 PWA
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+    }
+    #[test]
+    fn note_open_grace_and_recent_system_dedup() {
+        let t0 = Instant::now();
+        let log = vec![("c:\\apps\\antigravity.exe".to_string(), t0)];
+        assert!(recently_opened(&log, "C:\\Apps\\Antigravity.exe", t0 + Duration::from_millis(500)));
+        assert!(!recently_opened(&log, "C:\\Apps\\Antigravity.exe", t0 + Duration::from_millis(3500)));
+        assert!(!recently_opened(&log, "C:\\Apps\\Weixin.exe", t0 + Duration::from_millis(500)));
+
+        let now = 200_000_000_000i64;
+        let sys = Note { id: 100, app: "A".into(), aumid: "electron.app.Antigravity".into(), title: "t".into(), body: "b".into(), time: now - 5 * 10_000_000 };
+        let old = Note { time: now - 30 * 10_000_000, ..sys.clone() };
+        let loc = Note { id: 0xF000_0001, aumid: "C:\\Apps\\Antigravity.exe".into(), ..sys.clone() };
+        assert!(is_recent_system_note(&sys, now));
+        assert!(!is_recent_system_note(&old, now));
+        assert!(!is_recent_system_note(&loc, now));
     }
 }

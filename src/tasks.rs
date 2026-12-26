@@ -200,6 +200,73 @@ pub fn cloaked(h: HWND) -> u32 {
     c
 }
 
+/// 开始菜单或系统搜索开着时它的位置。通知中心、输入法等也是这个窗口类，要看是哪个程序
+pub fn start_rect() -> Option<RECT> {
+    unsafe {
+        let h = GetForegroundWindow();
+        if class_of(h) != "Windows.UI.Core.CoreWindow" || !IsWindowVisible(h).as_bool() || cloaked(h) != 0 { return None; }
+        let exe = exe_of(crate::taskbar::pid_of(h))?.to_lowercase();
+        // 新版 Windows 11 打开开始菜单时，前台是 SearchHost；Windows 10 的搜索是 SearchApp 或 SearchUI
+        if !["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "searchui.exe"].contains(&exe.rsplit('\\').next()?) { return None; }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok().map(|_| r)
+    }
+}
+
+/// 几何与样式判定：是不是应用自己画的贴边置顶消息弹窗（如 QQ、微信、飞书、Telegram 等的右下角/角落通知卡片）
+pub fn is_floating_popup_window(r: RECT, mon: RECT, scale: f32, ex: u32, non_taskbar: bool, is_menu: bool) -> bool {
+    if is_menu || ex & WS_EX_TOPMOST.0 == 0 || !non_taskbar { return false; }
+    let s = scale.max(0.5);
+    let (w, h) = ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s);
+    if !(120.0..=640.0).contains(&w) || !(40.0..=320.0).contains(&h) { return false; }
+    let dl = (r.left - mon.left) as f32 / s;
+    let dr = (mon.right - r.right) as f32 / s;
+    let dt = (r.top - mon.top) as f32 / s;
+    let db = (mon.bottom - r.bottom) as f32 / s;
+    let near_corner = (dl <= 120.0 || dr <= 120.0) && (dt <= 420.0 || db <= 420.0);
+    let top_center = dt <= 160.0 && (((r.left + r.right) - (mon.left + mon.right)).abs() as f32 / (2.0 * s)) <= 140.0;
+    near_corner || top_center
+}
+
+/// 该桌面程序此刻是否已在屏幕上显示着自己的浮动消息弹窗（用于避免闪烁代记与原生自绘弹窗同时出现）
+pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
+    if cfg!(feature = "shot") || exe.is_empty() { return false; }
+    struct Probe<'a> { exe: &'a str, exclude: &'a [isize], me: u32, found: bool }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let p = &mut *(l.0 as *mut Probe<'_>);
+        if p.found { return false.into(); }
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return true.into(); }
+        let id = h.0 as isize;
+        if p.exclude.contains(&id) { return true.into(); }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 { return true.into(); }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top { return true.into(); }
+        let pid = crate::taskbar::pid_of(h);
+        if pid == 0 || pid == p.me { return true.into(); }
+        if !exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(p.exe)) { return true.into(); }
+        if cloaked(h) != 0 { return true.into(); }
+        let st = GetWindowLongW(h, GWL_STYLE) as u32;
+        let non_taskbar = !GetPropW(h, w!("ITaskList_Deleted")).0.is_null()
+            || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
+            || st & WS_THICKFRAME.0 == 0;
+        let is_menu = class_of(h) == "#32768";
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return true.into(); }
+        let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.0;
+        if is_floating_popup_window(r, info.rcMonitor, scale, ex, non_taskbar, is_menu) {
+            p.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut probe = Probe { exe, exclude: exclude_wins, me: std::process::id(), found: false };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut _ as isize)); }
+    probe.found
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = exe.to_lowercase();
@@ -765,6 +832,22 @@ fn appsfolder_exe(t: &str) -> Option<String> {
     }
 }
 
+/// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
+pub fn aumid_exe(aumid: &str) -> Option<String> {
+    if aumid.is_empty() || aumid.contains('!') { return None; }
+    let norm = aumid.replace('/', "\\");
+    if norm.contains(":\\") { return Some(norm); }
+    let key = norm.to_ascii_lowercase();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
+    let mut g = cache.lock().unwrap();
+    if g.len() >= 128 { g.clear(); }
+    g.insert(key, found.clone());
+    found
+}
+
 // ---------- 启动 ----------
 
 /// 把文件放进剪贴板，可在资源管理器里粘贴
@@ -874,18 +957,18 @@ pub fn clip_all() -> String {
 }
 
 /// 展开 %APPDATA% 这类环境变量
-fn env_path(s: &str) -> String {
+pub(crate) fn env_path(s: &str) -> String {
     if !s.contains('%') || s.contains("://") { return s.into(); }
     let mut b = [0u16; 2048];
     let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;
     if n == 0 || n > b.len() { s.into() } else { String::from_utf16_lossy(&b[..n - 1]) }
 }
 
-/// Windows 10 不一定装了 Windows Terminal，没有就用 PowerShell
+/// 不一定装了 Windows Terminal，启动别名也可能被关掉，没有就用 PowerShell
 pub fn terminal() -> &'static str {
     // 应用别名是一种特殊链接，exists() 会说它不存在
     let has = || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wt.exe").symlink_metadata().is_ok()));
-    if !crate::sys::win10() || has() { "wt.exe" } else { "powershell.exe" }
+    if has() { "wt.exe" } else { "powershell.exe" }
 }
 
 pub fn launch(target: &str, args: &str) {
@@ -923,6 +1006,55 @@ pub fn recycle(files: &[String], ui: HWND) {
         let _ = SHFileOperationW(&mut o);
         CoUninitialize();
         bin_async(HWND(ui as _));
+    });
+}
+
+/// 系统功能对应的入口和快捷键。入口留空表示没有
+fn entry(cmd: &str) -> Option<(&'static str, &'static [VIRTUAL_KEY])> {
+    Some(match cmd {
+        ":desktop" => ("", &[VK_LWIN, VK_D]),
+        ":shot" => ("ms-screenclip:", &[VK_LWIN, VK_SHIFT, VK_S]),
+        // Windows 10 的截图工具不能录屏，用游戏栏
+        ":record" if crate::sys::win10() => ("", &[VK_LWIN, VK_G]),
+        // 新写法 ms-screenclip://capture/video 只认打包应用，我们用只会打开主窗口
+        ":record" => ("ms-screenclip:?type=recording", &[VK_LWIN, VK_SHIFT, VK_R]),
+        ":cast" => ("ms-settings-connectabledevices:devicediscovery", &[VK_LWIN, VK_K]),
+        _ => return None,
+    })
+}
+/// 系统里登记过这种链接。没登记的直接打开会弹出「选择应用」
+fn has_scheme(uri: &str) -> bool {
+    use windows::Win32::System::Registry::*;
+    let Some((s, _)) = uri.split_once(':') else { return false };
+    let mut k = HKEY::default();
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_CLASSES_ROOT, &HSTRING::from(s), None, KEY_READ, &mut k).is_ok();
+        if ok { let _ = RegCloseKey(k); }
+        ok
+    }
+}
+/// 显示桌面、截图、录屏、投屏：直接找系统打开，不行才模拟快捷键。
+/// 快捷键可能被系统策略关掉、被别的软件占用，前台是管理员窗口时也发不过去
+pub fn system(cmd: &str) {
+    let Some((uri, ks)) = entry(cmd) else { return };
+    let desktop = cmd == ":desktop";
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    std::thread::spawn(move || unsafe {
+        // 等面板收起、焦点回到原应用
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = if desktop {
+            CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_ALL).and_then(|s| s.ToggleDesktop())
+        } else if has_scheme(uri) {
+            let f = HSTRING::from(uri);
+            let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, lpFile: PCWSTR(f.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+            ShellExecuteExW(&mut i)
+        } else { Err(E_NOTIMPL.into()) };
+        CoUninitialize();
+        if let Err(e) = r {
+            if desktop || !uri.is_empty() { crate::config::log(&format!("系统入口打不开，改用快捷键 {uri}: {e}")); }
+            keys(ks);
+        }
     });
 }
 
@@ -1385,6 +1517,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn system_entries() {
+        for c in [":desktop", ":shot", ":record", ":cast"] { assert_eq!(entry(c).unwrap().1[0], VK_LWIN, "{c}"); }
+        assert!(entry(":tasks").is_none());
+        assert!(has_scheme("ms-settings:"));
+        assert!(!has_scheme("deskglaze-no-such-scheme:") && !has_scheme(""));
+    }
+
+    /// 真的切换桌面、打开截图录屏和投屏，会影响当前桌面，只手动运行：cargo test live_system -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_system() {
+        let front = || class_of(unsafe { GetForegroundWindow() });
+        let desk = |c: &str| matches!(c, "Progman" | "WorkerW");
+        let until = |ok: &dyn Fn(&str) -> bool| {
+            let t = std::time::Instant::now();
+            while !ok(&front()) && t.elapsed().as_secs() < 8 { std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let (c, ms) = (front(), t.elapsed().as_millis());
+            assert!(ok(&c), "{ms} 毫秒后还是 {c}");
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            format!("{c} {ms} 毫秒")
+        };
+        if desk(&front()) { system(":desktop"); until(&|c| !desk(c)); }
+        system(":desktop");
+        println!("显示桌面: {}", until(&desk));
+        system(":desktop");
+        println!("切回窗口: {}", until(&|c| !desk(c)));
+        for c in [":shot", ":record", ":cast"] {
+            let a = front();
+            system(c);
+            println!("{c}: {}", until(&|b| b != a && !b.is_empty()));
+            keys(&[VK_ESCAPE]);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    }
+
+    #[test]
     fn bin_entry_matches_only_index_files() {
         let dir = std::env::temp_dir().join(format!("deskglaze_bin_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1482,6 +1650,18 @@ mod tests {
         assert!(tiny.left >= work.left && huge.bottom <= work.bottom);
     }
 
+    /// 真的打开一下开始菜单，会影响当前桌面，只手动运行：cargo test live_start -- --ignored
+    #[test]
+    #[ignore]
+    fn live_start() {
+        let wait = |want: bool| (0..30).any(|_| { std::thread::sleep(std::time::Duration::from_millis(50)); start_rect().is_some() == want });
+        assert!(start_rect().is_none());
+        keys(&[VK_CONTROL, VK_ESCAPE]);
+        let open = wait(true);
+        println!("开始菜单 {:?}", start_rect());
+        if open { keys(&[VK_ESCAPE]); }
+        assert!(open && wait(false));
+    }
     #[test]
     fn activate_moves_an_offscreen_window_back() {
         unsafe {
@@ -1740,6 +1920,24 @@ mod tests {
             let sz = size.expect("minimized window should still provide a DWM thumbnail");
             assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
+    }
+
+    #[test]
+    fn floating_popup_window_classifier() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let top = WS_EX_TOPMOST.0;
+        // 典型右下角消息弹窗（如 QQ 364×100 @ 1.25x = 455×125 物理像素）
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, false));
+        // 堆叠在右下角上方的第 2-3 条弹窗 & 顶部居中弹窗
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1000, right: 2540, bottom: 1125 }, mon, 1.25, top, true, false));
+        assert!(is_floating_popup_window(RECT { left: 1050, top: 40, right: 1510, bottom: 140 }, mon, 1.25, top, true, false));
+        // 较大的悬停资料卡（322×456 逻辑像素）、主窗口、屏幕中央对话框、右键菜单、非置顶窗都不误判
+        assert!(!is_floating_popup_window(RECT { left: 2121, top: 858, right: 2524, bottom: 1428 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 600, top: 200, right: 1900, bottom: 1100 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 1050, top: 620, right: 1510, bottom: 740 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, true));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, 0, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, false, false));
     }
 }
 

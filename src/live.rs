@@ -6,7 +6,7 @@ use crate::plugin::Line;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Data::Json::*;
@@ -18,17 +18,51 @@ const LINE: u64 = 1 << 20;
 /// 十分钟内子进程最多重启几次
 const TRIES: usize = 3;
 /// 没处理的消息最多攒多少条，疯狂输出的插件不会占满内存
-const QUEUE: usize = 256;
+pub(crate) const QUEUE: usize = 256;
 
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
-/// (第几个子进程, 消息)：旧进程迟到的消息不算
-static IN: Mutex<Vec<(u32, Msg)>> = Mutex::new(Vec::new());
+/// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
+#[derive(Default)]
+struct Inbox {
+    queue: Vec<(u32, Msg)>,
+    rev: u32,
+    fields: std::collections::HashMap<String, (u32, Vec<crate::plugin::Field>)>,
+}
+impl Inbox {
+    fn register(&mut self, id: &str, fields: &[crate::plugin::Field]) -> u32 {
+        self.forget(id);
+        self.rev = self.rev.wrapping_add(1);
+        self.fields.insert(id.into(), (self.rev, fields.to_vec()));
+        self.rev
+    }
+    // 改设置不换版本，已排队的回写也要按新字段校验。
+    fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+        let Some((_, cached)) = self.fields.get_mut(id) else { return };
+        fields.clone_into(cached);
+        self.queue.retain(|(_, m)| match &m.what {
+            What::Set(_, k, v) if m.id == id => crate::plugin::check_write(fields, k, v).is_some(),
+            _ => true,
+        });
+    }
+    fn forget(&mut self, id: &str) {
+        self.fields.remove(id);
+        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..)));
+    }
+    fn receive(&mut self, gen: u32, m: Msg) -> bool {
+        if let What::Set(rev, k, v) = &m.what {
+            let Some((current, fields)) = self.fields.get(&m.id) else { return false };
+            // 先校验再合并，否则一个坏值会挤掉前一个合法值。
+            if rev != current || crate::plugin::check_write(fields, k, v).is_none() { return false; }
+        }
+        push(&mut self.queue, gen, m)
+    }
+}
 
 /// 字符串写成 JSON
 pub fn quote(s: &str) -> String {
@@ -65,7 +99,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 24] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw"];
+const KEYS: [&str; 25] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -96,10 +130,17 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
+}
+/// 图层：没写的不动，v 是 null 就拿掉
+fn layer(m: &JsonObject) -> crate::layer::Put {
+    let name = word(m, "name").chars().take(40).collect();
+    let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
+    let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
+    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -129,7 +170,16 @@ pub fn parse(s: &str) -> Option<Msg> {
         })),
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
+        "set" => {
+            let id = get(&o, "id")?.GetString().ok()?.to_string();
+            let rev = get(&o, "rev")?.GetNumber().ok()?;
+            let k = get(&o, "k")?.GetString().ok()?.to_string();
+            if id.is_empty() || rev != rev as u32 as f64 || !crate::plugin::write_key(&k) { return None; }
+            let v = get(&o, "v")?.GetString().ok()?.to_string();
+            return Some(Msg { id, what: What::Set(rev as u32, k, v.chars().take(2048).collect()) });
+        }
         "log" => What::Log(short("level", 8), short("text", 500)),
+        "layer" => What::Layer(layer(&o)),
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -157,6 +207,17 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             }
             What::Out(n)
         }
+        // 一秒几十次的挪动，界面忙的时候只留最后的样子
+        What::Layer(mut n) => {
+            let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Layer(o) if x.0 == gen && x.1.id == id && o.name == n.name => Some(o), _ => None });
+            if old.is_some_and(|o| o.join(&mut n)) { return false; }
+            What::Layer(n)
+        }
+        What::Set(rev, k, val) => {
+            let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Set(r, ok, ov) if x.0 == gen && x.1.id == id && *r == rev && *ok == k => Some(ov), _ => None });
+            if let Some(ov) = old { *ov = val; return false; }
+            What::Set(rev, k, val)
+        }
         w => w,
     };
     if v.len() >= QUEUE && what != What::Dead { return false; }
@@ -166,7 +227,7 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
 
 /// 和子进程的连接
 #[derive(Default)]
-pub struct Link { tx: Option<Sender<String>>, gen: u32, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
+pub struct Link { tx: Option<Sender<String>>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
 impl Link {
     fn send(&mut self, s: String) { if let Some(t) = &self.tx { let _ = t.send(s); } }
     fn start(&mut self, ui: isize) -> Result<(), String> {
@@ -180,6 +241,7 @@ impl Link {
         let (Some(mut w), Some(r)) = (c.stdin.take(), c.stdout.take()) else { return Err(t!("plugin.js.start", "stdio")) };
         self.gen += 1;
         let gen = self.gen;
+        let inbox = self.inbox.clone();
         let (tx, rx) = channel::<String>();
         let small = || std::thread::Builder::new().stack_size(256 * 1024);
         // 写在单独的线程：脚本正忙时管道会满，不能卡住界面。发送端没了就关掉管道，子进程随之退出
@@ -187,7 +249,7 @@ impl Link {
         small().spawn(move || {
             let mut r = BufReader::new(r);
             let mut b = vec![];
-            let tell = |m| if push(&mut IN.lock().unwrap(), gen, m) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); } };
+            let tell = |m| if inbox.lock().unwrap().receive(gen, m) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); } };
             loop {
                 b.clear();
                 match (&mut r).take(LINE).read_until(b'\n', &mut b) { Ok(n) if n > 0 && b.ends_with(b"\n") => {} _ => break }
@@ -202,16 +264,24 @@ impl Link {
         Ok(())
     }
     /// 载入或重新载入一个插件；rest 是 load 消息里除了 t、id、dark 以外的部分
-    pub fn load(&mut self, ui: isize, id: &str, rest: &str) -> Result<(), String> {
+    pub fn load(&mut self, ui: isize, id: &str, rest: &str, fields: &[crate::plugin::Field]) -> Result<(), String> {
         self.start(ui)?;
-        self.send(format!("{{\"t\":\"load\",\"id\":{},\"dark\":{},{rest}}}", quote(id), self.dark));
+        let rev = self.inbox.lock().unwrap().register(id, fields);
+        self.send(format!("{{\"t\":\"load\",\"id\":{},\"rev\":{rev},\"dark\":{},{rest}}}", quote(id), self.dark));
         if !self.has(id) { self.on.push(id.into()); }
         Ok(())
     }
+    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+        if !self.has(id) { return; }
+        let rev = self.inbox.lock().unwrap().register(id, fields);
+        self.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
+    }
+    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { self.inbox.lock().unwrap().set_fields(id, fields); }
+    pub fn forget_sets(&mut self, id: &str) { self.inbox.lock().unwrap().forget(id); }
     /// 只留下 keep 里的；一个都不剩就结束子进程
     pub fn keep(&mut self, keep: &[&str]) {
         let gone: Vec<String> = self.on.iter().filter(|x| !keep.contains(&x.as_str())).cloned().collect();
-        for id in gone { self.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); self.on.retain(|x| *x != id); }
+        for id in gone { self.forget_sets(&id); self.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); self.on.retain(|x| *x != id); }
         if self.on.is_empty() { self.tx = None; }
     }
     /// data 是 JSON 对象
@@ -222,11 +292,13 @@ impl Link {
     /// 收到的消息。子进程没了时，Dead 换成每个受影响的插件各一条
     pub fn take(&mut self) -> Vec<Msg> {
         let mut o = vec![];
-        for (gen, m) in std::mem::take(&mut *IN.lock().unwrap()) {
+        let messages = std::mem::take(&mut self.inbox.lock().unwrap().queue);
+        for (gen, m) in messages {
             if gen != self.gen || self.tx.is_none() { continue; }
             if m.what == What::Dead {
                 // 只有意外退出才计次，主人开关插件不算
                 (self.tx, _) = (None, self.born.push(Instant::now()));
+                self.inbox.lock().unwrap().fields.clear();
                 o.extend(std::mem::take(&mut self.on).into_iter().map(|id| Msg { id, what: What::Dead }));
             } else if self.has(&m.id) { o.push(m); }
         }
@@ -249,6 +321,30 @@ mod tests {
         assert_eq!((v[1].on, v[4].lo, v[4].hi, v[4].value.as_str()), (Some(true), 5.0, 60.0, "7"));
         let v = ui(r#"[{"tag":"canvas","draw":["circle 1 1 1 fg","text 0 0 9 9 9 l fg a;circle 1 1 1 fg",5]},{"tag":"canvas","draw":"circle 1 1 1 fg;circle 1 1 1 fg"},{"tag":"select","options":["天","周"]}]"#);
         assert_eq!((v[0].draw.len(), v[1].draw.len(), v[2].labels.len()), (2, 2, 2));
+        let i = out(r#"{"t":"out","id":"a","island":{"w":180,"draw":["img 10 4 18 18 4 a.png","ring 50 13 6 2 0.7 accent"]}}"#).isle.unwrap().unwrap();
+        assert_eq!((i.w, i.draw.len(), i.bare), (180.0, 2, false));
+        let bare = |v: &str| out(&format!(r#"{{"t":"out","id":"a","island":{{"text":"a","bare":{v}}}}}"#)).isle.unwrap().unwrap().bare;
+        assert!(bare("true") && !bare("false"));
+    }
+    #[test]
+    fn layers() {
+        let l = |s: &str| match parse(&format!(r#"{{"t":"layer","id":"a","name":"p","v":{s}}}"#)).unwrap().what { What::Layer(l) => l, x => panic!("{x:?}") };
+        let a = l(r#"{"x":5,"draw":["circle 1 1 1 fg","circle 2 2 2 fg"],"hit":false}"#);
+        assert_eq!((a.x, a.y, a.draw.as_ref().unwrap().len(), a.hit, a.gone), (Some(5.0), None, 2, Some(false), false));
+        assert!(l("null").gone);
+        let g = l(r#"{"level":"desktop","glass":18}"#);
+        assert_eq!((g.near, l(r#"{"near":160}"#).near), (None, Some(160.0)));
+        assert_eq!(l(r#"{"near":4000}"#).near, Some(4000.0));
+        for bad in [r#"{"near":"NaN"}"#, r#"{"near":"-inf"}"#, r#"{"near":null}"#] {
+            assert_eq!(l(bad).near, Some(0.0));
+        }
+        assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
+        let mut v = vec![];
+        let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };
+        for s in [r#"{"x":5}"#, r#"{"x":6,"y":7}"#, "null", r#"{"x":8}"#, r#"{"y":9}"#] { push(&mut v, 1, m(l(s))); }
+        let got: Vec<_> = v.iter().map(|x| match &x.1.what { What::Layer(l) => (l.x, l.y, l.gone), _ => unreachable!() }).collect();
+        assert_eq!(got, [(Some(6.0), Some(7.0), false), (None, None, true), (Some(8.0), Some(9.0), false)]);
     }
     #[test]
     fn reading() {
@@ -288,11 +384,71 @@ mod tests {
         assert!(push(&mut v, 1, m(r#"{"t":"out","id":"a","bar":{"text":"1"},"sub":"x"}"#)));
         assert!(!push(&mut v, 1, m(r#"{"t":"out","id":"a","bar":{"text":"2"}}"#)) && !push(&mut v, 1, m(r#"{"t":"out","id":"b"}"#)));
         assert!(v.len() == 1 && matches!(&v[0].1.what, What::Out(o) if o.bar.as_ref().unwrap().text == "2" && o.sub.as_deref() == Some("x")));
+        assert!(!push(&mut v, 1, m(r#"{"t":"set","id":"a","rev":1,"k":"pin","v":"bar"}"#)));
+        assert!(!push(&mut v, 1, m(r#"{"t":"set","id":"a","rev":1,"k":"pin","v":"floor"}"#)));
+        assert!(v.len() == 2 && matches!(&v[1].1.what, What::Set(1, k, val) if k == "pin" && val == "floor"));
+        assert!(parse(r#"{"t":"set","id":"a","rev":1,"k":"","v":"1"}"#).is_none());
         for _ in 0..QUEUE * 2 { push(&mut v, 1, m(r#"{"t":"log","id":"a","text":"x"}"#)); }
         assert_eq!(v.len(), QUEUE);
         // 再满也收得到退出
         push(&mut v, 1, Msg { id: String::new(), what: What::Dead });
         assert_eq!(v.len(), QUEUE + 1);
+    }
+    #[test]
+    fn writeback_rejects_malformed_and_stale_messages() {
+        let fields = [crate::plugin::field("pin | 位置 | choice 顶栏:bar; 底部:floor").unwrap()];
+        let mut inbox = Inbox::default();
+        let write = |rev, v: &str| Msg { id: "a".into(), what: What::Set(rev, "pin".into(), v.into()) };
+        let first = inbox.register("a", &fields);
+        assert!(inbox.receive(1, write(first, "bar")));
+        assert!(!inbox.receive(1, write(first, "floor")));
+        assert!(!inbox.receive(1, write(first, "invalid")));
+        assert_eq!(inbox.queue, [(1, write(first, "floor"))]);
+        let next = inbox.register("a", &fields);
+        assert!(inbox.queue.is_empty());
+        assert!(!inbox.receive(1, write(first, "bar")));
+        assert!(inbox.receive(1, write(next, "bar")));
+        inbox.forget("a");
+        assert!(!inbox.receive(1, write(next, "floor")));
+        assert!(inbox.queue.is_empty());
+        for bad in [r#""k":"pin""#, r#""k":"pin","v":{}"#, r#""k":["pin"],"v":"bar""#, r#""k":":isle","v":"1""#] {
+            assert!(parse(&format!(r#"{{"t":"set","id":"a","rev":1,{bad}}}"#)).is_none());
+        }
+        assert!(parse(&format!(r#"{{"t":"set","id":"a","rev":1,"k":"{}","v":"bar"}}"#, "x".repeat(65))).is_none());
+        assert!(parse(r#"{"t":"set","id":["a"],"rev":1,"k":"pin","v":"bar"}"#).is_none());
+        assert!(parse(r#"{"t":"set","id":"a","rev":1.5,"k":"pin","v":"bar"}"#).is_none());
+        // 带换行的长文本应先剥离控制字符再按 300 字限长，不丢失有效字符。
+        let txt_fields = [crate::plugin::field("txt | 文 | text").unwrap()];
+        let msg = parse(&format!(r#"{{"t":"set","id":"a","rev":1,"k":"txt","v":"{}"}}"#, "a\\n".repeat(200))).unwrap();
+        let What::Set(1, k, v) = msg.what else { panic!() };
+        assert_eq!(crate::plugin::check_write(&txt_fields, &k, &v).as_deref(), Some("a".repeat(200).as_str()));
+    }
+    #[test]
+    fn writeback_tracks_run_permission() {
+        let src = "js=main.js\nset=mode | 权限 | text net\npermissions={@mode}\nset=label | 标题 | text A\nmenu={@label}\nset=sw | 开关 | switch 0";
+        let mut h = crate::plugin::Host::default();
+        h.list.push(crate::plugin::test_plugin("a", src));
+        h.live.on.push("a".into());
+        let inbox = h.live.inbox.clone();
+        let a = inbox.lock().unwrap().register("a", &h.list[0].fields);
+        let write = |id: &str, rev, k: &str| Msg { id: id.into(), what: What::Set(rev, k.into(), "1".into()) };
+        assert!(!inbox.lock().unwrap().receive(1, write("a", a, "label")));
+        h.set(&[("a".into(), "mode".into(), "run".into())]);
+        let mut i = inbox.lock().unwrap();
+        let b = i.register("b", &h.list[0].fields);
+        assert!(i.receive(1, write("a", a, "label")));
+        i.receive(1, write("a", a, "sw"));
+        i.receive(1, write("b", b, "label"));
+        drop(i);
+        let pending = |id: &str, k: &str| (id.into(), k.into(), "1".into());
+        h.sets_out = vec![pending("a", "label"), pending("a", "sw"), pending("b", "label")];
+        h.set(&[]);
+        assert_eq!(h.sets_out, [pending("a", "sw"), pending("b", "label")]);
+        let mut i = inbox.lock().unwrap();
+        assert_eq!(i.queue, [(1, write("a", a, "sw")), (1, write("b", b, "label"))]);
+        i.queue.clear();
+        assert!(!i.receive(1, write("a", a, "label")));
+        assert!(i.receive(1, write("a", a, "sw")));
     }
     #[test]
     fn opening() {
