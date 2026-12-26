@@ -280,7 +280,7 @@ impl App {
             // 按窗口列出：左边是固定的启动图标（位置不变），右边每个窗口一个等宽按钮
             "tasks" if c.listing() => {
                 let q = (c.bar_h - 4.0).clamp(26.0, 38.0);
-                let mut v: Vec<Piece> = self.dock.items.iter().enumerate().filter(|i| i.1.k == K::App && i.1.pinned).map(|(i, it)| Piece { w: q, hit: Hit::Task(it.key.clone()), d: D::Task(i) }).collect();
+                let mut v: Vec<Piece> = self.dock.items.iter().enumerate().filter(|i| matches!(i.1.k, K::App | K::Group) && i.1.pinned).map(|(i, it)| Piece { w: q, hit: Hit::Task(it.key.clone()), d: D::Task(i) }).collect();
                 let wins: Vec<(usize, isize)> = self.win_order.iter().filter_map(|h| self.dock.items.iter().position(|i| i.wins.contains(h)).map(|i| (i, *h))).collect();
                 if wins.is_empty() { return v; }
                 let room = (self.screen.right - self.screen.left) as f32 / self.scale * 0.58 - v.len() as f32 * q;
@@ -290,7 +290,7 @@ impl App {
                 v
             }
             "tasks" => {
-                let v: Vec<usize> = (0..self.dock.items.len()).filter(|&i| self.dock.items[i].k == K::App).collect();
+                let v: Vec<usize> = (0..self.dock.items.len()).filter(|&i| matches!(self.dock.items[i].k, K::App | K::Group)).collect();
                 let room = (self.screen.right - self.screen.left) as f32 / self.scale * 0.5 / v.len().max(1) as f32;
                 v.into_iter().map(|i| Piece { w: c.bar_h.min(room.max(26.0)), hit: Hit::Task(self.dock.items[i].key.clone()), d: D::Task(i) }).collect()
             }
@@ -547,17 +547,18 @@ impl App {
                             if !list && it.wins.iter().any(|h| self.flash.contains(h)) { g.fill(q, 6.0, rgba(0xFF9F0A, 0.45)); } else if on { g.fill(q, 6.0, g.track()); }
                             let n = (bh - 16.0).clamp(16.0, if list { 22.0 } else { 30.0 });
                             let ir = R::new(x + (p.w - n) / 2.0, mid - n / 2.0 - if bh > 34.0 && !list { 1.0 } else { 0.0 }, n, n);
-                            match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 64) {
+                            if it.k == K::Group { crate::dock::tile(g, ir.inset(-1.0), &self.minis(it, 64), 1.0); }
+                            else { match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 64) {
                                 Some(b) => g.image(&b, ir, 1.0),
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
-                            }
+                            } }
                             if list { continue; }
                             let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
                             if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true); }
                         }
                         D::Win(i, hw) => {
-                            let it = &self.dock.items[*i];
+                            let it = self.dock.items[*i].of(*hw);
                             let on = *hw == self.fg;
                             let q = R::new(x + 1.5, y + 3.0, p.w - 3.0, bh - 6.0);
                             g.fill(q, 6.0, if self.flash.contains(hw) { rgba(0xFF9F0A, 0.45) } else if on { g.track() } else { g.card() });
@@ -796,7 +797,7 @@ impl App {
                 return;
             }
             if let (Hit::Win(w), 2, 1) = (&h, btn, self.cfg.middle) { return self.win_close(*w); }
-            return match btn { 1 => { let m = self.dock_menu(i); self.open(Kind::Menu(m), At::Mid(r.x + r.w / 2.0)) } 2 => self.dock_middle(i), _ => self.dock_click(i) };
+            return match btn { 1 => { let m = match &h { Hit::Win(w) => self.item_menu(self.dock.items[i].of(*w)), _ => self.dock_menu(i) }; self.open(Kind::Menu(m), At::Mid(r.x + r.w / 2.0)) } 2 => self.dock_middle(i), _ => self.dock_click(i) };
         }
         if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
         if btn == 1 && h == Hit::Clock { return self.open_notes(); }

@@ -9,6 +9,8 @@ pub struct Pin {
     pub args: String,
     /// 自定义图标文件（png / jpg / ico / exe），空则用应用自带图标
     pub icon: String,
+    /// Dock 上的分组编号，相同的叠成一个；空的单独显示
+    pub group: String,
 }
 
 /// 应用面板里的分组：名称、包含项以及是否折叠
@@ -121,7 +123,7 @@ macro_rules! opts {
 
 opts! {
     flag {
-        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
+        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true, badges = false,
@@ -388,9 +390,9 @@ impl Config {
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
-                    let mut p = v.splitn(4, '|').map(|s| s.to_string());
+                    let mut p = v.splitn(5, '|').map(|s| s.to_string());
                     if let (Some(name), Some(target)) = (p.next(), p.next()) {
-                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default() });
+                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default(), group: p.next().unwrap_or_default().trim().into() });
                     }
                 }
                 _ => {}
@@ -439,7 +441,8 @@ impl Config {
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
-            if !p.args.is_empty() || !p.icon.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
+            if !p.args.is_empty() || !p.icon.is_empty() || !p.group.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
+            if !p.group.is_empty() { s += &format!("|{}", f(&p.group)); }
             s.push('\n');
         }
         s
@@ -965,5 +968,21 @@ mod tests {
         assert!(legacy.bar_autohide && legacy.bar_hide_when == 1 && legacy.bar_dodge());
         let explicit = Config::parse("bar_autohide=1\nbar_hide_when=0");
         assert!(explicit.bar_autohide && explicit.bar_hide_when == 0 && !explicit.bar_dodge());
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    #[test]
+    fn pin_groups_round_trip() {
+        let old = "pin=甲|C:\\a.exe\npin=乙|C:\\b.exe|-x|C:\\i.png\n";
+        let c = Config::parse(old);
+        // 旧配置原样读写，不多出东西
+        assert!(c.pins.iter().all(|p| p.group.is_empty()) && c.text().contains(old));
+        let c = Config::parse("pin=甲|C:\\a.exe|||1\npin=乙|C:\\b.exe|-x|C:\\i.png|1\n");
+        assert_eq!(c.pins.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["1", "1"]);
+        assert!(c.pins[0].args.is_empty() && c.pins[0].icon.is_empty() && c.pins[1].icon == "C:\\i.png");
+        assert_eq!(Config::parse(&c.text()).pins, c.pins);
     }
 }

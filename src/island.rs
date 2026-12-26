@@ -499,7 +499,7 @@ impl App {
         self.island_update();
         self.draw_bar();
     }
-    fn say(&mut self, ic: u32, c: u32, t: &str, s: &str) { self.island_flash(Flash::Msg(ic, c, t.into(), s.into(), None)); }
+    pub fn say(&mut self, ic: u32, c: u32, t: &str, s: &str) { self.island_flash(Flash::Msg(ic, c, t.into(), s.into(), None)); }
     pub fn island_tick(&mut self) {
         #[cfg(feature = "shot")]
         let t = Instant::now();
@@ -677,7 +677,8 @@ impl App {
         let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return };
         if let Some(h) = self.wins.iter().find(|w| w.aumid.to_lowercase() == app || w.exe.to_lowercase().ends_with(&app)).map(|w| w.hwnd) { return self.win_show(h); }
         if app.contains('!') { return tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); }
-        if let Some(it) = self.dock.items.iter().find(|i| i.key.to_lowercase().ends_with(&app) || i.target.to_lowercase().ends_with(&app)).cloned() { self.start_app(&it); }
+        let it = crate::dock::flat(&self.dock.items).find(|i| i.key.to_lowercase().ends_with(&app) || i.target.to_lowercase().ends_with(&app)).cloned();
+        if let Some(it) = it { self.start_app(&it); }
     }
 
     /// 自检：([主活动, 小圆点…], 音乐条之外的页签, 能点的元素)

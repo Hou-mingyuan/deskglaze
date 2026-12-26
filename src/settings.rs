@@ -907,7 +907,7 @@ impl App {
             return;
         }
         if r.sec == 1 {
-            for it in self.dock.items.iter().filter(|i| i.k == crate::dock::K::App) {
+            for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
                 r.icon(&it.name, &it.key, !it.icon.is_empty(), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
             }
             r.note(t!("set.icons.note"));
@@ -996,6 +996,7 @@ impl App {
                 r.note(t!("set.dock.hide.note"));
             }
             r.flip(t!("set.previews"), "previews");
+            if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
             r.flip(t!("set.labels"), "labels");
             if !self.cfg.magnify { r.flip(t!("set.hover"), "hover_box"); }
             r.flip(t!("set.bounce"), "bounce");
