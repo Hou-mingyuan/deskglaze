@@ -316,10 +316,9 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
     let sum_max_px = ((sum_max_f * scale).round() as i32).min(max_anchor).max(1);
     let room_left = (host.slot_right - host.bar.left).clamp(1, max_anchor);
     let base = (960.0 * scale).round() as i32;
-    let min_floor = (200.0 * scale).round() as i32;
-    // 右区/中区保持稳定锚点避免托盘增减导致抖动；左区按 room_left 收敛，避免盖住左侧模块
-    let desired = max_anchor.min(sum_max_px.max(base)).min(room_left.max(min_floor)).max(1);
-    let anchor = if cur_anchor >= min_floor.min(max_anchor) && cur_anchor <= max_anchor && cur_anchor <= room_left && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
+    // 右区/中区保持稳定锚点避免托盘增减导致抖动；左区严格受 room_left 约束，避免锚点越过占位右边界压住相邻模块
+    let desired = max_anchor.min(sum_max_px.max(base)).min(room_left).max(1);
+    let anchor = if cur_anchor >= 1 && cur_anchor <= max_anchor && cur_anchor <= room_left && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
         cur_anchor
     } else {
         desired
@@ -373,11 +372,36 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         };
     }
 
-    // 把匹配子窗口矩形裁剪到 [0..anchor] x [0..bar_h]
-    let clipped: Vec<(usize, RECT)> = matched.iter().filter_map(|&(idx, r)| {
+    // 先把匹配子窗口矩形裁剪到 [0..anchor] x [0..bar_h]，再按各自插槽的 slot_max 右对齐裁剪
+    let raw_clipped: Vec<(usize, RECT)> = matched.iter().filter_map(|&(idx, r)| {
         if idx >= specs.len() { return None; }
         let c = RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(anchor), bottom: r.bottom.min(bar_h) };
         (c.right > c.left && c.bottom > c.top).then_some((idx, c))
+    }).collect();
+
+    let mut per_slot_clip_left = vec![0i32; specs.len()];
+    let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+    for (idx, item) in items.iter_mut().enumerate() {
+        let (mut l, mut r) = (i32::MAX, i32::MIN);
+        for &(i, rc) in &raw_clipped {
+            if i == idx { l = l.min(rc.left); r = r.max(rc.right); }
+        }
+        if r > l {
+            let cap_px = (specs[idx].max_w * scale).round() as i32;
+            let kept = (r - l).min(cap_px.max(1));
+            let clip_l = r - kept;
+            per_slot_clip_left[idx] = clip_l;
+            item.found = true;
+            item.capped = r - l > cap_px;
+            item.w = (kept as f32) / scale;
+            min_x = min_x.min(clip_l);
+            max_x = max_x.max(r);
+        }
+    }
+
+    let clipped: Vec<(usize, RECT)> = raw_clipped.into_iter().filter_map(|(idx, r)| {
+        let rc = RECT { left: r.left.max(per_slot_clip_left[idx]), ..r };
+        (rc.right > rc.left && rc.bottom > rc.top).then_some((idx, rc))
     }).collect();
 
     let mut overlap = false;
@@ -388,22 +412,6 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
                 items[clipped[a].0].overlap = true;
                 items[clipped[b].0].overlap = true;
             }
-        }
-    }
-
-    let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
-    for (idx, item) in items.iter_mut().enumerate() {
-        let (mut l, mut r) = (i32::MAX, i32::MIN);
-        for &(i, rc) in &clipped {
-            if i == idx { l = l.min(rc.left); r = r.max(rc.right); }
-        }
-        if r > l {
-            let cap_px = (specs[idx].max_w * scale).round() as i32;
-            item.found = true;
-            item.capped = r - l > cap_px;
-            item.w = (((r - l) as f32) / scale).min(specs[idx].max_w);
-            min_x = min_x.min(l);
-            max_x = max_x.max(r);
         }
     }
 
@@ -440,9 +448,16 @@ unsafe fn win_class(h: HWND) -> String {
 }
 
 unsafe fn win_text(h: HWND) -> String {
-    let mut b = [0u16; 256];
-    let n = GetWindowTextW(h, &mut b).max(0) as usize;
-    String::from_utf16_lossy(&b[..n])
+    let mut cap = GetWindowTextLengthW(h).max(0) as usize + 2;
+    if cap <= 2 { return String::new(); }
+    loop {
+        let mut b = vec![0u16; cap];
+        let n = GetWindowTextW(h, &mut b).max(0) as usize;
+        if n + 1 < cap || cap >= 8194 {
+            return String::from_utf16_lossy(&b[..n]);
+        }
+        cap = (cap * 2).min(8194);
+    }
 }
 
 struct ForeignCtx<'a> { skip: &'a [isize], found: bool }
@@ -525,6 +540,32 @@ unsafe fn retire_dummy(slot: &mut Option<HWND>, skip: &[isize], closing: bool) {
     }
 }
 
+unsafe fn restore_foreign_children(h: HWND, rt: &SlotRt, skip: &[isize]) {
+    let Some(ex) = crate::taskbar::explorer_tray() else { return };
+    if ex == h { return; }
+    struct CollectCtx<'a> { parent: HWND, skip: &'a [isize], out: Vec<HWND> }
+    unsafe extern "system" fn collect_cb(ch: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut CollectCtx);
+        if !ctx.skip.contains(&(ch.0 as isize)) && GetParent(ch).ok() == Some(ctx.parent) {
+            ctx.out.push(ch);
+        }
+        true.into()
+    }
+    let mut foreign = Vec::new();
+    for p in [Some(h), rt.task_list, rt.task_sw, rt.rebar, rt.tray_wnd].into_iter().flatten() {
+        let mut ctx = CollectCtx { parent: p, skip, out: Vec::new() };
+        let _ = EnumChildWindows(Some(p), Some(collect_cb), LPARAM(&mut ctx as *mut _ as isize));
+        foreign.extend(ctx.out);
+    }
+    for ch in foreign {
+        // 先确认对方消息循环未挂起，避免退出或停用时阻塞托盘线程；若因提权（UIPI）失败则保留给后续处理
+        let alive = SendMessageTimeoutW(ch, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, None).0 != 0;
+        if alive {
+            let _ = SetParent(ch, Some(ex));
+        }
+    }
+}
+
 unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     let mut rt = SLOT_RT.with(|c| *c.borrow());
     let skip = [
@@ -538,6 +579,7 @@ unsafe fn clear_slots_rt(h: HWND, closing: bool) {
         rt.timer_on = false;
         rt.fast_timer = false;
     }
+    restore_foreign_children(h, &rt, &skip);
     retire_dummy(&mut rt.task_list, &skip, closing);
     retire_dummy(&mut rt.task_sw, &skip, closing);
     retire_dummy(&mut rt.rebar, &skip, closing);
@@ -1963,6 +2005,19 @@ mod tests {
         // 200% DPI / 窄顶栏下 anchor == bar_w - 1，保证 h_left + h_w <= bar.right
         let narrow = plan_slots(&[spec("a", 1000.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 800, bottom: 30 }, slot_right: 800, scale: 1.0, visible: true }, 0, &[], false);
         assert!(narrow.h_w <= 800 && narrow.h_left + narrow.h_w <= 800);
+        // 极窄左侧插槽（< 200px）也不得因 min_floor 越出占位右边界
+        let tiny_left = plan_slots(&specs, SlotHost { slot_right: 108, ..host }, 0, &[(0, RECT { left: 100, top: 0, right: 200, bottom: 30 })], false);
+        assert_eq!(tiny_left.anchor, 108);
+        // 多插槽并存时，即使总跨度未超 sum(slot_max)，也要按各自的 slot_max 单独裁剪
+        let per_cap = plan_slots(
+            &[spec("a", 40.0), spec("b", 600.0)],
+            SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true },
+            960,
+            &[(0, RECT { left: 500, top: 0, right: 800, bottom: 30 }), (1, RECT { left: 800, top: 0, right: 900, bottom: 30 })],
+            false,
+        );
+        assert_eq!((per_cap.state.items[0].w, per_cap.state.items[0].capped, per_cap.state.items[1].w, per_cap.state.total_w), (40.0, true, 100.0, 140.0));
+        assert_eq!(per_cap.rgn_rects, vec![RECT { left: 760, top: 0, right: 800, bottom: 30 }, RECT { left: 800, top: 0, right: 900, bottom: 30 }]);
         // 超出 slot_max 时裁剪矩形同步收窄，不溢出覆盖其他顶栏模块
         let capped = plan_slots(&[spec("a", 200.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true }, 960, &[(0, RECT { left: 300, top: 0, right: 900, bottom: 30 })], false);
         assert_eq!((capped.state.total_w, capped.state.items[0].capped, capped.rgn_rects), (200.0, true, vec![RECT { left: 700, top: 0, right: 900, bottom: 30 }]));

@@ -458,7 +458,7 @@ impl Plugin {
     /// 有没有自己的程序：定时运行的脚本，或者 JS
     pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
-    pub fn music(&self) -> bool { self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
+    pub fn music(&self) -> bool { !self.is_slot() && !self.slot_bad && (self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m))) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     /// 这个程序太旧，满足不了它
@@ -1509,9 +1509,16 @@ mod tests {
         assert!(bad.slot_spec().is_none() && !bad.err.is_empty());
         let unknown = Plugin::parse_in("zh", "u", "C:\\p".into(), "slot=bogus\nplace=dock\nrun=cmd.exe".into(), &[]);
         assert!(!unknown.is_slot() && !unknown.err.is_empty() && !unknown.runnable(true, true, true));
-        let docked = Plugin::parse_in("zh", "d", "C:\\p".into(), "slot=tray_child\nslot_class=D\nplace=dock\nrun=cmd.exe\nevery=10".into(), &[]);
-        assert!(docked.place == Place::Bar && docked.slot_run() && docked.every == 0 && docked.err.is_empty());
+        let docked = Plugin::parse_in("zh", "d", "C:\\p".into(), "slot=tray_child\nslot_class=D\nplace=dock\nrun=cmd.exe\nevery=10\ncover=1".into(), &[]);
+        assert!(docked.place == Place::Bar && docked.slot_run() && docked.every == 0 && docked.err.is_empty() && !docked.music());
         assert!(docked.runnable(true, true, true) && !docked.runnable(false, true, true) && !docked.runnable(true, false, true));
+        let mut mh = Host::default();
+        mh.list = vec![docked.clone()];
+        mh.sync(&["d".into()], false);
+        assert!(!mh.media_needs().0);
+        mh.list[0].next = None;
+        mh.media_changed();
+        assert!(mh.list[0].next.is_none());
         let mut h = Host::default();
         h.list = vec![p, bad, Plugin::parse_in("zh", "c", "C:\\p".into(), "slot=tray_child\nslot_class=BarMonitor\nslot_max=10".into(), &[])];
         h.sync(&["a".into(), "b".into(), "c".into()], false);
