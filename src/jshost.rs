@@ -330,6 +330,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q = s.clone();
     o.set("open", Function::new(c.clone(), move |t: String, a: String| q.borrow_mut().say("open", &format!(",\"target\":{},\"args\":{}", quote(&cut(&t, 2000)), quote(&cut(&a, 2000)))))?)?;
     let q = s.clone();
+    o.set("set", Function::new(c.clone(), move |k: String, v: String| q.borrow_mut().say("set", &format!(",\"k\":{},\"v\":{}", quote(&cut(&k, 64)), quote(&cut(&v, 300)))))?)?;
+    let q = s.clone();
     o.set("log", Function::new(c.clone(), move |l: String, t: String| q.borrow_mut().say("log", &format!(",\"level\":{},\"text\":{}", quote(&l), quote(&cut(&t, 500)))))?)?;
     let q = s.clone();
     o.set("found", Function::new(c.clone(), move |c: Ctx<'js>, n: u32, v: String| -> rquickjs::Result<()> {
@@ -406,6 +408,7 @@ const desk = {
   layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
+  set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
     if (!on.has(name)) on.set(name, []);
@@ -634,12 +637,12 @@ mod tests {
     #[test]
     fn output() {
         let mut t = T::new("output");
-        let o = t.load("a", "let n = 0; const draw = () => { desk.bar({ text: 'x' }); desk.bar({ text: `${n} \"项\"` }); desk.panel([{ tag: 'row', text: desk.settings.a + desk.dark }]); };\ndraw(); desk.on('act', e => { n++; draw(); if (e.act === 'n') { desk.notify({ title: e.text, icon: 'E916' }); desk.open(':settings'); } });\ndesk.on('set', () => desk.sub(desk.settings.a));", "");
+        let o = t.load("a", "let n = 0; const draw = () => { desk.bar({ text: 'x' }); desk.bar({ text: `${n} \"项\"` }); desk.panel([{ tag: 'row', text: desk.settings.a + desk.dark }]); };\ndraw(); desk.on('act', e => { n++; draw(); if (e.act === 'n') { desk.notify({ title: e.text, icon: 'E916' }); desk.open(':settings'); desk.set('a', '2'); desk.set('b', true); } });\ndesk.on('set', () => desk.sub(desk.settings.a));", "");
         assert_eq!(o, r#"{"t":"out","id":"a","bar":{"text":"0 \"项\""},"ui":[{"tag":"row","text":"1true"}]}"#);
         // 没变的不再发；一轮只有一条
         assert_eq!(t.act("a", "x"), r#"{"t":"out","id":"a","bar":{"text":"1 \"项\""}}"#);
         let o = t.act("a", "n");
-        assert!(o.contains(r#"{"t":"notify","id":"a","title":"字","sub":"","icon":"E916"}"#) && o.contains(r#"{"t":"open","id":"a","target":":settings","args":""}"#), "{o}");
+        assert!(o.contains(r#"{"t":"notify","id":"a","title":"字","sub":"","icon":"E916"}"#) && o.contains(r#"{"t":"open","id":"a","target":":settings","args":""}"#) && o.contains(r#"{"t":"set","id":"a","k":"a","v":"2"}"#) && o.contains(r#"{"t":"set","id":"a","k":"b","v":"1"}"#), "{o}");
         // 设置在事件之前就是新的
         assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"9"}}"#), r#"{"t":"out","id":"a","sub":"9"}"#);
         // 坏的消息、不存在的插件不影响什么；卸载后没有反应

@@ -24,7 +24,7 @@ const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(键, 值) */ Set(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// (第几个子进程, 消息)：旧进程迟到的消息不算
@@ -136,6 +136,7 @@ pub fn parse(s: &str) -> Option<Msg> {
         })),
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
+        "set" => { let k = short("k", 64); if k.is_empty() { return None; } What::Set(k, short("v", 300)) }
         "log" => What::Log(short("level", 8), short("text", 500)),
         "layer" => What::Layer(layer(&o)),
         "error" => What::Err(short("text", 500)),
@@ -170,6 +171,11 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Layer(o) if x.0 == gen && x.1.id == id && o.name == n.name => Some(o), _ => None });
             if old.is_some_and(|o| o.join(&mut n)) { return false; }
             What::Layer(n)
+        }
+        What::Set(k, val) => {
+            let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Set(ok, ov) if x.0 == gen && x.1.id == id && *ok == k => Some(ov), _ => None });
+            if let Some(ov) = old { *ov = val; return false; }
+            What::Set(k, val)
         }
         w => w,
     };
@@ -322,6 +328,10 @@ mod tests {
         assert!(push(&mut v, 1, m(r#"{"t":"out","id":"a","bar":{"text":"1"},"sub":"x"}"#)));
         assert!(!push(&mut v, 1, m(r#"{"t":"out","id":"a","bar":{"text":"2"}}"#)) && !push(&mut v, 1, m(r#"{"t":"out","id":"b"}"#)));
         assert!(v.len() == 1 && matches!(&v[0].1.what, What::Out(o) if o.bar.as_ref().unwrap().text == "2" && o.sub.as_deref() == Some("x")));
+        assert!(!push(&mut v, 1, m(r#"{"t":"set","id":"a","k":"pin","v":"bar"}"#)));
+        assert!(!push(&mut v, 1, m(r#"{"t":"set","id":"a","k":"pin","v":"floor"}"#)));
+        assert!(v.len() == 2 && matches!(&v[1].1.what, What::Set(k, val) if k == "pin" && val == "floor"));
+        assert!(parse(r#"{"t":"set","id":"a","k":"","v":"1"}"#).is_none());
         for _ in 0..QUEUE * 2 { push(&mut v, 1, m(r#"{"t":"log","id":"a","text":"x"}"#)); }
         assert_eq!(v.len(), QUEUE);
         // 再满也收得到退出

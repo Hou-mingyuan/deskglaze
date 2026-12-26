@@ -86,6 +86,27 @@ pub struct SlotSpec {
 pub enum Ctl { Switch, Slider { lo: f32, hi: f32, step: f32, unit: String }, Choice(Vec<(String, String)>), Color, Text }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String }
+impl Field {
+    /// 按控件类型校验并规范化设置值
+    pub fn check(&self, v: &str) -> Option<String> {
+        Some(match &self.ctl {
+            Ctl::Switch => match v.trim() { "1" | "true" => "1", "0" | "false" => "0", _ => return None }.into(),
+            Ctl::Slider { lo, hi, step, .. } => {
+                let n = v.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
+                let s = (lo + ((n.clamp(*lo, *hi) - lo) / step).round() * step).clamp(*lo, *hi);
+                format!("{}", (s * 100.0).round() / 100.0 + 0.0)
+            }
+            Ctl::Choice(c) => c.iter().find(|x| x.1 == v).map(|x| x.1.clone())?,
+            Ctl::Color => {
+                let s = v.trim();
+                if s.is_empty() { String::new() }
+                else if s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()) { format!("#{}", s[1..].to_ascii_uppercase()) }
+                else { return None }
+            }
+            Ctl::Text => v.chars().filter(|c| !c.is_control()).take(300).collect(),
+        })
+    }
+}
 
 /// switch 1 ／ slider 最小 最大 步长 默认 单位 ／ choice 名称:值; 名称:值（首个为默认）／ color #0A84FF ／ text 默认内容
 fn field(s: &str) -> Option<Field> {
@@ -336,6 +357,14 @@ impl Plugin {
         for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 32 { p.fields.extend(field(v)); } }
         // set.en 按键名替换同一项，没写的保持原样
         for (_, v) in lines().filter(|l| l.0.strip_prefix("set.") == Some(code)) { if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } } }
+        // def=键:默认值，允许 choice 按强弱自然排序而不必把默认项放第一个；旧版主程序会自动忽略
+        for (_, v) in lines().filter(|l| l.0 == "def") {
+            if let Some((k, val)) = v.split_once(':') {
+                if let Some(f) = p.fields.iter_mut().find(|f| f.key == k.trim()) {
+                    if let Some(canon) = f.check(val.trim()) { f.def = canon; }
+                }
+            }
+        }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
         let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
@@ -465,6 +494,10 @@ impl Plugin {
     pub fn music(&self) -> bool { !self.is_slot() && !self.slot_bad && (self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m))) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
+    /// 校验脚本回写的设置项：只认 plugin.ini 中声明过的字段，并按控件类型规范化
+    pub fn check_set(&self, k: &str, v: &str) -> Option<String> {
+        self.fields.iter().find(|f| f.key == k)?.check(v)
+    }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
     pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
@@ -861,7 +894,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1168,6 +1201,10 @@ impl Host {
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
+                What::Set(k, v) => if let Some(v) = p.check_set(&k, &v) {
+                    if let Some(old) = self.sets_out.iter_mut().find(|x| x.0 == p.id && x.1 == k) { old.2 = v; }
+                    else if self.sets_out.len() < 32 { self.sets_out.push((p.id.clone(), k, v)); }
+                }
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
@@ -1532,5 +1569,29 @@ mod tests {
         assert_eq!((slots[0].id.as_str(), slots[0].class.as_str(), slots[0].title.as_str(), slots[0].classic), ("a", "FooMonitor", "Foo", Some(false)));
         assert_eq!((slots[1].id.as_str(), slots[1].max_w, slots[1].classic), ("c", 40.0, None));
         assert!(h.wait(true, true, [true; 3]).is_none());
+    }
+    #[test]
+    fn check_set_validates_fields() {
+        let s = "name=测\nset=sw | 开关 | switch 1\nset=num | 数 | slider 1 5 0.5 2\nset=ch | 选 | choice 自由:free; 顶栏:bar\nset=col | 色 | color #0A84FF\nset=txt | 文 | text\n";
+        let p = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        assert_eq!(p.check_set("sw", "1").as_deref(), Some("1"));
+        assert_eq!(p.check_set("sw", "false").as_deref(), Some("0"));
+        assert_eq!(p.check_set("sw", "yes"), None);
+        assert_eq!(p.check_set("num", "3.4").as_deref(), Some("3.5"));
+        assert_eq!(p.check_set("num", "99").as_deref(), Some("5"));
+        assert_eq!(p.check_set("num", "NaN"), None);
+        assert_eq!(p.check_set("ch", "bar").as_deref(), Some("bar"));
+        assert_eq!(p.check_set("ch", "other"), None);
+        assert_eq!(p.check_set("col", "#0a84ff").as_deref(), Some("#0A84FF"));
+        assert_eq!(p.check_set("col", "").as_deref(), Some(""));
+        assert_eq!(p.check_set("col", "red"), None);
+        assert_eq!(p.check_set("txt", "a\nb\tc").as_deref(), Some("abc"));
+        assert_eq!(p.check_set(":isle", "0"), None);
+        assert_eq!(p.check_set("unknown", "1"), None);
+        // def= 可在自然排序下指定非首项默认，且非法值会被忽略
+        let s2 = "name=测\nset=p | 手感 | choice Q弹:bouncy; 标准:normal; 柔和:soft; 基础:off\nset.en=p | Feel | choice Bouncy:bouncy; Std:normal; Soft:soft; Basic:off\ndef=p:soft\ndef=p:invalid\n";
+        let zh = Plugin::parse_in("zh", "a", PathBuf::new(), s2.into(), &[]);
+        let en = Plugin::parse_in("en", "a", PathBuf::new(), s2.into(), &[]);
+        assert_eq!((zh.fields[0].def.as_str(), en.fields[0].def.as_str()), ("soft", "soft"));
     }
 }
