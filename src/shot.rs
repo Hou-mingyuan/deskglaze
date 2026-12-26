@@ -765,6 +765,39 @@ pub fn run() {
                 say(format!("托盘菜单跳过动画={on}；之后的普通窗口跳过={off}；测试窗口像菜单={}", fx::menuish(h)));
                 let _ = DestroyWindow(h);
             },
+            // 拖着文件停在图标上：最小化的两个窗口应先后还原；中途离开就不动。会切换前台窗口，要在隐藏桌面上运行
+            "spring" => unsafe {
+                let mk = || CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let v = [mk(), mk()];
+                for h in v { let _ = ShowWindow(h, SW_SHOWMINNOACTIVE); }
+                let icons = || v.map(|h| IsIconic(h).as_bool());
+                let mut p = None;
+                with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::App) {
+                    a.dock.items[i].wins = v.iter().map(|h| h.0 as isize).collect();
+                    p = Some((a.dock.surf.hwnd.0 as isize, (a.dock.center(i) * a.scale) as i32, ((a.dock.surf.h as f32 / a.scale - 24.0) * a.scale) as i32));
+                });
+                let Some((h, x, y)) = p else { say("Dock 上没有应用".into()); continue };
+                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y)); pump(50); };
+                hold(250); emit(Ev::Out(h)); pump(700);
+                let left = icons();
+                hold(350); let early = icons();
+                hold(400); let one = icons();
+                hold(1200); let two = icons();
+                emit(Ev::Out(h));
+                say(format!("拖着悬停，最小化状态: 提前离开 {left:?} 不到时间 {early:?} 停够 {one:?} 接着停 {two:?}"));
+                for h in v { let _ = DestroyWindow(h); }
+            },
+            // 开始菜单压住时，鼠标在 Dock 上也要收起；关掉后回来
+            "duck" => {
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 1; a.dock.mouse = Some((a.dock.center(0), a.dock.top())); a.dock.dirty = true; });
+                let mut s = vec![];
+                for on in [false, true, false] {
+                    with(|a| { a.dock.duck = on; a.dock.dirty = true; });
+                    pump(900);
+                    with(|a| s.push((on, a.dock.hidden())));
+                }
+                say(format!("开始菜单压住 / Dock 收起: {s:?}"));
+            }
             // 完全透明、不接收鼠标的窗口放到不同位置，检查 Dock 是否判定被挡
             "cover" => unsafe {
                 let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();

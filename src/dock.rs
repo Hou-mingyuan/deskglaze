@@ -216,6 +216,8 @@ pub struct Dock {
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
+    /// 开始菜单压在上面，先收起
+    pub duck: bool,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -253,15 +255,17 @@ impl Spot {
 
 impl Dock {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Dock> {
-        let surf = Surface::new(g, SURF_CLASS, false, scale)?;
+        let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
+        crate::drop::watch(surf.hwnd, true);
+        crate::drop::watch(sensor.hwnd, false);
         unsafe {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
         Ok(Dock {
             order: vec![],
-            surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -278,7 +282,7 @@ impl Dock {
         self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.drag.is_none() { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none()) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
@@ -1102,6 +1106,44 @@ impl App {
         let q = Dock::out(self.dock.pos, self.dock.dim().1, r);
         let y = if self.dock.hide > 0.5 && self.dock.pos == 0 { self.screen.bottom as f32 } else { self.dock.surf.y as f32 + (q.y + q.h / 2.0) * s };
         crate::fx::Spot { x: self.dock.surf.x as f32 + (q.x + q.w / 2.0) * s, y, w: r.w * s * 0.8 }
+    }
+
+    /// 从别处拖着东西经过 Dock 或顶栏
+    pub fn drag_over(&mut self, h: isize, x: i32, y: i32) {
+        let mut on = None;
+        if h == self.dock.surf.hwnd.0 as isize {
+            let p = self.dock.pt(x, y);
+            if self.dock.mouse != Some(p) { self.dock.mouse = Some(p); self.dock.dirty = true; }
+            on = self.dock.at(p.0, p.1).map(|i| &self.dock.items[i]).filter(|i| i.k == K::App).map(|i| (i.key.clone(), i.wins.clone()));
+        } else if h == self.bar.surf.hwnd.0 as isize {
+            // 自动隐藏的顶栏，拖着东西经过时也不收
+            if !self.bar.mouse { self.bar.mouse = true; self.bar.dirty = true; }
+            let hit = self.bar_hit(x, y).filter(|h| matches!(h, Hit::Task(_) | Hit::Win(_)));
+            on = match &hit {
+                Some(Hit::Win(w)) => Some((format!("#{w}"), vec![*w])),
+                Some(t) => self.bar_item(t).map(|i| &self.dock.items[i]).map(|i| (i.key.clone(), i.wins.clone())),
+                None => None,
+            };
+            if hit != self.bar.hover { self.bar.hover = hit; self.draw_bar(); }
+        } else { self.on_move(h, x, y); }
+        let on = on.filter(|o| !o.1.is_empty());
+        if self.spring.as_ref().map(|s| &s.id) == on.as_ref().map(|o| &o.0) { return; }
+        match on {
+            Some((id, wins)) => { self.close_pop(); self.spring = Some(crate::drop::Spring::new(id, &wins, &self.mru, self.fg)); self.timer(T_SPRING, crate::drop::FIRST); }
+            None => { self.spring = None; self.untimer(T_SPRING); }
+        }
+    }
+    pub fn drag_out(&mut self, h: isize) {
+        self.spring = None;
+        self.untimer(T_SPRING);
+        self.on_leave(h);
+    }
+    /// 停够了：把窗口切到前面。不能走 step_out，它按的 Esc 会取消拖放
+    pub fn spring_go(&mut self) {
+        self.untimer(T_SPRING);
+        let Some((h, more)) = self.spring.as_mut().and_then(|s| s.next()) else { return };
+        if h != self.fg || unsafe { IsIconic(tasks::hw(h)) }.as_bool() { self.win_show(h); }
+        if more { self.timer(T_SPRING, crate::drop::NEXT); }
     }
 
     pub fn dock_drop(&mut self, files: Vec<String>, x: i32, y: i32) {
