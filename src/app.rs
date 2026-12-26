@@ -60,6 +60,8 @@ pub const T_GLANCE: usize = 34;
 pub const T_MERGE: usize = 35;
 /// 鼠标离开了自动隐藏的 Dock，看它回不回来
 pub const T_STAY: usize = 41;
+/// 托盘/任务栏闪烁代记去抖：短暂等待真实系统通知或应用自绘弹窗落定
+pub const T_ALERT: usize = 36;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
@@ -347,6 +349,10 @@ pub struct App {
     pub tray_menu: Option<crate::popup::TrayMenu>,
     /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
     pub pending_launch: Option<(String, isize, Instant)>,
+    /// 最近刚通过点击通知打开的程序：(exe 小写, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
+    pub note_opened: Vec<(String, Instant)>,
+    /// 待落定的闪烁代记：(exe, 首次触发时刻)
+    pub pending_alerts: Vec<(String, Instant)>,
     /// 正在按住或拖动的托盘图标
     pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
@@ -518,7 +524,7 @@ impl App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
@@ -958,7 +964,17 @@ impl App {
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
-        if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) { notify::seen(&w.exe); }
+        if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) {
+            let exe = w.exe.clone();
+            self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
+            notify::seen(&exe);
+        }
+        // 正在显示的代记横幅若随后被应用自己的贴边弹窗顶替，立即收掉避免双弹窗
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && self.has_own_popup(&n.aumid)) {
+            self.toast = None;
+            self.untimer(T_TOAST);
+            self.next_toast();
+        }
         self.flash.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
         self.check_icons();
@@ -1388,6 +1404,7 @@ impl App {
                 self.timer(T_PEEK, 300 + 43_000 / fx::SPEED.load(SeqCst).clamp(50, 200));
             },
             Ev::Timer(T_MERGE) => { self.untimer(T_MERGE); self.each(|a| a.merge_due()); }
+            Ev::Timer(T_ALERT) => self.flush_alerts(),
             Ev::Timer(T_GLANCE) => { self.untimer(T_GLANCE); self.on_pop(|a| a.glance_show()); }
             Ev::Timer(T_PEEK) => { self.untimer(T_PEEK); self.each(|a| if std::mem::take(&mut a.dock.peek) { a.dock.dirty = true; }); }
             Ev::Born(h) => { self.refresh(); let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Open(h, s)); }
@@ -1400,11 +1417,17 @@ impl App {
                 // 6 是标题或图标变了
                 if c & 0xFF == 6 && !self.redo_icon.contains(&h) && self.wins.iter().any(|w| w.hwnd == h) { self.redo_icon.push(h); }
                 match c & 0xFF {
-                    6 if c & 0x8000 != 0 => if h != self.fg && self.flash.insert(h) {
-                        // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
-                        let exe = self.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).unwrap_or_default();
-                        if tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) { self.alert(&exe); }
-                    },
+                    6 if c & 0x8000 != 0 => {
+                        let live_fg = if cfg!(feature = "shot") { self.fg } else { unsafe { GetForegroundWindow() }.0 as isize };
+                        if h != self.fg && h != live_fg && self.flash.insert(h) {
+                            // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
+                            let exe = self.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).unwrap_or_default();
+                            if tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) {
+                                notify::poll();
+                                self.alert(&exe);
+                            }
+                        }
+                    }
                     4 => { self.flash.remove(&h); }
                     _ => {}
                 }
@@ -1554,10 +1577,12 @@ impl App {
                 if let (Some(a), Some(b)) = (old, self.st.battery) { if a.1 != b.1 { self.island_flash(crate::island::Flash::Power(b.0, b.1)); } }
             }
             Ev::Toast(h) => {
-                notify::send(notify::Cmd::Sync);
                 if self.cfg.own_toasts && notify::allowed() {
+                    notify::send(notify::Cmd::Quiet);
                     // 系统横幅已按应用关掉（见 notify::banners）。头一回发通知的应用还没来得及关，这里把它的横幅移出屏幕，尽力而为
                     unsafe { let _ = SetWindowPos(tasks::hw(h), None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS); }
+                } else {
+                    notify::send(notify::Cmd::Sync);
                 }
             }
             Ev::Open(k) => self.open_by_code(k),
@@ -1751,6 +1776,7 @@ impl App {
             }
             NOTE_NOTIF => {
                 self.wraps.borrow_mut().clear();
+                self.dedup_local_notes();
                 self.next_toast();
                 self.dirty_docks();
                 self.draw_bars();
@@ -1860,7 +1886,11 @@ impl App {
         if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h))).is_err() { tasks::close(h); }
     }
     pub fn win_show(&mut self, h: isize) {
-        if !unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.genie_ok() || fx::send(fx::Cmd::Restore(h, self.spot_here(h))).is_err() { tasks::activate(h); }
+        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.genie_ok() {
+            unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+            if fx::send(fx::Cmd::Restore(h, self.spot_here(h))).is_ok() { return; }
+        }
+        tasks::activate(h);
     }
 
     pub fn is_sub(&self, h: isize) -> bool { self.sub.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }

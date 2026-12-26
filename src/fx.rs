@@ -2051,6 +2051,10 @@ impl Fx {
             if t.elapsed() > Duration::from_millis(500) { return skip(c, "500 毫秒内窗口没有露面"); }
             std::thread::sleep(Duration::from_millis(3));
         }
+        // ShowWindowAsync 刚完成还原时再补一次前台确认，避免还原后停在别的窗口后面
+        if !open && !cfg!(feature = "shot") && unsafe { GetForegroundWindow() } != h {
+            tasks::activate(h.0 as isize);
+        }
         let g = self.gpu.as_ref().unwrap();
         let mut cap = Cap::new(g, h)?;
         cap.fresh = 6;
