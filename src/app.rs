@@ -1299,7 +1299,12 @@ impl App {
                 if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
             }
             Ev::Dirty => self.dirty(),
-            Ev::Press(h) => if self.genie_ok() && !self.no_fx.contains(&h) { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Press(h, s)); },
+            Ev::Press(h) => {
+                if self.genie_ok() && !self.no_fx.contains(&h) && fx::allow_press(h, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }) {
+                    let s = self.spot_out(h);
+                    let _ = fx::send(fx::Cmd::Press(h, s));
+                }
+            }
             Ev::Shrunk(h) => if self.genie_ok() { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Shrink(h, s)); } else { fx::leave(h); },
             Ev::Peek(h) => if self.cfg.autohide {
                 self.each(|a| if a.dock.items.iter().any(|i| i.wins.contains(&h)) { a.dock.peek = true; a.dock.dirty = true; });
@@ -1728,7 +1733,7 @@ impl App {
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.any_full() && !sys::saver()
     }
-    fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
+    pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         // 未走神奇动画时，最小化前同步留一帧最新预览，避免异步抓帧与最小化竞态
