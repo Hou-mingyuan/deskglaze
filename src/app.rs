@@ -326,6 +326,7 @@ pub struct App {
     pub full: bool,
     pub full_win: isize,
     pending: bool,
+    pub cfg_unsaved: bool,
     look: (isize, usize, String),
     pub closed_at: Option<(u32, Instant)>,
     /// 当前面板是从 Dock 哪一项打开的；这次按下时收起了哪一项的面板
@@ -501,7 +502,7 @@ impl App {
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
-            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
+            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
@@ -773,7 +774,7 @@ impl App {
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie, n.wobble);
-        n.save();
+        self.cfg_unsaved = !n.save();
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
         if n.desk_here != old.desk_here { self.wins = self.scan(); }
@@ -1509,6 +1510,9 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.layer_mouse(h, "cancel", 0) { return; }
+                if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
+                    return self.finish_prefs();
+                }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
                 else if self.is_pop(h) && self.apps_drag_cancel(false) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
@@ -1553,6 +1557,7 @@ impl App {
         let lens = crate::lens::on();
         let stale = self.stale(&all);
         if k != self.scale {
+            self.finish_prefs();
             self.scale = k;
             self.prefs = None;
             if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
@@ -1697,36 +1702,18 @@ impl App {
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
-                if self.plugins.drain(self.ctl) {
-                    let sets_out = std::mem::take(&mut self.plugins.sets_out);
-                    if !sets_out.is_empty() {
-                        let editing = self.prefs_mut().and_then(|p| {
-                            let id = p.page.as_ref().filter(|id| id.as_str() != crate::store::PAGE)?;
-                            let k = p.focus.as_deref().filter(|k| !k.starts_with(':')).or(match &p.drag {
-                                Some((_, popup::Act::PlugSlide(k))) => Some(k.as_str()),
-                                _ => None,
-                            })?;
-                            Some((id.clone(), k.to_string()))
-                        });
-                        let mid_plug_edit = editing.is_some();
-                        let mut dirty = false;
-                        for (id, k, v) in sets_out {
-                            if editing.as_ref().is_some_and(|(eid, ek)| *eid == id && *ek == k) { continue; }
-                            let cur = self.cfg.val(&id, &k).or_else(|| {
-                                self.plugins.list.iter().find(|p| p.id == id)
-                                    .and_then(|p| p.fields.iter().find(|f| f.key == k))
-                                    .map(|f| f.def.as_str())
-                            });
-                            if cur != Some(v.as_str()) {
-                                self.cfg.put(&id, &k, v);
-                                dirty = true;
-                            }
-                        }
-                        if dirty && !mid_plug_edit {
-                            self.cfg.save();
-                            self.plugins.set(&self.cfg.sets);
-                        }
-                    }
+                let changed = self.plugins.drain(self.ctl);
+                let had_sets = !self.plugins.sets_out.is_empty();
+                let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
+                if dirty {
+                    // 布局、主题等清单属性变了才需要完整应用，普通字段只通知脚本并保存。
+                    if self.plugins.set(&self.cfg.sets) { self.apply(&self.cfg.clone()); }
+                    else { self.cfg_unsaved = !self.cfg.save(); }
+                } else if had_sets && self.cfg_unsaved {
+                    // 上次落盘失败时保留保存义务，同值重试或存储恢复后可补写磁盘。
+                    self.cfg_unsaved = !self.cfg.save();
+                }
+                if changed || dirty {
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });
                     self.draw_bars();
                     self.island_update();

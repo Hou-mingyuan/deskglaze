@@ -154,8 +154,10 @@ pub fn valid_thumb_size(cx: i32, cy: i32, iconic: bool) -> bool {
 }
 
 /// 设置窗口只认在当前页按下的左键，切页或失焦后松手不算点击。
-fn accept_up(kind: &Kind, b: u8, pressed: &mut bool) -> bool {
-    !matches!(kind, Kind::Settings) || b != 0 || std::mem::take(pressed)
+fn accept_up(kind: &Kind, b: u8, pressed: &mut bool, dragging: bool) -> bool {
+    if !matches!(kind, Kind::Settings) { return true; }
+    if b != 0 { return !dragging; }
+    std::mem::take(pressed)
 }
 
 pub struct Popup {
@@ -203,6 +205,8 @@ pub struct Popup {
     pub shop: String,
     pub plug: String,
     pub focus: Option<String>,
+    /// 插件文本框的草稿。别的插件保存时不能一起写出去。
+    pub draft: Option<String>,
     pub min: bool,
     pub zoom: bool,
     pub grab: (i32, i32),
@@ -222,8 +226,12 @@ impl Drop for Popup {
     }
 }
 impl Popup {
+    pub fn editing_set(&self, id: &str, key: &str) -> bool {
+        self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
+            || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
+    }
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     /// 打开、关闭动画还没走完（含级联子菜单）
     pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
@@ -1475,7 +1483,7 @@ impl App {
         if self.is_isle(h) { return self.island_up(b, x, y); }
         let toast = self.is_toast(h);
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
-        if !accept_up(&p.kind, b, &mut p.prefs_pressed) { return; }
+        if !accept_up(&p.kind, b, &mut p.prefs_pressed, p.drag.is_some()) { return; }
         p.mouse = p.surf.to_logical(x, y);
         (p.glance, p.glancing) = (None, 0);
         if let Some(q) = p.pull.take() {
@@ -1494,7 +1502,8 @@ impl App {
             unsafe { let _ = ReleaseCapture(); }
             if let Act::ModGrip(m) = a { return self.mod_drop(m, x, y); }
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
-            if matches!(a, Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
+            if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
+            if matches!(a, Act::Slide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
             if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
             // 松手才告诉插件，拖的时候只在这边跟手
             if let Act::CtlSlide(id) = &a {
@@ -2601,12 +2610,27 @@ mod tests {
     #[test]
     fn prefs_up_needs_a_matching_press() {
         let mut pressed = false; // 切页或失焦已取消按压
-        assert!(!accept_up(&Kind::Settings, 0, &mut pressed));
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed, false));
         pressed = true;
-        assert!(accept_up(&Kind::Settings, 1, &mut pressed));
-        assert!(accept_up(&Kind::Settings, 0, &mut pressed));
-        assert!(!accept_up(&Kind::Settings, 0, &mut pressed));
-        assert!(accept_up(&Kind::Apps, 0, &mut pressed));
+        assert!(accept_up(&Kind::Settings, 1, &mut pressed, false));
+        assert!(!accept_up(&Kind::Settings, 1, &mut pressed, true));
+        assert!(accept_up(&Kind::Settings, 0, &mut pressed, true));
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed, false));
+        assert!(accept_up(&Kind::Apps, 0, &mut pressed, false));
+    }
+    #[test]
+    fn prefs_writeback_while_dragging_with_text_focus() {
+        let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        p.page = Some("a".into());
+        p.focus = Some("text".into());
+        assert!(!p.editing_set("a", "text"));
+        p.draft = Some("draft".into());
+        p.drag = Some((R::default(), Act::PlugSlide("n".into())));
+        assert!(p.editing_set("a", "text") && p.editing_set("a", "n"));
+        assert!(!p.editing_set("b", "text") && !p.editing_set("b", "n") && !p.editing_set("a", "other"));
+        p.draft = None;
+        p.drag = None;
+        assert!(!p.editing_set("a", "text") && !p.editing_set("a", "n"));
     }
     #[test]
     fn calendar() {

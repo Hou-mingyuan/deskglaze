@@ -448,12 +448,15 @@ impl Config {
         s
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> bool {
         // 先写临时文件再替换，断电也不会丢配置
         let (tmp, dst) = (dir().join("config.tmp"), dir().join("config.ini"));
         // 运行途中目录被删掉了：重建再写
-        if std::fs::write(&tmp, self.text()).is_err() { let _ = std::fs::create_dir_all(dir()); if std::fs::write(&tmp, self.text()).is_err() { return; } }
-        let _ = std::fs::rename(tmp, dst);
+        if std::fs::write(&tmp, self.text()).is_err() {
+            let _ = std::fs::create_dir_all(dir());
+            if std::fs::write(&tmp, self.text()).is_err() { return false; }
+        }
+        std::fs::rename(tmp, dst).is_ok()
     }
 
     pub fn val(&self, id: &str, k: &str) -> Option<&str> { self.sets.iter().find(|s| s.0 == id && s.1 == k).map(|s| s.2.as_str()) }

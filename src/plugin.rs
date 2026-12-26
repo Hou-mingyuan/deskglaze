@@ -66,7 +66,18 @@ fn show(e: &El, icon: u32, mut f: impl FnMut(&str) -> String) -> Option<Show> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ctl { Switch, Slider { lo: f32, hi: f32, step: f32, unit: String }, Choice(Vec<(String, String)>), Color, Text }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String }
+pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, writable: bool }
+/// 用更宽的中间值，避免有限的上下界相减或乘 100 后溢出。细步长不能舍入到分位。
+pub fn snap(lo: f32, hi: f32, step: f32, value: f64) -> f32 {
+    let (a, b, d) = (lo as f64, hi as f64, step as f64);
+    let steps = (value.clamp(a, b) - a) / d;
+    // 常规范围保持原有 f32 的半步取整语义（例如 0.25 / 0.1）。
+    let ticks = if steps < 8_388_608.0 { (steps as f32).round() as f64 } else { steps.round() };
+    let n = (a + ticks * d).clamp(a, b);
+    let cents = |x: f32| (x * 100.0).round() / 100.0 == x;
+    let n = if cents(lo) && cents(step) { (n * 100.0).round() / 100.0 } else { n };
+    (n as f32).clamp(lo, hi) + 0.0
+}
 impl Field {
     /// 按控件类型校验并规范化设置值
     pub fn check(&self, v: &str) -> Option<String> {
@@ -74,8 +85,7 @@ impl Field {
             Ctl::Switch => match v.trim() { "1" | "true" => "1", "0" | "false" => "0", _ => return None }.into(),
             Ctl::Slider { lo, hi, step, .. } => {
                 let n = v.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
-                let s = (lo + ((n.clamp(*lo, *hi) - lo) / step).round() * step).clamp(*lo, *hi);
-                format!("{}", (s * 100.0).round() / 100.0 + 0.0)
+                snap(*lo, *hi, *step, n as f64).to_string()
             }
             Ctl::Choice(c) => c.iter().find(|x| x.1 == v).map(|x| x.1.clone())?,
             Ctl::Color => {
@@ -88,9 +98,18 @@ impl Field {
         })
     }
 }
+pub fn write_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+pub fn check_write(fields: &[Field], k: &str, v: &str) -> Option<String> {
+    if !write_key(k) { return None; }
+    let f = fields.iter().find(|f| f.writable && f.key == k)?;
+    if !matches!(f.ctl, Ctl::Text) && v.chars().count() > 300 { return None; }
+    f.check(v)
+}
 
 /// switch 1 ／ slider 最小 最大 步长 默认 单位 ／ choice 名称:值; 名称:值（首个为默认）／ color #0A84FF ／ text 默认内容
-fn field(s: &str) -> Option<Field> {
+pub(crate) fn field(s: &str) -> Option<Field> {
     let mut p = s.splitn(3, '|').map(str::trim);
     let (key, name, spec) = (p.next()?, p.next()?, p.next()?);
     if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
@@ -113,7 +132,24 @@ fn field(s: &str) -> Option<Field> {
         "text" => (Ctl::Text, a.to_string()),
         _ => return None,
     };
-    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def })
+    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, writable: true })
+}
+
+/// 只展开清单原文中的引用。设置内容不能再次引用别的字段，导致级联替换。
+fn expand_fields(mut s: &str, vals: &[(String, String)]) -> String {
+    let mut out = String::new();
+    while let Some(i) = s.find("{@") {
+        out += &s[..i];
+        s = &s[i..];
+        if let Some((key, value)) = vals.iter().find(|(key, _)| s.starts_with(key)) {
+            out += value;
+            s = &s[key.len()..];
+        } else {
+            out += "{@";
+            s = &s[2..];
+        }
+    }
+    out + s
 }
 
 /// 选网卡的设置存成这个键
@@ -286,6 +322,8 @@ pub struct Plugin {
     base: Vec<Line>,
     pub on: bool,
     pub bar: Line,
+    /// 脚本没有显式指定图标时，清单的 icon= 会随设置变化。
+    bar_icon_from_manifest: bool,
     /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
     pub wide: String,
     menu: Vec<Line>,
@@ -329,7 +367,10 @@ impl Plugin {
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
-        for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 32 { p.fields.extend(field(v)); } }
+        for f in lines().filter(|l| l.0 == "set").filter_map(|l| field(l.1)) {
+            if p.fields.len() == 32 { break; }
+            if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
+        }
         // set.en 按键名替换同一项，没写的保持原样
         for (_, v) in lines().filter(|l| l.0.strip_prefix("set.") == Some(code)) { if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } } }
         // def=键:默认值，允许 choice 按强弱自然排序而不必把默认项放第一个；旧版主程序会自动忽略
@@ -341,14 +382,18 @@ impl Plugin {
             }
         }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
-        let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
+        let vals: Vec<(String, String)> = p.fields.iter_mut().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
-            (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
+            // 不能让脚本改自己的权限、入口、替代模块或 API 版本，包括切换语言后才生效的声明。
+            let token = format!("{{@{}}}", f.key);
+            f.writable = !lines().any(|(k, v)| matches!(k.split('.').next(), Some("permissions" | "js" | "run" | "replaces" | "api")) && v.contains(&token));
+            (token, v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        for (k, v) in lines().filter(|l| l.0 != "set") {
+        let mut actions = vec![];
+        for (k, v) in lines().filter(|l| !matches!(l.0, "set" | "def")) {
             let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
-            let mut v = v.to_string();
-            for (a, b) in &vals { if v.contains(a.as_str()) { v = v.replace(a.as_str(), b); } }
+            if matches!(k, "menu" | "ui") { actions.push((k, v)); continue; }
+            let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
             match k {
@@ -382,12 +427,27 @@ impl Plugin {
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
-                "ui" => if p.ui_t.len() < crate::panel::MAX { p.ui_t.extend(crate::panel::el(v)) },
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
                 "timeout" => p.timeout = n.clamp(1, 60),
                 "memory" => p.memory = n.clamp(16, 512),
-                "menu" => { let l = line(v); if p.base.len() < MENU && (l.sep || !l.text.is_empty()) { p.base.push(l) } }
                 _ => {}
+            }
+        }
+        // 等 js、permissions 都读完。脚本经设置改变的启动目标或参数也要经过 desk.open 的权限检查。
+        for (k, raw) in actions {
+            let v = expand_fields(raw, &vals);
+            let guard = |open: &str| !p.js.is_empty() && raw != v && !crate::live::may_open(&p.perms, open);
+            if k == "menu" && p.base.len() < MENU {
+                let mut l = line(&v);
+                if guard(&l.open) {
+                    let old = line(raw);
+                    if old.open != l.open || old.args != l.args { l.open.clear(); }
+                }
+                if l.sep || !l.text.is_empty() { p.base.push(l); }
+            } else if k == "ui" && p.ui_t.len() < crate::panel::MAX {
+                let Some(mut e) = crate::panel::el(&v) else { continue };
+                if guard(&e.open) && crate::panel::el(raw).is_none_or(|old| old.open != e.open || old.args != e.args) { e.open.clear(); }
+                p.ui_t.push(e);
             }
         }
         // 自己带了颜色的，不跟随配色方案和壁纸
@@ -396,7 +456,8 @@ impl Plugin {
         if has(&p, "accent") && !has(&p, "accent_auto") { p.looks.push(("accent_auto".into(), "0".into())); }
         p.isle_ok = !sets.iter().any(|s| s.0 == id && s.1 == ISLE_ON && s.2 == "0");
         // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
-        if lines().any(|l| l.1.contains("{down}") || l.1.contains("{up}")) && !p.fields.iter().any(|f| f.key == NIC) {
+        let network = |v: &str| v.contains("{down}") || v.contains("{up}");
+        if (lines().any(|(k, v)| k != "def" && network(v)) || p.fields.iter().any(|f| network(&f.def))) && !p.fields.iter().any(|f| f.key == NIC) {
             p.nic = Some(sets.iter().find(|s| s.0 == id && s.1 == NIC).map(|s| s.2.clone()).unwrap_or_default());
         }
         // 0 = 只运行一次；脚本最快 5 秒一次
@@ -420,7 +481,8 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        same!(on bar bar_icon_from_manifest sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 有没有自己的程序：定时运行的脚本，或者 JS
@@ -431,7 +493,12 @@ impl Plugin {
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     /// 校验脚本回写的设置项：只认 plugin.ini 中声明过的字段，并按控件类型规范化
     pub fn check_set(&self, k: &str, v: &str) -> Option<String> {
-        self.fields.iter().find(|f| f.key == k)?.check(v)
+        check_write(&self.fields, k, v)
+    }
+    fn queue_set(&self, out: &mut Vec<(String, String, String)>, k: String, v: &str) {
+        let Some(v) = self.check_set(&k, v) else { return };
+        if let Some(old) = out.iter_mut().find(|x| x.0 == self.id && x.1 == k) { old.2 = v; }
+        else if out.len() < crate::live::QUEUE { out.push((self.id.clone(), k, v)); }
     }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
@@ -500,7 +567,8 @@ impl Plugin {
     /// 换上顶栏内容；含 {left:…} 的留着原文
     fn put_bar(&mut self, mut b: Line, now: u64) {
         self.raw = if b.text.contains("{left:") { b.text.clone() } else { String::new() };
-        if b.icon == 0 && !b.text.is_empty() { b.icon = self.icon; }
+        self.bar_icon_from_manifest = b.icon == 0 && !b.text.is_empty();
+        if self.bar_icon_from_manifest { b.icon = self.icon; }
         (self.bar, self.until) = (b, 0);
         self.count(now);
     }
@@ -564,6 +632,7 @@ impl Plugin {
         self.acts.clear();
         self.ran = None;
         self.bar = Line::default();
+        self.bar_icon_from_manifest = false;
         self.sub.clear();
         self.menu.clear();
         self.err.clear();
@@ -849,19 +918,26 @@ impl Host {
         for e in std::fs::read_dir(user_dir()).into_iter().flatten().flatten() {
             let id = e.file_name().to_string_lossy().to_string();
             let Ok(src) = std::fs::read_to_string(e.path().join("plugin.ini")) else { continue };
-            let kept = old.iter().position(|p| p.id == id && p.src == src).map(|i| old.swap_remove(i));
+            let kept = old.iter().position(|p| p.id == id && p.src == src && (!force || p.js.is_empty())).map(|i| old.swap_remove(i));
             self.list.push(kept.unwrap_or_else(|| Plugin::parse(&id, e.path(), src, &c.sets)));
+        }
+        for p in old {
+            self.live.forget_sets(&p.id);
+            self.sets_out.retain(|s| s.0 != p.id);
         }
         self.list.sort_by(|a, b| a.id.cmp(&b.id));
         self.sync(&c.plugins, force);
     }
     /// 设置变了：只重新载入受影响的插件
-    pub fn set(&mut self, sets: &[(String, String, String)]) {
-        if self.sets == sets { return; }
+    pub fn set(&mut self, sets: &[(String, String, String)]) -> bool {
+        if self.sets == sets { return false; }
+        let mut layout = false;
         let of = |v: &[(String, String, String)], id: &str| v.iter().filter(|s| s.0 == id).cloned().collect::<Vec<_>>();
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
+            layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
+                || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
                 n.keep(p);
                 let v = n.vals(sets);
@@ -874,12 +950,35 @@ impl Host {
             *p = n;
         }
         self.sets = sets.to_vec();
+        layout
     }
     pub fn sync(&mut self, on: &[String], force: bool) {
         for p in &mut self.list {
             let want = on.contains(&p.id);
-            if want != p.on || force { p.on = want; p.reset(); }
+            if want != p.on || force {
+                self.live.forget_sets(&p.id);
+                self.sets_out.retain(|s| s.0 != p.id);
+                p.on = want;
+                p.reset();
+            }
         }
+    }
+    pub fn reset_sets(&mut self, id: &str) {
+        self.sets_out.retain(|s| s.0 != id);
+        if let Some(p) = self.list.iter().find(|p| p.id == id) { self.live.reset(id, &p.fields); }
+    }
+    /// 每个插件最多 32 个声明字段，收件队列已按实例、键合并并限制总数。
+    pub fn writeback(&mut self, c: &mut crate::config::Config, editing: impl Fn(&str, &str) -> bool) -> bool {
+        let mut dirty = false;
+        for (id, k, v) in self.sets_out.drain(..) {
+            if editing(&id, &k) { continue; }
+            let Some(p) = self.list.iter().find(|p| p.on && p.id == id && !p.js.is_empty()) else { continue };
+            let Some(f) = p.fields.iter().find(|f| f.key == k) else { continue };
+            if c.val(&id, &k).unwrap_or(&f.def) == v { continue; }
+            c.put(&id, &k, v);
+            dirty = true;
+        }
+        dirty
     }
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
@@ -1001,7 +1100,7 @@ impl Host {
                 p.next = None;
                 p.space.clear();
                 self.born.push(p.id.clone());
-                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets)) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
+                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
             }
             if !timed && !wake { continue; }
@@ -1111,17 +1210,14 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Found(..) | What::Layer(..));
+            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..));
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
-                What::Set(k, v) => if let Some(v) = p.check_set(&k, &v) {
-                    if let Some(old) = self.sets_out.iter_mut().find(|x| x.0 == p.id && x.1 == k) { old.2 = v; }
-                    else if self.sets_out.len() < 32 { self.sets_out.push((p.id.clone(), k, v)); }
-                }
+                What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
@@ -1452,6 +1548,92 @@ mod tests {
         assert_eq!((e.name.as_str(), e.desc.as_str(), e.base.len(), e.base[0].text.as_str()), ("Speed", "说明", 1, "One"));
         assert_eq!((e.fields.len(), e.fields[0].name.as_str(), e.fields[1].name.as_str()), (2, "Show", "间隔"));
         assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "网速"));
+    }
+
+    #[test]
+    fn writeback_limit_is_not_shared_by_the_first_two_plugins() {
+        let src = (0..32).map(|i| format!("set=k{i} | {i} | switch 0\n")).collect::<String>();
+        let mut out = vec![];
+        for id in 0..10 {
+            let p = Plugin::parse(&id.to_string(), PathBuf::new(), src.clone(), &[]);
+            for i in 0..32 { p.queue_set(&mut out, format!("k{i}"), "true"); }
+            p.queue_set(&mut out, "k0".into(), "false");
+            p.queue_set(&mut out, "k0".into(), "invalid");
+        }
+        assert_eq!(out.len(), crate::live::QUEUE);
+        assert_eq!(out[32], ("1".into(), "k0".into(), "0".into()));
+        assert_eq!(out.last().unwrap().2, "1");
+    }
+
+    #[test]
+    fn writeback_is_scoped_to_the_edited_key() {
+        let mut h = Host::default();
+        let mut c = crate::config::Config::default();
+        let src = "js=main.js\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
+        for id in ["a", "b"] {
+            h.list.push(Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) });
+        }
+        let write = |id: &str, k: &str, v: &str| (id.into(), k.into(), v.into());
+        h.sets_out = vec![write("a", "text", "late"), write("a", "n", "3"), write("a", "sw", "1"), write("b", "text", "new")];
+        assert!(h.writeback(&mut c, |id, k| id == "a" && matches!(k, "text" | "n")));
+        assert_eq!(c.sets, [write("a", "sw", "1"), write("b", "text", "new")]);
+        h.set(&c.sets);
+        assert_eq!(h.list[1].menu()[0].text, "new");
+        h.sets_out = vec![write("a", "n", "2"), write("b", "text", "new")];
+        assert!(!h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("a", "n"), None);
+        h.sets_out = vec![write("a", "sw", "0"), write("b", "text", "abc")];
+        h.reset_sets("a");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!((c.val("a", "sw"), c.val("b", "text")), (Some("1"), Some("abc")));
+        h.sets_out.push(write("b", "text", "old"));
+        h.sync(&["a".into()], false);
+        assert!(!h.writeback(&mut c, |_, _| false));
+    }
+
+    #[test]
+    fn defaults_templates_and_write_permissions() {
+        let src = "def= clock : {time:HH:mm} \ndef=missing:{down}\nset.en=clock | Time | choice Seconds:{time:ss}; Minutes:{time:HH:mm}\nset=clock | 时间 | choice 秒:{time:ss}; 分:{time:HH:mm}\ntext={@clock}\nmenu={@clock}\nset=key | 入口 | text main\njs={@key}.js\nset=perm | 权限 | text net\npermissions.en={@perm}\nset=other | 说明 | text hello\nset=other | 重复 | switch 1";
+        for code in ["zh", "en"] {
+            let parse = |sets: &[_]| Plugin::parse_in(code, "a", PathBuf::new(), src.into(), sets);
+            let p = parse(&[]);
+            assert_eq!(p.fields.len(), 4);
+            assert_eq!(p.vals(&[])[0].1, "{time:HH:mm}");
+            assert_eq!((p.text.as_str(), p.menu()[0].text.as_str()), ("{time:HH:mm}", "{time:HH:mm}"));
+            assert!(p.nic.is_none());
+            assert!(p.check_set("key", "other").is_none() && p.check_set("perm", "run").is_none());
+            let sets = [("a".into(), "clock".into(), "{time:ss}".into())];
+            let q = parse(&sets);
+            assert_eq!((q.text.as_str(), q.vals(&sets)[0].1.as_str()), ("{time:ss}", "{time:ss}"));
+        }
+        let p = Plugin::parse("a", PathBuf::new(), "set=a | a | text {@b}{@b}\nset=b | b | text x\ntext={@a} {@b} {@missing}".into(), &[]);
+        assert_eq!(p.text, "{@b}{@b} x {@missing}");
+    }
+
+    #[test]
+    fn writeback_actions_and_bar_icon() {
+        let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";
+        let sets = [("a".into(), "label".into(), "B | open=other.exe".into()), ("a".into(), "target".into(), "other.exe".into()), ("a".into(), "ic".into(), "E917".into())];
+        let mut p = Plugin::parse("a", PathBuf::new(), src.into(), &[]);
+        let mut q = Plugin::parse("a", PathBuf::new(), src.into(), &sets);
+        assert!(q.base[0].open.is_empty() && q.ui_t[0].open.is_empty());
+        assert_eq!(q.base[1].open, "original.exe");
+        let allowed = Plugin::parse("a", PathBuf::new(), format!("{src}\npermissions=run"), &sets);
+        assert_eq!(allowed.ui_t[0].open, "other.exe");
+        p.put_bar(line("script"), 0);
+        q.keep(&mut p);
+        assert_eq!((q.bar.text.as_str(), q.bar.icon), ("script", 0xE917));
+        q.put_bar(line("override | icon=E917"), 0);
+        p.keep(&mut q);
+        assert_eq!(p.bar.icon, 0xE917);
+    }
+
+    #[test]
+    fn slider_precision_and_bounds() {
+        assert_eq!(snap(0.0, 1.0, 0.1, 0.25), 0.3);
+        assert_eq!(snap(0.001, 0.004, 0.001, 0.003), 0.003);
+        assert!(snap(-f32::MAX, f32::MAX, 1.0, f32::MAX as f64).is_finite());
+        assert_eq!(snap(0.001, 0.004, 0.001, -1.0), 0.001);
     }
 
     #[test]
