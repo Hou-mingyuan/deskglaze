@@ -816,14 +816,15 @@ impl App {
         [side(1), px(c.top_reserve(self.bar.blocked)), side(2), px(self.floor(true))]
     }
     /// 占位、定位、重绘全部
-    pub fn arrange(&mut self) {
+    pub fn arrange(&mut self) { self.arrange_views(crate::desk::Change::Layout); }
+    fn arrange_views(&mut self, change: crate::desk::Change) {
         let mut room = vec![];
         self.each(|a| room.push(a.edges()));
-        // 可用区域要变了，Explorer 会跟着重排桌面图标
-        if room != self.room {
-            if !self.room.is_empty() { crate::desk::before_change(); self.timer(T_DESK, 3000); }
-            self.room = room;
+        if change.needs_snapshot(&self.room, &room) {
+            crate::desk::before_change();
+            self.timer(T_DESK, 3000);
         }
+        self.room = room;
         self.each(|a| a.arrange_one());
     }
     fn arrange_one(&mut self) {
@@ -1048,7 +1049,7 @@ impl App {
             a.fit();
             changed |= before != a.cfg.top_reserve(a.bar.blocked);
         });
-        if changed { self.arrange(); }
+        if changed { self.arrange_views(crate::desk::Change::AutoHide); }
     }
     /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
     pub fn bar_busy(&self) -> bool {
