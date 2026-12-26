@@ -1551,7 +1551,7 @@ impl App {
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
             if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
             if matches!(a, Act::Slide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
-            if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
+            if matches!(a, Act::WinSize(_)) { self.save_cfg(); }
             // 松手才告诉插件，拖的时候只在这边跟手
             if let Act::CtlSlide(id) = &a {
                 let e = self.plugins.list.iter().find(|p| p.id == *id).and_then(|p| p.ctl.clone());

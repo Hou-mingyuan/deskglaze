@@ -283,13 +283,14 @@ fn shutdown_clean(keep_shots: bool) {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     fade::stop();
-    if let Some(a) = &a { if a.cfg_unsaved { let _ = a.cfg.save(); } }
+    let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
     lens::set(false, HWND::default());
     fx::stop();
     tray::stop();
     notify::quit();
     taskbar::restore(false);
+    if let Some(cfg) = unsaved { let _ = cfg.save(); }
 }
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {

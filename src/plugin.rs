@@ -1001,6 +1001,10 @@ impl Host {
             layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
+                if n.fields != p.fields {
+                    self.live.set_fields(&n.id, &n.fields);
+                    self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
+                }
                 n.keep(p);
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
@@ -1312,6 +1316,11 @@ impl Host {
         }
         changed
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
+    Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) }
 }
 
 #[cfg(test)]
