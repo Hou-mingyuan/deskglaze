@@ -30,7 +30,8 @@ pub fn kind(s: &str) -> String {
 /// 清单开头列出的一个分类：插件里写的名字，以及各语言的译名（语言, 名称）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kind { key: String, names: Vec<(String, String)> }
-const BIG: usize = 1 << 20;
+/// 单个文件最大多少。插件仓库只收到 1 MB：0.2.2 及更早的版本遇到更大的，整个商店都打不开
+const BIG: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Have { No, Same, Differs }
@@ -109,7 +110,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
             (k @ ("file" | "icon" | "preview"), Some(e)) => {
                 let p: Vec<_> = x.split('|').collect();
                 let [name, sha, size] = p[..] else { return None };
-                let size = size.parse().ok().filter(|n| *n <= BIG)?;
+                let size = size.parse().ok()?;
                 if !plain(name) || sha.len() != 64 { return None; }
                 if !sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) { return None; }
                 let f = File { name: name.into(), sha: sha.into(), size };
@@ -125,7 +126,12 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
         }
     }
     let ok = |e: &Entry| (1..=20).contains(&e.files.len()) && e.files.iter().any(|f| f.name == "plugin.ini");
-    (plain(&tag) && v.iter().all(ok)).then_some(Index { tag, time, top, kinds, list: v })
+    if !plain(&tag) || !v.iter().all(ok) { return None; }
+    // 文件太大的只跳过那一个插件，图片太大就不显示，其他的照常
+    let fits = |f: &File| f.size <= BIG;
+    v.retain(|e| e.files.iter().all(fits));
+    for e in &mut v { e.icon = e.icon.take().filter(fits); e.preview = e.preview.take().filter(fits); }
+    Some(Index { tag, time, top, kinds, list: v })
 }
 
 pub fn sha(b: &[u8]) -> String {
@@ -173,7 +179,9 @@ pub fn mirrors(src: usize, own: &str) -> Vec<String> {
     }
 }
 /// 返回内容和它来自第几个地址
-fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7, "application/vnd.github.raw", good) }
+fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { load(v, dir, 0, good) }
+/// size 是文件多大：大的多给些时间，按每秒 32 KB 算；连不上、卡住不动的仍然很快换下一个地址
+fn load(v: &[String], dir: &Path, size: usize, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7 + (size >> 15) as u32, "application/vnd.github.raw", good) }
 /// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
 pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
     let mut bad = false;
@@ -332,7 +340,7 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
     };
     let own = own.to_string();
     let ok = go(ui, move || {
-        let r = put(&e, |f| fetch(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
+        let r = put(&e, |f| load(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), f.size, |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
         let mut s = SHOP.lock().unwrap();
         s.busy = None;
         if let Err(x) = r { s.err = t!("store.err.install", e.name, x); }
@@ -407,6 +415,12 @@ mod tests {
         let (a, b) = (p("version=1.2\napi=9999\npermissions=net,run,x\n"), p(""));
         assert_eq!((a.version.as_str(), a.too_new(), a.perms.join(",")), ("1.2", true, "net,run".into()));
         assert!(b.version.is_empty() && !b.too_new() && b.perms.is_empty());
+    }
+    #[test]
+    fn large() {
+        let h = "a".repeat(64);
+        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|3000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
+        assert_eq!(v.iter().map(|e| (e.id.as_str(), e.icon.is_some())).collect::<Vec<_>>(), [("a", false), ("c", false)]);
     }
     #[test]
     fn hostile() {
