@@ -789,14 +789,7 @@ impl App {
         self.cfg_unsaved = !n.save();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
-        if n.desk_here != old.desk_here { self.wins = self.scan(); }
-        // 最大化时隐藏：先按各屏窗口状态确定占位，避免用旧的遮挡状态误触发桌面整理。
-        // 不只是切换模式时：顶栏关掉期间遮挡状态会清掉，重新打开也要先看一遍
-        if n.bar_autohide && n.bar_hide_when == 1 {
-            self.each(|a| {
-                if a.cfg.bar_on() && !a.cfg.low() { a.bar.blocked = a.full || a.maxed(); }
-            });
-        }
+        self.prepare_layout(old);
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -1086,14 +1079,24 @@ impl App {
     pub fn bar_busy(&self) -> bool {
         !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
     }
-    fn view_bar_opts(&self, id: &str) -> crate::config::Opts {
-        let mut c = self.cfg.o;
-        c.no_bar = !self.cfg.on_screen(id).0;
-        c
+    /// 切换模式或重新启用顶栏时，首次布局就要用当前窗口判断占位，避免误触发桌面整理。
+    fn prepare_layout(&mut self, old: &Config) {
+        let mut scanned = self.cfg.desk_here != old.desk_here;
+        if scanned { self.wins = self.scan(); }
+        self.each(|a| {
+            if !a.cfg.dynamic_top() || old.view_bar_opts(&a.id).dynamic_top() { return; }
+            // 新窗口可能还在等待延迟刷新。各屏共用一次即时扫描。
+            if !scanned { a.wins = a.scan(); scanned = true; }
+            a.bar.blocked = a.full || a.maxed();
+        });
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
     pub fn fit(&mut self) {
-        if self.full { return; }
+        if self.full {
+            // 无边框全屏窗口不一定在窗口清单里，仍需让 fit_views 释放顶部占位。
+            if self.cfg.dynamic_top() { self.bar.blocked = true; }
+            return;
+        }
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         if self.cfg.bar_max != 0 {
             let r = rect(self.fg);
@@ -1223,7 +1226,7 @@ impl App {
     pub fn animating(&self) -> bool {
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
-                let c = self.view_bar_opts(&v.id);
+                let c = self.cfg.view_bar_opts(&v.id);
                 let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
@@ -1256,7 +1259,7 @@ impl App {
             let run_bar = match i {
                 Some(i) => {
                     let v = &self.rest[i];
-                    let c = self.view_bar_opts(&v.id);
+                    let c = self.cfg.view_bar_opts(&v.id);
                     let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                     v.bar.dirty || v.bar.moving(&c, busy)
                 }

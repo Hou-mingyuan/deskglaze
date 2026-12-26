@@ -223,9 +223,11 @@ impl Opts {
     /// 屏幕顶边 / 底边被顶栏占用的高度
     pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
     pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
+    /// 顶部占位是否随最大化或全屏状态变化。
+    pub fn dynamic_top(&self) -> bool { self.bar_on() && !self.low() && self.bar_autohide && self.bar_hide_when == 1 }
     /// 最大化时才收起的顶栏，平时给桌面图标留位。临时唤出不挤压最大化窗口。
     pub fn top_reserve(&self, blocked: bool) -> f32 {
-        if !self.bar_autohide || (self.bar_hide_when == 1 && !blocked) { self.bar_top() } else { 0.0 }
+        if !self.bar_autohide || (self.dynamic_top() && !blocked) { self.bar_top() } else { 0.0 }
     }
 }
 
@@ -319,6 +321,9 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn view_bar_opts(&self, id: &str) -> Opts {
+        Opts { no_bar: !self.on_screen(id).0, ..self.o }
+    }
     pub fn load() -> Self {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
@@ -982,14 +987,34 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_top_follows_each_screen_when_reenabled() {
+        let mut c = Config::parse("bar=1\nbar_autohide=1\nbar_hide_when=1");
+        let screens = ["a".to_string(), "b".to_string()];
+        c.flip_screen("b", false, &screens);
+        assert!(c.view_bar_opts("a").dynamic_top());
+        assert!(!c.view_bar_opts("b").dynamic_top());
+        c.no_bar = true; // 当前屏的标志不能代替另一块屏的开关。
+        c.flip_screen("b", false, &screens);
+        assert!(c.view_bar_opts("b").dynamic_top());
+        c.bar = false;
+        assert!(!c.view_bar_opts("b").dynamic_top());
+        c.bar = true;
+        assert!(c.view_bar_opts("b").dynamic_top());
+        c.bar_pos = 1;
+        assert!(!c.view_bar_opts("b").dynamic_top());
+    }
+
+    #[test]
     fn other_top_bar_modes_keep_their_reservation() {
         let mut c = Config::default();
         for blocked in [false, true] {
             c.bar_autohide = false;
+            assert!(!c.dynamic_top());
             assert_eq!(c.top_reserve(blocked), c.bar_total());
             c.bar_autohide = true;
             for mode in [0, 2] {
                 c.bar_hide_when = mode;
+                assert!(!c.dynamic_top());
                 assert_eq!(c.top_reserve(blocked), 0.0);
             }
         }
