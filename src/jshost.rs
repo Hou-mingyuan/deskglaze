@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
@@ -552,15 +552,17 @@ impl Host {
         }
         let wait = self.due().map_or(most, |t| t.saturating_duration_since(Instant::now()).min(most));
         if !wait.is_zero() {
+            let mut waited = false;
             if self.ev != 0 && self.hr != 0 && wait < Duration::from_millis(40) {
                 let due = -((wait.as_nanos() / 100).max(1) as i64);
                 unsafe {
                     if SetWaitableTimer(HANDLE(self.hr as _), &due, 0, None, None, false).is_ok() {
                         let hs = [HANDLE(self.ev as _), HANDLE(self.hr as _)];
-                        let _ = WaitForMultipleObjects(&hs, false, 60);
+                        waited = WaitForMultipleObjects(&hs, false, 60) != WAIT_FAILED;
                     }
                 }
-            } else {
+            }
+            if !waited {
                 match rx.recv_timeout(wait) {
                     Ok(m) => { if !self.drain(rx, m) { return false; } self.settle(); return true; }
                     Err(RecvTimeoutError::Timeout) => {}

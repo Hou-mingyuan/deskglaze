@@ -1898,7 +1898,31 @@ impl App {
     /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
     pub fn open_plugin_settings(&mut self, id: &str) {
         if self.away() { return self.home(|a| a.open_plugin_settings(id)); }
+        // 所有插件均禁用启动时清单尚未加载，找不到时先刷新一次（与 Act::PlugPage 一致）
+        if !id.is_empty() && !self.plugins.list.iter().any(|x| x.id == id) {
+            let old = self.cfg.clone();
+            self.plugins.load(&old, false);
+        }
+        if id.is_empty() || !self.plugins.list.iter().any(|x| x.id == id) {
+            return self.open_prefs();
+        }
+        // 切页前先提交文本输入并结束滑块/排序拖拽，避免后续操作错写到新插件
+        self.commit();
+        let drag = self.prefs_mut().and_then(|p| {
+            let a = p.drag.take().map(|(_, a)| a)?;
+            if let Some(c) = &mut p.carry { c.release(); }
+            p.carry = None;
+            unsafe { let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture(); }
+            Some(a)
+        });
+        if let Some(a) = drag {
+            if matches!(a, Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); }
+            else if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
+        }
+        self.glide.wheel.set(None);
         self.open_prefs();
+        let old = self.cfg.clone();
+        self.plugins.load(&old, false);
         if let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) {
             if nic { sys::nics_async(self.ctl); }
             if let Some(p) = self.prefs_mut() {

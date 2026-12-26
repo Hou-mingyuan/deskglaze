@@ -321,14 +321,22 @@ pub fn watch_net(ui: HWND) {
 pub struct Nic { pub name: String, pub desc: String, pub up: bool }
 /// 最近一次后台列出的网卡，连着的在前
 pub static NICS: std::sync::Mutex<Vec<Nic>> = std::sync::Mutex::new(vec![]);
-/// 在后台列出网卡（可能要等驱动），列好后通知界面
+/// 在后台列出网卡（可能要等驱动），列好后通知界面；已有查询在途时合并跳过，避免重复堆积线程
 pub fn nics_async(ui: HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) { return; }
     let ui = ui.0 as isize;
-    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+    if std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { BUSY.store(false, Ordering::Release); } }
+        let _reset = Reset;
         let v = nics();
         *NICS.lock().unwrap() = v;
         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NICS), LPARAM(0)); }
-    });
+    }).is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
 }
 fn nics() -> Vec<Nic> {
     let mut v = vec![];
