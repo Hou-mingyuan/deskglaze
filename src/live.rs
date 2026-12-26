@@ -65,7 +65,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 24] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw"];
+const KEYS: [&str; 25] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -96,7 +96,7 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
@@ -250,7 +250,9 @@ mod tests {
         let v = ui(r#"[{"tag":"canvas","draw":["circle 1 1 1 fg","text 0 0 9 9 9 l fg a;circle 1 1 1 fg",5]},{"tag":"canvas","draw":"circle 1 1 1 fg;circle 1 1 1 fg"},{"tag":"select","options":["天","周"]}]"#);
         assert_eq!((v[0].draw.len(), v[1].draw.len(), v[2].labels.len()), (2, 2, 2));
         let i = out(r#"{"t":"out","id":"a","island":{"w":180,"draw":["img 10 4 18 18 4 a.png","ring 50 13 6 2 0.7 accent"]}}"#).isle.unwrap().unwrap();
-        assert_eq!((i.w, i.draw.len()), (180.0, 2));
+        assert_eq!((i.w, i.draw.len(), i.bare), (180.0, 2, false));
+        let bare = |v: &str| out(&format!(r#"{{"t":"out","id":"a","island":{{"text":"a","bare":{v}}}}}"#)).isle.unwrap().unwrap().bare;
+        assert!(bare("true") && !bare("false"));
     }
     #[test]
     fn reading() {

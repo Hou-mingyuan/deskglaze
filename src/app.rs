@@ -226,8 +226,13 @@ impl Icons {
         let (f, round) = crate::notify::logo(id)?;
         Some((self.pic(&f, 64)?, round))
     }
-    /// 面板关了：释放它的图片；商店还开着时那一页会自己管理
-    pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); self.stamp.borrow_mut().clear(); } }
+    /// 面板关了：释放它的图片，灵动岛正在用的留着；商店还开着时那一页会自己管理
+    pub fn drop_pics(&self, keep: bool, isle: &[String]) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC) || self.pic_used(k, isle)); self.stamp.borrow_mut().retain(|f, _| isle.contains(f)); } }
+    /// 是不是这些文件的图片；文件改过的话只算最新的那份
+    pub fn pic_used(&self, key: &str, files: &[String]) -> bool {
+        let Some((t, f)) = key.strip_prefix(PIC).and_then(|k| k.split_once(':')).and_then(|(_, k)| k.split_once(':')) else { return false };
+        files.iter().any(|x| x == f) && self.stamp.borrow().get(f).is_none_or(|s| s.1.to_string() == t)
+    }
     /// 中转站变了：只留还在里面的文件的图标
     pub fn drop_shelf(&self, keep: &[String]) { self.map.borrow_mut().retain(|k, _| k.strip_prefix(SHELF).is_none_or(|f| keep.iter().any(|x| x == f))); }
     /// 自定义图标（应用面板、内置图标用）
@@ -1538,7 +1543,7 @@ impl App {
                 let (apps, other) = self.icons.drain(&self.g);
                 if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
                 if other && self.prefs.is_some() { self.draw_prefs(); }
-                if other && self.island.as_ref().is_some_and(|i| i.open) { self.island_draw(); }
+                if other && self.isle_pic_due() { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
                 if apps && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }

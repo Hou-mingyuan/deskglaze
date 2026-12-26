@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 const HEAD: f32 = 40.0;
 /// 一行歌词的高度
 const LINE: f32 = 24.0;
-/// 插件页里标题下面最多多高，再多的到插件自己的面板里看；使用自定义画布时适当放宽
+/// 插件页里标题下面最多多高，再多的到插件自己的面板里看
 const TALL: f32 = 164.0;
-const TALL_CANVAS: f32 = 340.0;
+/// 插件声明了 bare（不要标题、画布也上岛）时最多多高；屏幕矮的话还会再收
+const TALL_BARE: f32 = 340.0;
 /// 歌词换句滑动的秒数
 pub const SLIDE: f64 = 0.42;
 const GREEN: u32 = 0x30D158;
@@ -363,7 +364,7 @@ impl App {
             A::Music(k) | A::Plug(k) => {
                 let p = &self.plugins.list[k];
                 if !p.isle_draw().is_empty() {
-                    if p.isle_w() > 0.0 { p.isle_w().clamp(40.0, 360.0) } else { 140.0 }
+                    p.isle_w()
                 } else {
                     let b = p.isle_bar();
                     let lead = if p.cover || b.icon != 0 || b.value.is_some() { h } else { 14.0 };
@@ -393,23 +394,36 @@ impl App {
             A::Clips => if s.clips.is_empty() { 64.0 } else { 44.0 + s.clips.len().min(6).div_ceil(2) as f32 * 30.0 },
             A::Plug(k) => {
                 let (els, h) = self.isle_els(k);
-                let custom = els.iter().any(|(e, _)| e.tag == Tag::Canvas);
-                (if custom { 14.0 } else { 62.0 }) + h
+                (if self.plugins.list[k].isle_bare() && !els.is_empty() { 14.0 } else { 62.0 }) + h
             }
             A::Privacy => 12.0 + (s.mic.is_some() as u8 + s.cam.is_some() as u8).max(1) as f32 * 36.0,
             A::Tools => 128.0,
         }
     }
 
-    /// 插件页标题下面的内容：取插件面板里岛上放得下的几种元素，返回 (元素和位置, 高度)
+    /// 插件页标题下面的内容：取插件面板里岛上放得下的几种元素。画布只在插件声明了 bare 时才要，否则会把原来显示的几行挤掉。返回 (元素和位置, 高度)
     fn isle_els(&self, k: usize) -> (Vec<(El, R)>, f32) {
         let Some(p) = self.plugins.list.get(k) else { return (vec![], 0.0) };
-        let v: Vec<El> = p.els().iter().filter(|e| matches!(e.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell | Tag::Canvas)).take(24).cloned().collect();
-        let cap = if v.iter().any(|e| e.tag == Tag::Canvas) { TALL_CANVAS } else { TALL };
+        let bare = p.isle_bare();
+        let v: Vec<El> = p.els().iter().filter(|e| matches!(e.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell) || bare && e.tag == Tag::Canvas).take(24).cloned().collect();
+        let cap = if bare { TALL_BARE.min((self.screen.bottom - self.screen.top) as f32 / self.scale - HEAD - 14.0 - 24.0) } else { TALL };
         let l = panel::lay(&v, -panel::PAD, self.isle_w() - 36.0 + 2.0 * panel::PAD, |_, _| 1);
         let v: Vec<(El, R)> = l.at.into_iter().filter(|(_, r)| r.y + r.h <= cap).map(|(i, r)| (v[i].clone(), r)).collect();
         let h = v.iter().map(|(_, r)| r.y + r.h).fold(0.0, f32::max);
         (v, if h > 0.0 { h + 4.0 } else { 0.0 })
+    }
+    /// 岛上正在用的图片，清理缓存时要留着
+    pub fn isle_pics(&self) -> Vec<String> {
+        let Some(i) = &self.island else { return vec![] };
+        let open = i.open || i.moving();
+        self.plugins.list.iter().filter(|p| p.on_isle().is_some()).flat_map(|p| {
+            let page = p.els().iter().filter(move |e| open && p.isle_bare() && e.tag == Tag::Canvas).flat_map(|e| &e.draw);
+            p.isle_draw().iter().chain(page).filter_map(|o| match o { crate::canvas::Op::Img(_, f) => panel::pic_file(&p.id, &p.dir, f), _ => None })
+        }).map(|f| f.to_string_lossy().into_owned()).collect()
+    }
+    /// 图片读好后岛要不要补画：展开着，或者收起时的画布里有图片
+    pub fn isle_pic_due(&self) -> bool {
+        self.island.as_ref().is_some_and(|i| i.open || i.visible() && matches!(self.stage().0, A::Plug(k) | A::Music(k) if self.plugins.list[k].isle_draw().iter().any(|o| matches!(o, crate::canvas::Op::Img(..)))))
     }
     /// 正展开着看的插件：它面板里的变量要跟着更新
     pub fn isle_plug(&self) -> Option<String> {
@@ -429,7 +443,7 @@ impl App {
             if self.cfg.dnd || self.full || self.island.as_ref().is_none_or(|i| i.open) { continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == id && p.on_isle().is_some()) else { continue };
             let b = p.isle_bar();
-            let f = Flash::Msg(if b.icon != 0 { b.icon } else { 0xEA86 }, b.color.unwrap_or(0x0A84FF), b.text.clone(), p.isle_sub().into(), Some(Act::PlugOpen(id)));
+            let f = Flash::Msg(if b.icon != 0 { b.icon } else { 0xEA86 }, b.color.unwrap_or(0x0A84FF), p.isle_text().into(), Some(p.isle_sub()).filter(|s| *s != p.isle_text()).unwrap_or("").into(), Some(Act::PlugOpen(id)));
             self.island_flash(f);
         }
     }
@@ -608,6 +622,8 @@ impl App {
                 match self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) {
                     // 面板里的动作：带着它重新运行脚本，岛不收起
                     Some((id, Act::Ui(x))) => { self.plugins.act(self.ctl, &id, &x, ""); self.island_draw(); }
+                    // 画布要知道点在哪里，见 isle_at
+                    Some((_, Act::UiAt(..))) => {}
                     Some((_, a)) => self.run(a),
                     None => {}
                 }
@@ -887,7 +903,9 @@ impl App {
                     hits.push((q, Do::Page(*a)));
                 }
                 let mut ex = r.x + r.w - 14.0;
-                for (ic, d, on) in [(0xE713, Do::Prefs, false), (if st.keep { 0xE77A } else { 0xE718 }, Do::Keep, st.keep)] {
+                // 没有标题可点的插件页，打开面板的按钮放在这里
+                let own = match act { A::Plug(k) if plugins[k].isle_bare() && !els.is_empty() && !plugins[k].panel.is_empty() => Some((0xE8A7, Do::Panel(k), false)), _ => None };
+                for (ic, d, on) in [(0xE713, Do::Prefs, false), (if st.keep { 0xE77A } else { 0xE718 }, Do::Keep, st.keep)].into_iter().chain(own) {
                     ex -= 30.0;
                     let q = R::new(ex, r.y + 6.0, 28.0, 28.0);
                     if over(q) || on { g.fill(q, 14.0, faint); }
@@ -1018,8 +1036,7 @@ impl App {
                     },
                     A::Plug(k) => {
                         let p = &plugins[k];
-                        let custom = els.iter().any(|(e, _)| e.tag == Tag::Canvas);
-                        let top_off = if custom {
+                        let top_off = if p.isle_bare() && !els.is_empty() {
                             2.0
                         } else {
                             // 有自己面板的，点标题打开
@@ -1033,7 +1050,7 @@ impl App {
                             badge(g, act, R::new(x, y0 + 2.0, 42.0, 42.0));
                             // 圆环中间放得下图标
                             if let Line { value: Some(_), icon: 1.., .. } = p.isle_bar() { g.glyph(p.isle_bar().icon, R::new(x, y0 + 2.0, 42.0, 42.0), 16.0, white); }
-                            g.text(&p.isle_bar().text, R::new(x + 56.0, y0, iw - 56.0 - more, 26.0), 15.0, true, Al::L, white);
+                            g.text(p.isle_text(), R::new(x + 56.0, y0, iw - 56.0 - more, 26.0), 15.0, true, Al::L, white);
                             g.text(p.isle_sub(), R::new(x + 56.0, y0 + 26.0, iw - 56.0 - more, 18.0), 12.0, false, Al::L, dim);
                             48.0
                         };
@@ -1042,8 +1059,10 @@ impl App {
                         for (e, q) in &els {
                             let q = R::new(x + q.x, y0 + top_off + q.y, q.w, q.h);
                             if e.tag == Tag::Canvas {
-                                let cq = R { h: q.h - 4.0, ..q };
-                                let ck = if e.w > 0.0 { cq.w / e.w } else { 1.0 };
+                                // 岛有三种宽度，画布按原大小居中，放不下才缩小：高度是定死的，放大会被裁掉
+                                let ck = if e.w > 0.0 { (q.w / e.w).min(1.0) } else { 1.0 };
+                                let cw = if e.w > 0.0 { e.w * ck } else { q.w };
+                                let cq = R::new(q.x + (q.w - cw) / 2.0, q.y, cw, q.h - 4.0);
                                 g.ink.set(1);
                                 crate::canvas::draw(g, cq, ck, s, &e.draw, |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
                                 g.ink.set(0);
@@ -1131,12 +1150,13 @@ impl App {
                     A::Music(k) | A::Plug(k) => {
                         let p = &plugins[k];
                         if !p.isle_draw().is_empty() {
-                            let iw = if p.isle_w() > 0.0 { p.isle_w().clamp(40.0, 360.0) } else { r.w };
-                            let ck = (r.w / iw).min(1.0);
+                            let iw = p.isle_w();
+                            let ck = (r.w / iw).clamp(0.01, 1.0);
                             let dw = iw * ck;
                             let cr = R::new(r.x + (r.w - dw) / 2.0, r.y, dw, r.h);
                             g.ink.set(if soft && !lit { 2 } else { 1 });
-                            crate::canvas::draw(g, cr, ck, s, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
+                            // 伸缩途中图片按最终大小取，不必每帧重新读一份
+                            crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
                             g.ink.set(0);
                         } else {
                             let b = p.isle_bar();
@@ -1258,6 +1278,7 @@ impl App {
             // 点一下胶囊立即展开；中键播放 / 暂停
             (0, None) if !i.open => { i.open = true; i.flash = None; self.island_update(); self.anim(); self.isle_show(); self.timer(T_ISLE, 600); }
             (2, _) => self.isle_do(Do::Media(1)),
+            (0, Some(Do::El(n))) if self.isle_at(n, m) => {}
             (0, Some(d)) => self.isle_do(d),
             // 右键插件的活动或小圆点是那个插件的菜单，其他地方是岛的
             (1, d) => {
@@ -1269,6 +1290,13 @@ impl App {
             }
             _ => {}
         }
+    }
+    /// 点了岛上的画布：告诉插件点在画布的哪里。第 n 个元素不是画布时返回 false
+    fn isle_at(&mut self, n: usize, m: (f32, f32)) -> bool {
+        let Some((id, Act::UiAt(x, r, k))) = self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) else { return false };
+        self.plugins.act(self.ctl, &id, &x, &format!("{:.0},{:.0}", (m.0 - r.x) / k, (m.1 - r.y) / k));
+        self.island_draw();
+        true
     }
     pub fn isle_menu(&self, a: A) -> Option<Vec<popup::Mi>> {
         if let A::Plug(k) = a {
