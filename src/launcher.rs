@@ -1554,10 +1554,13 @@ impl App {
     }
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
-        // 指定了位置时面板贴着边放，要让开一直显示的侧边 Dock
-        let c = &self.cfg;
-        let side = if c.apps_pos > 0 && c.dock_on() && c.dock_pos != 0 && !c.autohide { self.dock.reserve(c) } else { 0.0 };
-        (sw - side - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0))
+        let (mut rw, mut rh) = (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0));
+        if self.cfg.apps_pos > 0 && self.cfg.apps_view != 2 {
+            let (l, t, r, b) = self.apps_bounds();
+            rw = rw.min((r - l).max(200.0));
+            rh = rh.min((b - t).max(300.0));
+        }
+        (rw, rh)
     }
 
     /// 按回车时勾选的那一个：搜索结果里的第一个

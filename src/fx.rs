@@ -76,6 +76,8 @@ enum Hurry { No, /** 加快收尾 */ Soon, /** 立即结束 */ Now }
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 /// 透明期间打在窗口上的标记
 const MARK: PCWSTR = w!("DeskGlaze.Fade");
+/// 仅由临时预备路径关闭系统过渡时打的标记，方便退出或看门狗兜底恢复
+const QUIET: PCWSTR = w!("DeskGlaze.Quiet");
 
 /// 交给动画线程；线程不可用时返回原命令，由调用者直接执行
 pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
@@ -92,9 +94,6 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
 pub fn stop() {
     arm(false);
     shield_down(0, false);
-    // 只挂了遮罩的窗口没有 MARK，rescue 认不出来：系统动画在这里恢复
-    let v = std::mem::take(&mut *PREP.lock().unwrap());
-    for (id, ..) in v { quiet(hw(id), false); }
     if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); }
     rescue();
 }
@@ -105,6 +104,7 @@ pub fn rescue() {
     unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
         if !GetPropW(h, MARK).0.is_null() { fade(h, false); }
         if calmed(h) { calm(h, false); }
+        else if !GetPropW(h, QUIET).0.is_null() { quiet(h, false); }
         true.into()
     }
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
@@ -250,9 +250,16 @@ fn veil_note(h: HWND) -> String {
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
     // 预先关掉的一直关着，由 calm() 统一恢复
-    if !on && calmed(h) { return true; }
+    if !on {
+        unsafe { let _ = RemovePropW(h, QUIET); }
+        if calmed(h) { return true; }
+    }
     let v = BOOL::from(on);
-    unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) }.is_ok()
+    let ok = unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) }.is_ok();
+    if on && ok && !calmed(h) {
+        unsafe { let _ = SetPropW(h, QUIET, Some(HANDLE(1 as _))); }
+    }
+    ok
 }
 /// 离开作用域时必定恢复
 struct Quiet(HWND);

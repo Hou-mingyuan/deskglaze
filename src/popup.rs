@@ -675,6 +675,17 @@ impl App {
     }
     /// 商店里有图片正在加载或淡入时每秒 30 帧，都好了就停
     fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } }
+    /// 九宫格应用面板的可用逻辑边界 (left, top, right, bottom)，扣除常显的侧边/底部 Dock 与顶栏
+    pub(crate) fn apps_bounds(&self) -> (f32, f32, f32, f32) {
+        let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+        let gap = 6.0;
+        let c = &self.cfg;
+        let side = |pos: u8| if c.dock_on() && c.dock_pos == pos && !c.autohide { self.dock.reserve(c) } else { 0.0 };
+        let (l, r) = (side(1) + gap, sw - side(2) - gap);
+        let t = c.top_reserve(self.bar.blocked) + gap;
+        let b = sh - self.floor(true) - gap;
+        (l, t, r, b)
+    }
     /// 圆角：没有指定时，液态玻璃更圆；设置是普通窗口
     pub fn pop_rad(&self, k: &Kind) -> f32 {
         let soft = self.pop_look(k).0 == crate::config::LIQUID;
@@ -739,13 +750,8 @@ impl App {
         let full = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 2;
         let spot = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 6;
         let apps_pos = if matches!(p.kind, Kind::Apps) && !full { self.cfg.apps_pos } else { 0 };
-        let (x, y) = if apps_pos > 0 {
-            let gap = 6.0;
-            let c = &self.cfg;
-            let side = |pos: u8| if c.dock_on() && c.dock_pos == pos && !c.autohide { self.dock.reserve(c) } else { 0.0 };
-            let (l, r) = (side(1) + gap, sw - side(2) - gap);
-            let t = c.top_reserve(self.bar.blocked) + gap;
-            let b = sh - self.floor(true) - gap;
+        let apps_box = (apps_pos > 0).then(|| self.apps_bounds());
+        let (x, y) = if let Some((l, t, r, b)) = apps_box {
             let idx = apps_pos - 1;
             let vx = match idx % 3 { 0 => l, 1 => (l + r - w) / 2.0, _ => r - w };
             let vy = match idx / 3 { 0 => t, 1 => (t + b - h) / 2.0, _ => b - h };
@@ -769,7 +775,13 @@ impl App {
                 At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
             }
         };
-        let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
+        let (x, y) = if let Some((l, t, r, b)) = apps_box {
+            (x.clamp(l - M, (r - w - M).max(l - M)), y.clamp(t - M, (b - h - M).max(t - M)))
+        } else if matches!(p.at, At::Free(..)) {
+            (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0))
+        } else {
+            (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
+        };
         let was = (p.surf.w, p.surf.h);
         // 从打开它的地方滑出来；铺满屏幕的只淡入
         let (ux, uy) = match apps_pos {
