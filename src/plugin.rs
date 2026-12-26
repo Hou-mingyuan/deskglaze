@@ -218,6 +218,8 @@ pub struct Plugin {
     pub opts: Vec<(String, String)>,
     pub name: String,
     pub desc: String,
+    /// 分类，和商店里的一样
+    pub tag: String,
     pub version: String,
     /// 至少需要的能力版本，没写是 0
     pub api: u32,
@@ -321,6 +323,7 @@ impl Plugin {
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
+                "tag" => p.tag = v.into(),
                 "version" => p.version = ver(v),
                 "api" => p.api = n,
                 "permissions" => p.perms = perms(v),

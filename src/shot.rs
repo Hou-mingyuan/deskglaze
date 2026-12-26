@@ -344,7 +344,8 @@ pub fn run() {
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
             "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
             // 商店：选分类、输入搜索词
-            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.parse().unwrap_or(0))))); pump(200); }
+            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.into())))); pump(200); }
+            "plugkind" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugKind(v.into())))); pump(200); }
             "storefind" => { with(|a| a.in_prefs(|a| { a.run(popup::Act::PlugFocus("find".into())); for c in v.encode_utf16() { a.pop_char(c); } })); pump(200); }
             // 插件面板：打开、执行动作、输入文字后回车
             "ui" => { with(|a| { let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.open_panel(v, popup::At::Mid(w / 2.0)); }); uiwait(); }
