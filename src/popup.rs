@@ -2231,7 +2231,8 @@ impl App {
             _ => {}
         }
         let switch = matches!(&a, Act::Launch(t, _) if !t.starts_with(':')) || matches!(a, Act::App(_) | Act::Activate(_) | Act::NoteOpen(..));
-        if switch { self.step_out(); }
+        // 内置命令（截图、锁屏等）也要先从铺满屏幕的游戏手里接过焦点
+        if switch || matches!(a, Act::Launch(..)) { self.step_out(); }
         // 设置是独立窗口，执行其他操作时不关闭；马上要切到或启动目标应用时不把焦点还回旧窗口，保留前台放行权
         if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop_ex(!switch); }
         match a {

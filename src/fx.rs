@@ -1752,6 +1752,9 @@ struct Fx { rx: Receiver<Cmd>, gpu: Option<Gpu>, queue: std::collections::VecDeq
 /// 显卡资源空闲这么久才释放：留久一点，隔一会儿再点标题栏按钮时不必重建，赶得上手速
 const IDLE: Duration = Duration::from_secs(12);
 
+/// 还原之后前台没有动过（或者空着），才需要再切一次
+fn front_stuck(now: HWND, was: HWND, h: HWND) -> bool { now != h && (now == was || now.0.is_null()) }
+
 fn plain(c: &Cmd) {
     // 自检时还原窗口不抢主人的焦点
     #[cfg(feature = "shot")]
@@ -2045,16 +2048,15 @@ impl Fx {
         let _f = Fade(h);
         let _sh = ShieldGuard(h.0 as isize, shielded);
         *done = true;
+        let was = unsafe { GetForegroundWindow() };
         plain(c);
         let t = Instant::now();
         while !there(h) || frame(h).is_none() {
             if t.elapsed() > Duration::from_millis(500) { return skip(c, "500 毫秒内窗口没有露面"); }
             std::thread::sleep(Duration::from_millis(3));
         }
-        // ShowWindowAsync 刚完成还原时再补一次前台确认，避免还原后停在别的窗口后面
-        if !open && !cfg!(feature = "shot") && unsafe { GetForegroundWindow() } != h {
-            tasks::activate(h.0 as isize);
-        }
+        // 还原是异步的，做完再确认一次前台，免得停在别的窗口后面。等的时候主人切到了别处，就不拉回来
+        if !open && !cfg!(feature = "shot") && front_stuck(unsafe { GetForegroundWindow() }, was, h) { tasks::activate(h.0 as isize); }
         let g = self.gpu.as_ref().unwrap();
         let mut cap = Cap::new(g, h)?;
         cap.fresh = 6;
@@ -2141,6 +2143,13 @@ mod tests {
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0, side: 0, off: 0.0 };
 
+    #[test]
+    fn restore_keeps_the_window_you_moved_to() {
+        let w = |n: isize| HWND(n as _);
+        assert!(front_stuck(w(1), w(1), w(7)) && front_stuck(w(0), w(1), w(7)));
+        // 已经在前台，或者主人切到了别处
+        assert!(!front_stuck(w(7), w(1), w(7)) && !front_stuck(w(2), w(1), w(7)));
+    }
     #[test]
     fn sifts_repeats() {
         let f = Fx { rx: channel().1, gpu: None, queue: Default::default(), cur: (7, Cmd::Min(7, S).kind()), began: Instant::now() };

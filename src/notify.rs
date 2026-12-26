@@ -54,7 +54,12 @@ pub fn local(app: &str, exe: &str, banner: bool) {
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
-pub fn opened_match(mut f: impl FnMut(&Note) -> bool) { FRESH.lock().unwrap().retain(|n| !f(n)); }
+pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
+    // 判断时可能要向系统查应用路径，不能一直锁着队列：先抄一份出来比
+    let all = FRESH.lock().unwrap().clone();
+    let hit: Vec<Note> = all.into_iter().filter(|n| f(n)).collect();
+    if !hit.is_empty() { FRESH.lock().unwrap().retain(|n| !hit.contains(n)); }
+}
 /// 主人已经切到这个程序：代记的那条不用留了
 pub fn seen(exe: &str) {
     if exe.is_empty() { return; }
@@ -316,9 +321,13 @@ pub fn activate_launch(id: u32, aumid: String, args: String, fallback_win: Optio
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let ok = if aumid.contains('!') {
-            CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
-                .and_then(|mgr| mgr.ActivateApplication(&HSTRING::from(&aumid), &HSTRING::from(&args), AO_NONE))
-                .is_ok()
+            match packed(&aumid) {
+                Packed::Com(clsid) => invoke_toast_activator(&clsid, &aumid, &args),
+                Packed::Args => CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                    .and_then(|mgr| mgr.ActivateApplication(&HSTRING::from(&aumid), &HSTRING::from(&args), AO_NONE))
+                    .is_ok(),
+                Packed::Plain => false,
+            }
         } else if let Some(clsid) = toast_clsid(&aumid) {
             invoke_toast_activator(&clsid, &aumid, &args)
         } else {
@@ -355,6 +364,60 @@ pub fn activate_tag(id: u32, aumid: String, tag: String, exe: Option<String>, fa
         send(Cmd::Remove(id));
         CoUninitialize();
     });
+}
+
+/// 商店应用怎么接通知里的参数
+#[derive(Debug, PartialEq)]
+enum Packed {
+    /// 清单里登记了通知激活器
+    Com(GUID),
+    /// 真正的 UWP：参数作为启动参数交给应用
+    Args,
+    /// 打包的桌面程序又没登记激活器：参数会变成命令行，可能被当成文件名，只能单纯打开
+    Plain,
+}
+fn packed(aumid: &str) -> Packed {
+    let read = || {
+        let (family, app) = aumid.split_once('!')?;
+        Some(packed_of(&std::fs::read_to_string(package_dir(family)?.join("AppxManifest.xml")).ok()?, app))
+    };
+    read().unwrap_or(Packed::Plain)
+}
+fn packed_of(xml: &str, app: &str) -> Packed {
+    let found = xml.match_indices("<Application").find_map(|(i, t)| {
+        let s = &xml[i + t.len()..];
+        // <Applications> 不是
+        if !s.starts_with(|c: char| c.is_ascii_whitespace()) { return None; }
+        let a = attrs(s);
+        a.iter().any(|x| x.0 == "Id" && x.1.eq_ignore_ascii_case(app)).then(|| (a, &s[..s.find("</Application>").unwrap_or(s.len())]))
+    });
+    let Some((a, body)) = found else { return Packed::Plain };
+    if let Some(i) = body.find("ToastActivatorCLSID") {
+        let id = attrs(&body[i..]).first().map(|x| x.1.trim().trim_matches(['{', '}']));
+        return id.and_then(|c| unsafe { CLSIDFromString(&HSTRING::from(format!("{{{c}}}"))) }.ok()).map_or(Packed::Plain, Packed::Com);
+    }
+    // 桌面程序的入口固定是 Windows.FullTrustApplication 这类，或者改用 RuntimeBehavior 声明、不写入口
+    let uwp = a.iter().any(|x| x.0 == "EntryPoint" && !x.1.to_ascii_lowercase().starts_with("windows."))
+        && !a.iter().any(|x| x.0.ends_with("RuntimeBehavior") && !x.1.eq_ignore_ascii_case("windowsApp"));
+    if uwp { Packed::Args } else { Packed::Plain }
+}
+fn package_dir(family: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
+    let family = HSTRING::from(family);
+    let (mut n, mut len) = (0u32, 0u32);
+    unsafe {
+        let _ = GetPackagesByPackageFamily(&family, &mut n, None, &mut len, None);
+        if n == 0 || len == 0 { return None; }
+        let (mut names, mut buf) = (vec![PWSTR::null(); n as usize], vec![0u16; len as usize]);
+        if GetPackagesByPackageFamily(&family, &mut n, Some(names.as_mut_ptr()), &mut len, Some(PWSTR(buf.as_mut_ptr()))).is_err() { return None; }
+        let full = PCWSTR(names.first()?.0);
+        let mut k = 0u32;
+        let _ = GetPackagePathByFullName(full, &mut k, None);
+        if k == 0 { return None; }
+        let mut dir = vec![0u16; k as usize];
+        if GetPackagePathByFullName(full, &mut k, Some(PWSTR(dir.as_mut_ptr()))).is_err() { return None; }
+        Some(String::from_utf16_lossy(&dir[..dir.iter().position(|c| *c == 0).unwrap_or(dir.len())]).into())
+    }
 }
 
 /// 读取应用注册的 Toast COM 激活器 CLSID：优先注册表 AppUserModelId\CustomActivator，再查开始菜单快捷方式（缓存 60 秒失配重扫）
@@ -837,6 +900,29 @@ mod tests {
         assert_eq!(unescape("a&amp;b&lt;c&gt;&quot;&apos;&#65;&#x42;"), "a&b<c>\"'AB");
         // 不成对、不认识的原样留着
         assert_eq!(unescape("a&b; &nope; & &#xZZ; &"), "a&b; &nope; & &#xZZ; &");
+    }
+
+    #[test]
+    fn packed_apps() {
+        let x = r#"<Package><Applications>
+          <Application Id="Desk" Executable="a.exe" EntryPoint="Windows.FullTrustApplication"><Extensions/></Application>
+          <Application EntryPoint="Windows.FullTrustApplication" Id="Mail"><desktop:ToastNotificationActivation ToastActivatorCLSID="cf57ab46-9d90-5e9d-b5ec-b13a74e5b68f"/></Application>
+          <Application Id="Win32" Executable="b.exe" uap10:RuntimeBehavior="win32App" uap10:TrustLevel="mediumIL"></Application>
+          <Application Id="Uwp" Executable="c.exe" EntryPoint="Demo.App"></Application></Applications></Package>"#;
+        assert_eq!(packed_of(x, "Desk"), Packed::Plain);
+        assert_eq!(packed_of(x, "mail"), Packed::Com(GUID::from_u128(0xcf57ab46_9d90_5e9d_b5ec_b13a74e5b68f)));
+        assert_eq!(packed_of(x, "Win32"), Packed::Plain);
+        assert_eq!(packed_of(x, "Uwp"), Packed::Args);
+        assert_eq!(packed_of(x, "None"), Packed::Plain);
+    }
+    /// 读本机商店应用的清单，只读不启动。手动运行
+    #[test]
+    #[ignore]
+    fn packed_real() {
+        for a in ["Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App", "No.Such_8wekyb3d8bbwe!App"] {
+            println!("{a} {:?}", packed(a));
+        }
+        assert_eq!(packed("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Packed::Plain);
     }
 
     #[test]
