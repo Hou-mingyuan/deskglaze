@@ -1698,6 +1698,35 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 if self.plugins.drain(self.ctl) {
+                    let sets_out = std::mem::take(&mut self.plugins.sets_out);
+                    if !sets_out.is_empty() {
+                        let editing = self.prefs_mut().and_then(|p| {
+                            let id = p.page.as_ref().filter(|id| id.as_str() != crate::store::PAGE)?;
+                            let k = p.focus.as_deref().filter(|k| !k.starts_with(':')).or(match &p.drag {
+                                Some((_, popup::Act::PlugSlide(k))) => Some(k.as_str()),
+                                _ => None,
+                            })?;
+                            Some((id.clone(), k.to_string()))
+                        });
+                        let mid_plug_edit = editing.is_some();
+                        let mut dirty = false;
+                        for (id, k, v) in sets_out {
+                            if editing.as_ref().is_some_and(|(eid, ek)| *eid == id && *ek == k) { continue; }
+                            let cur = self.cfg.val(&id, &k).or_else(|| {
+                                self.plugins.list.iter().find(|p| p.id == id)
+                                    .and_then(|p| p.fields.iter().find(|f| f.key == k))
+                                    .map(|f| f.def.as_str())
+                            });
+                            if cur != Some(v.as_str()) {
+                                self.cfg.put(&id, &k, v);
+                                dirty = true;
+                            }
+                        }
+                        if dirty && !mid_plug_edit {
+                            self.cfg.save();
+                            self.plugins.set(&self.cfg.sets);
+                        }
+                    }
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });
                     self.draw_bars();
                     self.island_update();
