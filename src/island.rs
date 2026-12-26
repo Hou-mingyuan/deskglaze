@@ -18,6 +18,8 @@ const LINE: f32 = 24.0;
 const TALL: f32 = 164.0;
 /// 插件声明了 bare（不要标题、画布也上岛）时最多多高；屏幕矮的话还会再收
 const TALL_BARE: f32 = 340.0;
+/// 收起时画布的逻辑高度：胶囊的高矮随外观变，画布总在正中间，放不下就等比缩小
+const THIN: f32 = 26.0;
 /// 歌词换句滑动的秒数
 pub const SLIDE: f64 = 0.42;
 const GREEN: u32 = 0x30D158;
@@ -1151,9 +1153,9 @@ impl App {
                         let p = &plugins[k];
                         if !p.isle_draw().is_empty() {
                             let iw = p.isle_w();
-                            let ck = (r.w / iw).clamp(0.01, 1.0);
+                            let ck = (r.w / iw).min(r.h / THIN).clamp(0.01, 1.0);
                             let dw = iw * ck;
-                            let cr = R::new(r.x + (r.w - dw) / 2.0, r.y, dw, r.h);
+                            let cr = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - THIN * ck) / 2.0, dw, THIN * ck);
                             g.ink.set(if soft && !lit { 2 } else { 1 });
                             // 伸缩途中图片按最终大小取，不必每帧重新读一份
                             crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
