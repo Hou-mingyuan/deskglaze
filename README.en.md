@@ -134,31 +134,6 @@ cargo build --release
 
 The program is built to `target\release\deskglaze.exe`. Put it in one folder with `dist\恢复系统任务栏.cmd`, and it is ready to use.
 
-## ⚠️ Known limitations
-
-<details>
-<summary>Click to expand</summary>
-
-- By default, liquid glass edges refract the wallpaper only and windows are just blurred. Turn on “Real liquid glass” to refract windows too
-- Real liquid glass uses noticeably more memory (in one comparison, about 90 MB → 135–151 MB)
-- Whether the island's progress bar can be dragged depends on the player: QQ Music does not let the system seek, so there it is display only
-- The island's weather goes online only after you enter a city; the city name and its coordinates are sent to Open-Meteo
-- With multiple monitors, tray icons, the dynamic island, notification banners and the settings window appear on one screen only (you choose which): apps can look up just one position for a tray icon
-- Desktop WeChat, Feishu and similar apps draw their own popups instead of sending system notifications: when their icon blinks, the notification center can only record "new message" without the content, and their own popups still appear
-- Notification banners do not support buttons or quick replies; use the system notification center for those
-- While DeskGlaze shows its own banners, it turns off each app's "Show notification banners" switch in Windows Settings (only the ones that were on; notifications still reach the system notification center) and puts them back when you quit or turn the option off. After a crash the watchdog restores them, or run `deskglaze.exe --restore`
-- Clicking a notification: if the app put a link in it (QQ does), the link is opened, which takes you to that conversation; otherwise the app is opened
-- The genie effect covers windows controlled from the Dock, title bar buttons and every way of minimizing (Win+D, Win+↓ and so on); windows closed with Alt+F4 and windows with their own transparency do not get it
-- While the genie effect is on, maximizing and restoring down from the keyboard (such as Win+↑) have no system transition; doing it with the mouse is not affected. It comes back when DeskGlaze exits
-- Battery levels are not available for mice and headsets on a 2.4 GHz receiver
-- When the Win key opens the app panel, it still opens the Start menu while a window running as administrator is in front: Windows does not let normal programs intercept its keys
-- Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
-- Minimizing, maximizing, restoring and closing windows that run as administrator requires “Allow control of administrator windows”. Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click “Remove administrator helper”. Standard (non-administrator) accounts are not supported
-- Explorer keeps running (the desktop and file management need it), so its memory use does not go away
-- The tray, progress bars, jump lists, notification detection and notification links rely on undocumented system behavior and may need updates after major Windows releases
-
-</details>
-
 ## 💖 Acknowledgements
 
 The design draws on publicly shared ideas from MacDock, glassbar, WiMac, AetherShell, ManagedShell and RetroBar. No code was copied from them.
