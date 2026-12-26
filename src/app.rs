@@ -1269,21 +1269,22 @@ impl App {
             Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) => *h,
             _ => 0,
         };
-        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.sub.is_some() && h != 0 {
             if self.is_sub_child(h) { return self.in_sub_child(h, |a| a.route(e)); }
             if self.is_sub(h) { return self.in_sub(|a| a.route(e)); }
             match &e {
-                // 菜单开着时，键盘归菜单；点面板别处只收起菜单
-                Ev::Key(_, k) if self.is_pop(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
-                Ev::Char(..) if self.is_pop(h) => return,
-                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
+                // 菜单开着时，键盘归菜单；点面板或设置窗口别处只收起菜单
+                Ev::Key(_, k) if self.is_pop(h) || self.is_prefs(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
+                Ev::Char(..) if self.is_pop(h) || self.is_prefs(h) => return,
+                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h) || self.is_prefs(h); if self.eat { return; } }
                 Ev::Wheel(..) => { self.cancel_menu_sub(); self.sub = None; }
+                Ev::Blur(_) if self.is_prefs(h) => { self.cancel_menu_sub(); self.sub = None; }
                 _ => {}
             }
         } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
             return self.in_pop_child(h, |a| a.route(e));
         }
+        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
         self.route(e)
     }
@@ -1811,6 +1812,10 @@ impl App {
     pub fn open_sub(&mut self, m: Vec<Mi>, x: i32, y: i32) {
         let Some(p) = &self.pop else { return };
         let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
+        self.open_sub_at(m, at);
+    }
+    /// 在指定位置打开子菜单（右键菜单或下拉菜单），宿主窗口不关闭
+    pub fn open_sub_at(&mut self, m: Vec<Mi>, at: At) {
         self.pop_fx();
         let Ok(s) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return };
         self.sub = Some(Popup::new(Kind::Menu(m), s, at));

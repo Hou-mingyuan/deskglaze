@@ -804,6 +804,16 @@ fn exe_matches(proc_path: &str, want: &str) -> bool {
     if proc_path.eq_ignore_ascii_case(want) { return true; }
     !want.contains(['\\', '/']) && std::path::Path::new(proc_path).file_name().and_then(|s| s.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(want))
 }
+/// 可能是应用主窗口的预备候选：排除不可调大小、置顶、工具窗口及无标题的内部隐藏辅助窗口（如 Chromium 的 Chrome_WidgetWin_0），
+/// 避免给不会显示出来的辅助窗口误挂 DeskGlaze.Shield 遮住真实主窗口。
+unsafe fn prep_candidate(h: HWND) -> bool {
+    can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool())
+        && maybe_main(h)
+        && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0)
+        && !menuish(h)
+        && style(h) as u32 & WS_EX_TOPMOST.0 == 0
+        && GetWindowTextLengthW(h) > 0
+}
 /// 用户点击 Dock / 菜单启动某个程序：若该程序已有进程在运行且主窗口藏在托盘或最小化，
 /// 提前遮罩/隐藏它，避免单实例唤醒时走 LateVeil 而偶发闪一帧完整界面。
 pub fn prep_exe(exe: &str) -> bool {
@@ -812,7 +822,7 @@ pub fn prep_exe(exe: &str) -> bool {
     let mut pids: Vec<u32> = Vec::new();
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let (want, seen, pids) = &mut *(lp.0 as *mut (&str, Vec<u32>, Vec<u32>));
-        if can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool()) && maybe_main(h) && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0) && !menuish(h) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 {
+        if prep_candidate(h) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
             if pid != 0 && !seen.contains(&pid) {
@@ -837,7 +847,7 @@ fn prep_pid(pid: u32) -> bool {
         let (pid, out) = &mut *(lp.0 as *mut (u32, Vec<isize>));
         let mut wpid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut wpid));
-        if wpid == *pid && can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool()) && maybe_main(h) && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0) && !menuish(h) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 {
+        if wpid == *pid && prep_candidate(h) {
             out.push(h.0 as isize);
         }
         true.into()
@@ -882,7 +892,7 @@ fn early() -> bool {
     // 没等到「销毁了」的通知就消失的窗口不再留着
     let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
     let mut left = false;
-    for (id, t, done, faded) in v {
+    for (id, t, done, _faded) in v {
         let h = hw(id);
         // 已经藏好的一直留到它露面：收在托盘里的应用（ChatGPT、飞书）隔多久再打开都接得住。
         // 万一漏掉了「显示了」的通知，由 sweep() 兜底放出来
