@@ -131,6 +131,8 @@ fn close_start() -> bool {
     }
     true
 }
+/// 桌面、开始菜单这类系统界面：本来就铺满整块屏，不算全屏或最大化的窗口
+pub fn is_shell(class: &str) -> bool { matches!(class, "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging") }
 /// 窗口正铺满它所在的整块屏
 fn fills(h: HWND) -> bool {
     let (mut r, mut i) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
@@ -297,6 +299,10 @@ impl App {
     /// 当前这块屏上最前面的窗口。只有一块屏时就是前台窗口；没有时为 0
     pub fn front(&self) -> isize {
         if self.rest.is_empty() || self.fg != 0 && mon_of(self.fg) == self.mon { return self.fg; }
+        self.recent()
+    }
+    /// 这块屏上最近用过、还露着的应用窗口；没有时为 0
+    pub fn recent(&self) -> isize {
         self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
     }
 
@@ -308,7 +314,7 @@ impl App {
         let h = f.0 as isize;
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         let own = h != 0 && taskbar::pid_of(f) == std::process::id();
-        let shell = h == 0 || matches!(tasks::class_of(f).as_str(), "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging");
+        let shell = h == 0 || is_shell(&tasks::class_of(f));
         // 顶栏自动隐藏、Dock 悬浮时不占地方，最大化的无边框窗口正好铺满整块屏，这不是全屏
         let c = &self.cfg;
         let free = c.bar_on() && c.bar_autohide || c.dock_on() && c.dock_float && !c.autohide;

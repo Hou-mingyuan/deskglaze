@@ -8,7 +8,7 @@ use crate::popup::*;
 use crate::tasks;
 use crate::*;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
@@ -265,6 +265,8 @@ pub struct Dock {
     pub duck: bool,
     /// 有窗口正往图标里收：收起着的先探出来接
     pub peek: bool,
+    /// 自动隐藏：鼠标刚离开，等到这时再收起；中途回来就不收
+    stay: Option<Instant>,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -312,7 +314,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -331,7 +333,7 @@ impl Dock {
         self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && !self.peek) { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
@@ -415,6 +417,10 @@ pub fn unread(t: &str) -> Option<String> {
 /// `ITaskbarList3::SetOverlayIcon` 叠加图标是否应视为未读红点：
 /// 主流桌面浏览器会用叠加图标贴多账号/配置文件头像而非未读通知（已安装的 Chromium PWA 含 `._crx_` 除外）
 pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
+    !is_browser(exe) || aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+}
+/// 是不是主流的桌面浏览器
+pub fn is_browser(exe: &str) -> bool {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
     const BROWSERS: &[&str] = &[
         "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "opera.exe",
@@ -423,8 +429,7 @@ pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
         "sogouexplorer.exe", "quark.exe", "ucbrowser.exe", "thorium.exe", "helium.exe",
         "yandex.exe",
     ];
-    if !BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b)) { return true; }
-    aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+    BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b))
 }
 
 /// 各应用的先后。now 是刚才列着的，可能拖动过，照它的来；其余的在别的虚拟桌面上，留在原来的位置，切回去时不会乱
@@ -433,6 +438,14 @@ fn keep_order(was: &[String], now: &[&str]) -> Vec<String> {
     let mut v: Vec<&str> = was.iter().filter_map(|k| if now.contains(&k.as_str()) { next.next() } else { Some(k) }).collect();
     v.extend(next);
     v.into_iter().map(String::from).collect()
+}
+
+/// 等着收起时多久看一次鼠标
+const STAY_MS: u32 = 60;
+/// 等着收起的 Dock 接下来等到什么时候，None 是不用再等。back：鼠标回到图标上了，由它自己撑着；over：还在 Dock 的范围里，重新计时
+fn stay_next(stay: Option<Instant>, now: Instant, back: bool, over: bool, wait: Duration) -> Option<Instant> {
+    let t = stay?;
+    if back { None } else if over { Some(now + wait) } else { (now < t).then_some(t) }
 }
 
 impl App {
@@ -1276,6 +1289,28 @@ impl App {
         if self.dock.duck { p.sunk() } else { p }
     }
 
+    /// 鼠标离开了 Dock。自动隐藏时先不收：手稍微滑出去一点，还来得及回来
+    pub fn dock_left(&mut self) {
+        self.dock.mouse = None;
+        self.dock.dirty = true;
+        if self.cfg.autohide && !self.dock.hidden() && self.cfg.hide_wait > 0.0 {
+            self.dock.stay = Some(Instant::now() + Duration::from_secs_f32(self.cfg.hide_wait));
+            self.timer(T_STAY, STAY_MS);
+        }
+    }
+    /// 等着收起的 Dock 到时间没有。鼠标在它和屏幕边缘之间的空隙里也算没离开
+    pub fn stay_check(&mut self) {
+        let mut wait = false;
+        self.each(|a| {
+            let over = live_cursor() && a.dock.cursor_over();
+            let next = stay_next(a.dock.stay, Instant::now(), a.dock.mouse.is_some() || !a.cfg.autohide, over, Duration::from_secs_f32(a.cfg.hide_wait));
+            if next.is_none() && a.dock.stay.is_some() { a.dock.dirty = true; }
+            a.dock.stay = next;
+            wait |= next.is_some();
+        });
+        if !wait { self.untimer(T_STAY); }
+    }
+
     /// 从别处拖着东西经过 Dock 或顶栏
     pub fn drag_over(&mut self, h: isize, x: i32, y: i32) {
         let mut on = None;
@@ -1497,6 +1532,19 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn stays_a_while_after_mouse_leaves() {
+        let (t, w) = (Instant::now(), Duration::from_millis(400));
+        let ms = |n| t + Duration::from_millis(n);
+        let stay = Some(t + w);
+        // 没在等；还没到时间；到时间了
+        assert_eq!(stay_next(None, t, false, true, w), None);
+        assert_eq!(stay_next(stay, ms(399), false, false, w), stay);
+        assert_eq!(stay_next(stay, ms(400), false, false, w), None);
+        // 停在 Dock 下方的空隙里：一直不收；回到图标上：交还给 mouse
+        assert_eq!(stay_next(stay, ms(900), false, true, w), Some(ms(1300)));
+        assert_eq!(stay_next(stay, ms(100), true, true, w), None);
     }
     #[test]
     fn overlay_badge_skips_browser_profiles() {

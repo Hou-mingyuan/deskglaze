@@ -866,6 +866,53 @@ pub fn run() {
             }
             // 设置窗口、Dock 的缩放和占位
             "geo" => with(|a| say(format!("缩放 {} 底边可见占用 {:.0} 可预留 {} 设置窗口 {:?} Dock 窗口 {:?}", a.scale, a.floor(true), a.cfg.dock_room(), a.prefs.as_ref().map(|p| (p.surf.x, p.surf.y, p.surf.w, p.surf.h)), (a.dock.surf.w, a.dock.surf.h)))),
+            // 自动隐藏：鼠标离开后先等一会儿再收，中途回来就不收
+            "stay" => {
+                let mut h = 0;
+                let enter = |a: &mut app::App| { a.dock.mouse = Some((a.dock.center(0), a.dock.top())); a.dock.dirty = true; };
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 0; h = a.dock.surf.hwnd.0 as isize; enter(a); });
+                pump(700);
+                let mut s = vec![];
+                let mut look = |n: &str| with(|a| s.push(format!("{n} {}", if a.dock.risen() { "露着" } else if a.dock.hidden() { "收起" } else { "半路" })));
+                look("鼠标在上面");
+                emit(Ev::Leave(h)); pump(250); look("离开 0.25 秒");
+                with(enter); pump(900); look("回来 0.9 秒");
+                emit(Ev::Leave(h)); pump(1200); look("离开 1.2 秒");
+                say(format!("Dock 等待收起: {}", s.join("；")));
+            }
+            // 顶栏在窗口最大化时加深：前台是桌面，后面没有窗口、有普通窗口、有铺满的窗口
+            "desktop" => unsafe {
+                let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let desk = FindWindowW(w!("Progman"), None).map_or(0, |h| h.0 as isize);
+                let mut s = vec![];
+                with(|a| {
+                    a.cfg.bar_max = 1;
+                    let q = a.screen;
+                    for (n, some, b) in [("没有窗口", false, 300), ("普通窗口", true, 300), ("铺满的窗口", true, q.bottom - q.top)] {
+                        let _ = SetWindowPos(h, None, q.left, if b == 300 { q.top + 200 } else { q.top }, q.right - q.left, b, SWP_NOACTIVATE | SWP_NOZORDER);
+                        a.wins = if some { vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), title: "t".into(), mon: a.mon, ..Default::default() }] } else { vec![] };
+                        (a.fg, a.mru) = (0, vec![]);
+                        a.fit();
+                        (a.fg, a.mru) = (desk, vec![desk, h.0 as isize]);
+                        a.fit();
+                        s.push(format!("{n} {}", if a.bar.over.is_some() { "加深" } else { "不变" }));
+                    }
+                });
+                say(format!("点了桌面（窗口 {desk:#x}）后顶栏: {}", s.join("；")));
+                let _ = DestroyWindow(h);
+            },
+            // 灵动岛上去掉、恢复正在播放的应用。先用 fake:1 假装在播放
+            "hush" => {
+                let mut s = vec![];
+                for _ in 0..3 {
+                    with(|a| s.push(a.isle_now().0));
+                    with(|a| a.run(popup::Act::IsleHush(false, "QQMusic.exe".into(), "QQ 音乐".into())));
+                    pump(300);
+                }
+                say(format!("去掉 / 恢复播放器后岛的主活动: {s:?}"));
+            }
             // 完全透明、不接收鼠标的窗口放到不同位置，检查 Dock 是否判定被挡
             "cover" => unsafe {
                 let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();

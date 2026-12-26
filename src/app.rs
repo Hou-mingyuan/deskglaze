@@ -58,6 +58,8 @@ pub const T_PEEK: usize = 33;
 pub const T_GLANCE: usize = 34;
 /// 拖着的图标在另一个正中停够了，松手就合成一组
 pub const T_MERGE: usize = 35;
+/// 鼠标离开了自动隐藏的 Dock，看它回不回来
+pub const T_STAY: usize = 41;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
@@ -666,7 +668,7 @@ impl App {
         if self.away() { return self.home(|a| a.anim()); }
         let bar = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full);
         let open = self.island.as_ref().is_some_and(|i| i.open);
-        let isle = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none()) && (self.plugins.at(plugin::Place::Island).any(|p| p.anim) || open);
+        let isle = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none()) && (self.plugins.at(plugin::Place::Island).any(|p| p.anim) || open) && self.isle_hears();
         let run = !self.full && (bar.is_some() || isle) && media::playing() && !sys::saver();
         crate::beat::want(run);
         self.dance = run;
@@ -1103,6 +1105,8 @@ impl App {
         let k = self.cfg.bar_max;
         let mut n = None;
         let f = if k != 0 { self.front() } else { 0 };
+        // 点了桌面、打开了开始菜单：看它们后面的窗口，否则没有最大化的窗口顶栏也会变色
+        let f = if f != 0 && view::is_shell(&tasks::class_of(tasks::hw(f))) { self.recent() } else { f };
         if self.cfg.bar_on() && !self.full && f != 0 {
             let h = tasks::hw(f);
             let (s, mut r) = (self.screen, RECT::default());
@@ -1227,7 +1231,8 @@ impl App {
                     a.bar.step(&a.cfg.o, busy);
                     a.draw_bar();
                     if was != a.bar.hidden() {
-                        if !a.away() { a.eq = None; a.isle_top(); }
+                        // 岛融在顶栏里时，顶栏收起后要换回自己的底色
+                        if !a.away() { a.eq = None; a.isle_top(); a.island_draw(); }
                         a.plug_tick();
                     }
                 });
@@ -1412,6 +1417,7 @@ impl App {
                 self.untimer(T_LEAVE);
                 self.each(|a| a.leave_check());
             }
+            Ev::Timer(T_STAY) => self.stay_check(),
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); self.each(|a| a.check_reserve()); }
@@ -1542,7 +1548,7 @@ impl App {
         } else if self.bar.mouse && over_bar && self.cfg.bar_autohide && self.bar.hover.is_none() {
             self.timer(T_LEAVE, 220);
         }
-        if self.dock.mouse.is_some() && self.dock.drag.is_none() && !over_dock { self.dock.mouse = None; self.dock.dirty = true; }
+        if self.dock.mouse.is_some() && self.dock.drag.is_none() && !over_dock { self.dock_left(); }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
         let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
         if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }
@@ -1706,7 +1712,7 @@ impl App {
                 self.draw_prefs();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
-            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
+            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 if self.plugins.drain(self.ctl) {
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });

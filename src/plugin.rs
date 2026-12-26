@@ -45,6 +45,10 @@ pub const ISLE: &str = "island";
 /// 「允许显示在灵动岛」和「活动的先后」存成这两个键；带冒号，不会和插件自己声明的设置重名
 pub const ISLE_ON: &str = ":isle";
 pub const ISLE_ORDER: &str = ":order";
+/// 官方灵动岛的设置：哪些应用的播放、进度不上岛（见 hush_list），视频要不要上岛
+pub const ISLE_NOPLAY: &str = ":noplay";
+pub const ISLE_NOJOB: &str = ":nojob";
+pub const ISLE_VIDEO: &str = ":video";
 /// 先后里代表正在播放的音乐
 pub const ISLE_MUSIC: &str = ":music";
 /// 活动有多要紧：只当小圆点、可以占住胶囊、出现时短暂弹出
