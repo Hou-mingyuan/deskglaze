@@ -1755,13 +1755,21 @@ impl App {
             let k = f.key.clone();
             match &f.ctl {
                 Ctl::Switch => r.switch(&f.name, "", v == "1", Act::PlugSet(k, if v == "1" { "0" } else { "1" }.into())),
-                Ctl::Slider { lo, hi, unit, .. } => { let n = v.parse().unwrap_or(*lo); r.slide_at(&f.name, (n - lo) / (hi - lo), &format!("{n} {unit}"), Act::PlugSlide(k)); }
+                Ctl::Slider { lo, hi, unit, .. } => {
+                    let held = p.slid.filter(|_| matches!(&p.drag, Some((_, Act::PlugSlide(key))) if key == &k));
+                    let n = held.unwrap_or_else(|| v.parse().unwrap_or(*lo));
+                    let position = (n as f64 - *lo as f64) / (*hi as f64 - *lo as f64);
+                    r.slide_at(&f.name, position as f32, &format!("{n} {unit}"), Act::PlugSlide(k));
+                }
                 Ctl::Choice(c) => r.seg(&f.name, r.l(), &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())),
                 Ctl::Color => {
                     let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
                     r.dots(&f.name, &cs, u32::from_str_radix(v.trim_start_matches('#'), 16).ok(), |c| Act::PlugSet(k.clone(), c.map(|c| format!("#{c:06X}")).unwrap_or_default()));
                 }
-                Ctl::Text => r.field(&f.name, v, p.focus.as_ref() == Some(&k), Act::PlugFocus(k)),
+                Ctl::Text => {
+                    let focused = p.focus.as_ref() == Some(&k);
+                    r.field(&f.name, p.draft.as_deref().filter(|_| focused).unwrap_or(v), focused, Act::PlugFocus(k));
+                }
             }
         }
         r.end();
@@ -2077,8 +2085,9 @@ impl App {
         unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
         match a {
             Act::ModGrip(_) if moved => self.mod_apply(),
-            Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) => { let c = self.cfg.clone(); self.apply(&c); }
-            Act::WinSize(_) => self.cfg.save(),
+            Act::PlugSlide(k) => self.plug_slid(&k),
+            Act::Slide(_) | Act::PlugGrip(_) => { let c = self.cfg.clone(); self.apply(&c); }
+            Act::WinSize(_) => { self.cfg_unsaved = !self.cfg.save(); }
             _ => {}
         }
     }
@@ -2148,6 +2157,9 @@ impl App {
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
         // 搜索不改设置，只收起光标
         if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
+        if let (Some(id), Some(v)) = (p.page.clone(), p.draft.take()) {
+            self.cfg.put(&id, &k, v);
+        }
         let c = self.cfg.clone();
         self.apply(&c);
     }
@@ -2179,18 +2191,29 @@ impl App {
             self.glide.wheel.set(None);
             return self.draw_pop();
         }
-        let def = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.clone()).unwrap_or_default();
-        let mut v = self.cfg.val(&id, &k).map(String::from).unwrap_or(def);
+        let mut v = p.draft.take().unwrap_or_else(|| {
+            self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
+                .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
+        });
         f(&mut v);
-        self.cfg.put(&id, &k, v.chars().filter(|c| !c.is_control()).take(300).collect());
+        let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
+        if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
+        else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }
         self.draw_pop();
     }
     /// 拖动插件滑块：只改数值，松手后插件才重新载入
     pub fn plug_slide(&mut self, k: &str, v: f32) {
         let Some(id) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
         let Some(Ctl::Slider { lo, hi, step, .. }) = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.ctl.clone()) else { return };
-        let n = (lo + ((v * (hi - lo)) / step).round() * step).clamp(lo, hi);
-        self.cfg.put(&id, k, format!("{}", (n * 100.0).round() / 100.0));
+        let n = plugin::snap(lo, hi, step, lo as f64 + v as f64 * (hi as f64 - lo as f64));
+        if let Some(p) = self.prefs_mut() { p.slid = Some(n); }
+    }
+    pub fn plug_slid(&mut self, k: &str) {
+        let Some(p) = self.prefs_mut() else { return };
+        let (Some(id), Some(n)) = (p.page.clone(), p.slid.take()) else { return };
+        let old = self.cfg.clone();
+        self.cfg.put(&id, k, n.to_string());
+        self.apply(&old);
     }
 
     // ---------- 修改 ----------
@@ -2231,6 +2254,7 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugFocus(k) => {
+                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { self.commit(); }
                 if let Some(p) = self.prefs_mut() {
                     if k == FIND { (p.finding, p.sel) = (true, 0); if !p.find.is_empty() { p.scroll = 0.0; } }
                     p.focus = Some(k);
@@ -2239,7 +2263,10 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugSet(k, v) => self.cfg.put(&page, &k, v),
-            Act::PlugReset => self.cfg.sets.retain(|s| s.0 != page),
+            Act::PlugReset => {
+                self.plugins.reset_sets(&page);
+                self.cfg.sets.retain(|s| s.0 != page);
+            }
             Act::Reload => return self.reload(),
             Act::PlugReload => { self.plug_reload(true); return self.draw_pop(); }
             Act::StoreTab(i) => { if let Some(p) = self.prefs_mut() { (p.shop, p.scroll) = (i, 0.0); } return self.draw_pop(); }

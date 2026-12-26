@@ -52,7 +52,7 @@ fn op(s: &str) -> Option<Op> {
             let a = nums!(7);
             let f = word().filter(|s| crate::panel::name_ok(s))?;
             if a[0..4].iter().any(|n| n.abs() > 4000.0) || a[2] == 0.0 || a[3] <= 0.0 || !(1.0..=64.0).contains(&a[4]) || !(1.0..=64.0).contains(&a[5]) || !(0.0..a[4].floor() * a[5].floor()).contains(&a[6]) { return None; }
-            let deg = word().and_then(|s| s.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|d| d.rem_euclid(360.0)).unwrap_or(0.0);
+            let deg = word().and_then(|s| s.parse::<f64>().ok()).filter(|n| n.is_finite()).map(|d| d.rem_euclid(360.0) as f32).unwrap_or(0.0);
             Op::Sprite(a, f.into(), deg)
         }
         "img" => {
@@ -127,6 +127,8 @@ mod tests {
                 Op::Sprite([0.0, 1.0, 20.0, 10.0, 4.0, 2.0, 7.0], "a.png".into(), 0.0),
             ]
         );
+        // 累计旋转很多圈后，先转 f32 再取余会丢掉当前角度。
+        assert_eq!(parse("sprite 0 0 -20 10 4 2 7 a.png 36000000090"), parse("sprite 0 0 -20 10 4 2 7 a.png 90"));
         assert_eq!(pics(&parse("sprite 0 0 20 10 4 2 7 a.png; rect 0 0 1 1 1 fg; img 0 0 30 20 0 b.png"), 1.0, 1.5).collect::<Vec<_>>(), [("a.png", 128), ("b.png", 45)]);
         // 写错的那条跳过，不影响别的
         assert_eq!(parse("; blob 1; rect 1 2 3; circle NaN 1 1 fg; circle inf 1 1 fg; circle 1 1 1 red; circle 1 1 1 #12; poly 1 fg 1 1 2; poly 1 fg 1 1; text 0 0 1 1 9 l fg ; line 0 0 1 1 1 fg").len(), 1);
