@@ -213,6 +213,60 @@ pub fn start_rect() -> Option<RECT> {
     }
 }
 
+/// 几何与样式判定：是不是应用自己画的贴边置顶消息弹窗（如 QQ、微信、飞书、Telegram 等的右下角/角落通知卡片）
+pub fn is_floating_popup_window(r: RECT, mon: RECT, scale: f32, ex: u32, non_taskbar: bool, is_menu: bool) -> bool {
+    if is_menu || ex & WS_EX_TOPMOST.0 == 0 || !non_taskbar { return false; }
+    let s = scale.max(0.5);
+    let (w, h) = ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s);
+    if !(120.0..=640.0).contains(&w) || !(40.0..=320.0).contains(&h) { return false; }
+    let dl = (r.left - mon.left) as f32 / s;
+    let dr = (mon.right - r.right) as f32 / s;
+    let dt = (r.top - mon.top) as f32 / s;
+    let db = (mon.bottom - r.bottom) as f32 / s;
+    let near_corner = (dl <= 120.0 || dr <= 120.0) && (dt <= 420.0 || db <= 420.0);
+    let top_center = dt <= 160.0 && (((r.left + r.right) - (mon.left + mon.right)).abs() as f32 / (2.0 * s)) <= 140.0;
+    near_corner || top_center
+}
+
+/// 该桌面程序此刻是否已在屏幕上显示着自己的浮动消息弹窗（用于避免闪烁代记与原生自绘弹窗同时出现）
+pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
+    if cfg!(feature = "shot") || exe.is_empty() { return false; }
+    struct Probe<'a> { exe: &'a str, exclude: &'a [isize], me: u32, found: bool }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let p = &mut *(l.0 as *mut Probe<'_>);
+        if p.found { return false.into(); }
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return true.into(); }
+        let id = h.0 as isize;
+        if p.exclude.contains(&id) { return true.into(); }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 { return true.into(); }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top { return true.into(); }
+        let pid = crate::taskbar::pid_of(h);
+        if pid == 0 || pid == p.me { return true.into(); }
+        if !exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(p.exe)) { return true.into(); }
+        if cloaked(h) != 0 { return true.into(); }
+        let st = GetWindowLongW(h, GWL_STYLE) as u32;
+        let non_taskbar = !GetPropW(h, w!("ITaskList_Deleted")).0.is_null()
+            || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
+            || st & WS_THICKFRAME.0 == 0;
+        let is_menu = class_of(h) == "#32768";
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return true.into(); }
+        let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.0;
+        if is_floating_popup_window(r, info.rcMonitor, scale, ex, non_taskbar, is_menu) {
+            p.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut probe = Probe { exe, exclude: exclude_wins, me: std::process::id(), found: false };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut _ as isize)); }
+    probe.found
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = exe.to_lowercase();
@@ -776,6 +830,22 @@ fn appsfolder_exe(t: &str) -> Option<String> {
         CoTaskMemFree(Some(p.0 as _));
         s.filter(|s| s.to_lowercase().ends_with(".exe"))
     }
+}
+
+/// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
+pub fn aumid_exe(aumid: &str) -> Option<String> {
+    if aumid.is_empty() || aumid.contains('!') { return None; }
+    let norm = aumid.replace('/', "\\");
+    if norm.contains(":\\") { return Some(norm); }
+    let key = norm.to_ascii_lowercase();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
+    let mut g = cache.lock().unwrap();
+    if g.len() >= 128 { g.clear(); }
+    g.insert(key, found.clone());
+    found
 }
 
 // ---------- 启动 ----------
@@ -1850,6 +1920,24 @@ mod tests {
             let sz = size.expect("minimized window should still provide a DWM thumbnail");
             assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
+    }
+
+    #[test]
+    fn floating_popup_window_classifier() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let top = WS_EX_TOPMOST.0;
+        // 典型右下角消息弹窗（如 QQ 364×100 @ 1.25x = 455×125 物理像素）
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, false));
+        // 堆叠在右下角上方的第 2-3 条弹窗 & 顶部居中弹窗
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1000, right: 2540, bottom: 1125 }, mon, 1.25, top, true, false));
+        assert!(is_floating_popup_window(RECT { left: 1050, top: 40, right: 1510, bottom: 140 }, mon, 1.25, top, true, false));
+        // 较大的悬停资料卡（322×456 逻辑像素）、主窗口、屏幕中央对话框、右键菜单、非置顶窗都不误判
+        assert!(!is_floating_popup_window(RECT { left: 2121, top: 858, right: 2524, bottom: 1428 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 600, top: 200, right: 1900, bottom: 1100 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 1050, top: 620, right: 1510, bottom: 740 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, true));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, 0, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, false, false));
     }
 }
 

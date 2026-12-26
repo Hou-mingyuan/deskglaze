@@ -879,6 +879,16 @@ pub fn target_for(key: &str) -> Option<(isize, u32)> {
         .find(|i| active(i) && i.cbmsg != 0 && matches_key(key, &i.exe, &i.aumid))
         .map(|i| (i.hwnd, i.uid))
 }
+/// 从后台/通知回退路径单击唤醒指定托盘图标（左键按下 + 抬起）
+pub fn wake(hwnd: isize, uid: u32) -> bool {
+    let icon = ICONS.lock().unwrap().iter().find(|i| i.hwnd == hwnd && i.uid == uid && i.cbmsg != 0).cloned();
+    let Some(icon) = icon else { return false };
+    let mut p = POINT::default();
+    unsafe { let _ = GetCursorPos(&mut p); }
+    click(&icon, 0, Phase::Down, p.x, p.y);
+    click(&icon, 0, Phase::Up, p.x, p.y);
+    true
+}
 /// 写回绘制后的位置
 pub fn set_rects(v: &[Icon]) {
     for i in ICONS.lock().unwrap().iter_mut() {

@@ -160,6 +160,79 @@ fn accept_up(kind: &Kind, b: u8, pressed: &mut bool, dragging: bool) -> bool {
     std::mem::take(pressed)
 }
 
+/// 点通知切到应用后短暂忽略该程序的任务栏/托盘闪烁（毫秒），避免激活过渡期误弹「有新消息」
+const NOTE_OPEN_GRACE_MS: u128 = 3000;
+/// 同一应用刚发过真实系统通知后的闪烁去重窗口（100ns FILETIME 单位：15 秒）
+const SYS_NOTE_DEDUP_FT: i64 = 15 * 10_000_000;
+/// 闪烁代记合并等待时长（毫秒）：给同毫秒到达的系统通知或应用自绘弹窗留出落定时间，消除双弹窗与竞态误弹
+const ALERT_DEFER_MS: u128 = 220;
+
+fn is_pwa_aumid(aumid: &str) -> bool { aumid.contains("_crx_") || aumid.contains("-pwa") }
+
+fn recently_opened(log: &[(String, Instant)], exe: &str, now: Instant) -> bool {
+    !exe.is_empty() && log.iter().any(|(e, t)| e.eq_ignore_ascii_case(exe) && now.saturating_duration_since(*t).as_millis() < NOTE_OPEN_GRACE_MS)
+}
+
+fn is_recent_system_note(n: &Note, now_ft: i64) -> bool {
+    n.is_system() && n.time > 0 && now_ft.saturating_sub(n.time) <= SYS_NOTE_DEDUP_FT
+}
+
+/// 同应用开着多个窗口时，用窗口标题中除去应用名后的有效片段与通知标题/正文做通用子串匹配（返回最长匹配字符数）
+fn title_match_score(win_title: &str, app: &str, note_title: &str, note_body: &str) -> usize {
+    let hay = format!("{}\n{}", note_title.to_lowercase(), note_body.to_lowercase());
+    if hay.trim().is_empty() { return 0; }
+    let app_low = app.trim().to_lowercase();
+    let wt_low = win_title.to_lowercase();
+    let mut best = 0usize;
+    for seg in win_title.split(" - ").flat_map(|s| s.split(" — ")).flat_map(|s| s.split(" | ")) {
+        let s = seg.trim().to_lowercase();
+        let chars = s.chars().count();
+        if chars < 2 || (!app_low.is_empty() && s == app_low) { continue; }
+        if hay.contains(&s) { best = best.max(chars); }
+    }
+    let nt = note_title.trim().to_lowercase();
+    if nt.chars().count() >= 2 && (app_low.is_empty() || nt != app_low) && wt_low.contains(&nt) {
+        best = best.max(nt.chars().count());
+    }
+    best
+}
+
+/// 为通知选出最合适的已运行窗口：先按精确 AUMID 匹配（UWP/MSIX/PWA/Chrome），
+/// 再按桌面程序 exe 匹配；同应用多窗口时优先正在闪烁的，其次标题与通知内容最贴合的，最后按最近使用（MRU）
+fn pick_note_window(wins: &[tasks::Win], flash: &std::collections::HashSet<isize>, mru: &[isize], aumid: &str, exe: Option<&str>, note_hint: Option<(&str, &str, &str)>) -> Option<isize> {
+    let mut cand: Vec<isize> = if !aumid.is_empty() && !aumid.contains(":\\") {
+        wins.iter().filter(|w| !w.aumid.is_empty() && w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd).collect()
+    } else {
+        vec![]
+    };
+    if cand.is_empty() && !is_pwa_aumid(aumid) {
+        if let Some(exe) = exe.filter(|e| !e.is_empty()) {
+            if !aumid.is_empty() && !aumid.contains(":\\") {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && (w.aumid.is_empty() || w.aumid.eq_ignore_ascii_case(aumid))).map(|w| w.hwnd).collect();
+            } else {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe) && !is_pwa_aumid(&w.aumid)).map(|w| w.hwnd).collect();
+            }
+            if cand.is_empty() {
+                cand = wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd).collect();
+            }
+        }
+    }
+    if cand.is_empty() { return None; }
+    let flashing: Vec<isize> = cand.iter().copied().filter(|h| flash.contains(h)).collect();
+    let pool = if !flashing.is_empty() { flashing } else { cand };
+    let pool = if pool.len() > 1 {
+        if let Some((app, title, body)) = note_hint {
+            let scored: Vec<(isize, usize)> = pool.iter().map(|&h| {
+                let sc = wins.iter().find(|w| w.hwnd == h).map_or(0, |w| title_match_score(&w.title, app, title, body));
+                (h, sc)
+            }).collect();
+            let top = scored.iter().map(|x| x.1).max().unwrap_or(0);
+            if top > 0 { scored.into_iter().filter(|x| x.1 == top).map(|x| x.0).collect() } else { pool }
+        } else { pool }
+    } else { pool };
+    mru.iter().find(|h| pool.contains(h)).copied().or_else(|| pool.first().copied())
+}
+
 pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
@@ -540,7 +613,8 @@ impl App {
         self.dock.dirty = true;
     }
 
-    pub fn close_pop(&mut self) {
+    pub fn close_pop(&mut self) { self.close_pop_ex(true); }
+    fn close_pop_ex(&mut self, restore_fg: bool) {
         self.tray_menu = None;
         self.untimer(T_TRAY_MENU);
         self.untimer(T_APPS_TIP);
@@ -556,7 +630,7 @@ impl App {
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
-        if front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
+        if restore_fg && front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
         // 正在处理右键菜单时 sub 里换进来的是面板，不能动
         if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
         drop(p);
@@ -625,19 +699,166 @@ impl App {
         let _ = std::fs::write(config::dir().join("dump.txt"), o);
     }
 
-    /// 打开已经在运行的程序：有窗口就切过去；收在托盘里的点它的托盘图标，跟主人自己点一样
-    fn open_exe(&mut self, exe: &str) {
-        if let Some(h) = self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| w.hwnd) { return self.win_show(h); }
-        let i = tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| (i.hwnd, i.uid));
-        match i { Some((h, u)) => self.tray_click(h, u, 0), None => tasks::launch(exe, "") }
+    /// 解析通知对应的桌面程序路径：优先直接取路径或 AppsFolder 目标，其次从已匹配窗口/托盘反查（排除 UWP 宿主）
+    fn note_exe(&self, aumid: &str) -> Option<String> {
+        if let Some(e) = tasks::aumid_exe(aumid) { return Some(e); }
+        if aumid.is_empty() { return None; }
+        let real_exe = |e: &str| (!e.is_empty() && !e.to_ascii_lowercase().ends_with("\\applicationframehost.exe")).then(|| e.to_string());
+        self.wins.iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).and_then(|w| real_exe(&w.exe))
+            .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.aumid.eq_ignore_ascii_case(aumid)).and_then(|i| real_exe(&i.exe)))
     }
-    /// 应用用闪烁提醒有新消息：记进通知中心，并弹横幅
+    fn note_matches_exe(&self, n: &Note, exe: &str) -> bool {
+        if exe.is_empty() || n.aumid.is_empty() || n.plug().is_some() { return false; }
+        if n.aumid.eq_ignore_ascii_case(exe) { return true; }
+        self.note_exe(&n.aumid).is_some_and(|e| e.eq_ignore_ascii_case(exe))
+    }
+    fn remember_note_open(&mut self, exe: &str) {
+        if exe.is_empty() { return; }
+        let now = Instant::now();
+        self.note_opened.retain(|(e, t)| !e.eq_ignore_ascii_case(exe) && now.saturating_duration_since(*t).as_millis() < NOTE_OPEN_GRACE_MS);
+        self.note_opened.push((exe.to_ascii_lowercase(), now));
+    }
+    fn is_fg_exe(&self, exe: &str) -> bool {
+        if self.wins.iter().any(|w| w.hwnd == self.fg && w.exe.eq_ignore_ascii_case(exe)) { return true; }
+        if cfg!(feature = "shot") { return false; }
+        let f = unsafe { GetForegroundWindow() };
+        if f.0.is_null() { return false; }
+        let fh = f.0 as isize;
+        if self.wins.iter().any(|w| w.hwnd == fh && w.exe.eq_ignore_ascii_case(exe)) { return true; }
+        let pid = taskbar::pid_of(f);
+        pid != 0 && pid != std::process::id() && tasks::exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(exe))
+    }
+    /// 同一应用正显示着或刚收到过真实系统通知，则不必再用「有新消息」重复提醒
+    fn has_recent_sys_note(&self, exe: &str) -> bool {
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_system() && self.note_matches_exe(n, exe)) {
+            return true;
+        }
+        let fresh: Vec<Note> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).cloned().collect();
+        if fresh.iter().any(|n| self.note_matches_exe(n, exe)) { return true; }
+        let now_ft = notify::now_filetime();
+        let recent: Vec<Note> = notify::LIST.lock().unwrap().iter().filter(|n| is_recent_system_note(n, now_ft)).cloned().collect();
+        recent.iter().any(|n| self.note_matches_exe(n, exe))
+    }
+    /// 该应用此刻是否在屏幕上挂着自己的贴边浮动消息弹窗（QQ、微信、飞书、Telegram 等自绘通知卡）
+    pub fn has_own_popup(&self, exe: &str) -> bool {
+        let exclude: Vec<isize> = self.wins.iter().map(|w| w.hwnd).collect();
+        tasks::has_floating_popup(exe, &exclude)
+    }
+    /// 真实系统通知到达时，清掉同一应用代记的「有新消息」（含正在显示的通用横幅与待落定队列），避免重复提醒或双卡片
+    pub fn dedup_local_notes(&mut self) {
+        let fresh_sys: Vec<String> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).map(|n| n.aumid.clone()).collect();
+        if fresh_sys.is_empty() { return; }
+        let mut seen_aumids: Vec<String> = vec![];
+        for aumid in fresh_sys {
+            if seen_aumids.iter().any(|a| a.eq_ignore_ascii_case(&aumid)) { continue; }
+            seen_aumids.push(aumid.clone());
+            let Some(exe) = self.note_exe(&aumid) else { continue };
+            self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
+            notify::seen(&exe);
+            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && n.aumid.eq_ignore_ascii_case(&exe)) {
+                self.toast = None;
+                self.untimer(T_TOAST);
+            }
+        }
+    }
+    /// 点击通知：有协议链接走链接；有 launch 参数交给应用激活器直达对应页面；
+    /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
+    fn open_note(&mut self, id: u32, m: String) {
+        self.leave = self.sub.is_some();
+        let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
+        let go = notify::open_action_now(id);
+        let pwa = is_pwa_aumid(&m);
+        let exe = self.note_exe(&m);
+        let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
+        // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
+        let win_hit = pick_note_window(&self.wins, &self.flash, &self.mru, &m, exe.as_deref(), hint);
+        let tray_hit = (!pwa).then(|| {
+            exe.as_deref().and_then(tray::target_for).or_else(|| tray::target_for(&m))
+        }).flatten();
+        let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
+        let m_cmp = m.clone();
+        let same_app = |n: &Note| {
+            if n.aumid.is_empty() || n.plug().is_some() { return false; }
+            if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
+            if is_pwa_aumid(&n.aumid) { return false; }
+            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
+        };
+        // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
+        notify::opened_match(same_app);
+        if let Some(e) = &exe {
+            self.pending_alerts.retain(|(p, _)| !p.eq_ignore_ascii_case(e));
+            if !pwa { notify::seen(e); }
+            self.remember_note_open(e);
+        }
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if same_app(n)) {
+            self.toast = None;
+            self.untimer(T_TOAST);
+        }
+        self.flash.retain(|h| {
+            !self.wins.iter().any(|w| {
+                w.hwnd == *h
+                    && ((!m.is_empty() && !m.contains(":\\") && w.aumid.eq_ignore_ascii_case(&m))
+                        || (!pwa && exe.as_deref().is_some_and(|e| w.exe.eq_ignore_ascii_case(e) && !is_pwa_aumid(&w.aumid))))
+            })
+        });
+        match go {
+            Some(notify::Open::Protocol(u)) => {
+                notify::dismiss_ui(id);
+                return notify::follow(id, u, m, win_hit, tray_hit);
+            }
+            Some(notify::Open::Launch(args)) if !m.is_empty() => {
+                notify::dismiss_ui(id);
+                return notify::activate_launch(id, m, args, win_hit, tray_hit);
+            }
+            Some(notify::Open::Tag(tag)) if !m.is_empty() && (win_hit.is_some() || tray_hit.is_some()) => {
+                notify::dismiss_ui(id);
+                return notify::activate_tag(id, m, tag, exe, win_hit, tray_hit);
+            }
+            _ => {}
+        }
+        notify::send(notify::Cmd::Remove(id));
+        if m.is_empty() { return; }
+        if let Some(h) = win_hit { return self.win_show(h); }
+        match tray_hit {
+            Some((h, u)) => self.tray_click(h, u, 0),
+            None => tasks::launch(&notify::target(&m), ""),
+        }
+    }
+    /// 应用用闪烁提醒有新消息：短暂合并去抖后落定，给同刻到达的系统通知或应用自绘弹窗留出时间
     pub fn alert(&mut self, exe: &str) {
-        if !self.cfg.tray_notes || exe.is_empty() || self.wins.iter().any(|w| w.hwnd == self.fg && w.exe.eq_ignore_ascii_case(exe)) { return; }
+        if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(exe) { return; }
+        if recently_opened(&self.note_opened, exe, Instant::now()) || self.has_recent_sys_note(exe) { return; }
+        if cfg!(feature = "shot") { return self.commit_alert(exe); }
+        if !self.pending_alerts.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe)) {
+            self.pending_alerts.push((exe.to_string(), Instant::now()));
+        }
+        notify::poll();
+        let wait = self.pending_alerts.iter().map(|(_, t)| ALERT_DEFER_MS.saturating_sub(t.elapsed().as_millis())).min().unwrap_or(ALERT_DEFER_MS);
+        self.timer(T_ALERT, (wait as u32).max(16));
+    }
+    pub fn flush_alerts(&mut self) {
+        let now = Instant::now();
+        let mut ready = vec![];
+        let mut keep = vec![];
+        for (exe, at) in std::mem::take(&mut self.pending_alerts) {
+            if now.saturating_duration_since(at).as_millis() >= ALERT_DEFER_MS { ready.push(exe); } else { keep.push((exe, at)); }
+        }
+        self.pending_alerts = keep;
+        if let Some(wait) = self.pending_alerts.iter().map(|(_, t)| ALERT_DEFER_MS.saturating_sub(now.saturating_duration_since(*t).as_millis())).min() {
+            self.timer(T_ALERT, (wait as u32).max(16));
+        } else {
+            self.untimer(T_ALERT);
+        }
+        for exe in ready { self.commit_alert(&exe); }
+    }
+    fn commit_alert(&mut self, exe: &str) {
+        if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(exe) { return; }
+        if recently_opened(&self.note_opened, exe, Instant::now()) || self.has_recent_sys_note(exe) { return; }
+        let banner = !self.has_own_popup(exe);
         let name = self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w))
             .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| i.name()))
             .unwrap_or_else(|| std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().into());
-        notify::local(&name, exe);
+        notify::local(&name, exe, banner);
     }
 
     // ---------- 横幅 ----------
@@ -651,6 +872,7 @@ impl App {
         let n = { let mut f = notify::FRESH.lock().unwrap(); if f.is_empty() { None } else { Some(f.remove(0)) } };
         let Some(n) = n else { return };
         if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { return self.next_toast(); }
+        if n.is_local() && self.has_own_popup(&n.aumid) { return self.next_toast(); }
         if !self.cfg.own_toasts || self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
         self.show_note(n);
     }
@@ -2007,9 +2229,10 @@ impl App {
             Act::CloseWin(h) => { self.win_close(*h); return; }
             _ => {}
         }
-        if matches!(a, Act::Launch(..) | Act::App(_) | Act::Activate(_)) { self.step_out(); }
-        // 设置是独立窗口，执行其他操作时不关闭
-        if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop(); }
+        let switch = matches!(&a, Act::Launch(t, _) if !t.starts_with(':')) || matches!(a, Act::App(_) | Act::Activate(_) | Act::NoteOpen(..));
+        if switch { self.step_out(); }
+        // 设置是独立窗口，执行其他操作时不关闭；马上要切到或启动目标应用时不把焦点还回旧窗口，保留前台放行权
+        if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop_ex(!switch); }
         match a {
             Act::Launch(t, x) if t.starts_with(':') => self.command(&t, &x),
             Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
@@ -2105,16 +2328,7 @@ impl App {
                     tasks::bin_async(HWND(ui as _));
                 });
             }
-            Act::NoteOpen(id, m) => {
-                self.leave = self.sub.is_some();
-                // 应用给了链接就打开链接（比如直接到那个会话），没给才只是打开应用
-                let go = notify::link(id);
-                // 人已经过去了：这个应用排着队的、正显示着的横幅都收掉，不然点完会接着弹下一条
-                notify::opened(&m);
-                if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.aumid == m) { self.toast = None; self.untimer(T_TOAST); }
-                notify::send(notify::Cmd::Remove(id));
-                if let Some(u) = go { notify::follow(u, m); } else if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
-            }
+            Act::NoteOpen(id, m) => self.open_note(id, m),
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),
             _ => {}
@@ -2912,5 +3126,54 @@ mod tests {
         assert_eq!(cascade_pos(1700.0, 1880.0, 200.0, 180.0, 120.0, 1920.0, 1080.0), (1516.0 - M, 195.0 - M));
         // 靠屏幕底部放不下：自动向上收齐不越屏
         assert_eq!(cascade_pos(400.0, 580.0, 1020.0, 180.0, 140.0, 1920.0, 1080.0), (584.0 - M, 934.0 - M));
+    }
+    #[test]
+    fn note_window_picker_handles_desktop_uwp_pwa_and_mru() {
+        let win = |hwnd, exe: &str, aumid: &str, title: &str| tasks::Win { hwnd, exe: exe.into(), aumid: aumid.into(), title: title.into(), ..Default::default() };
+        let wins = vec![
+            win(10, "C:\\Apps\\Antigravity.exe", "", "DeskGlaze Capybara 插件优化 - Antigravity"),
+            win(11, "C:\\Apps\\Antigravity.exe", "", "OtherRepo - Antigravity"),
+            win(20, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "Chrome", "GitHub - Google Chrome"),
+            win(21, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "Chrome._crx_mail", "Mail"),
+            win(30, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "Microsoft.Settings_8wekyb3d8bbwe!App", "设置"),
+            win(31, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "OpenAI.Codex_2p2nqsd0c76g0!App", "Codex"),
+        ];
+        let mut flash = std::collections::HashSet::new();
+        let mru = vec![20, 11, 10];
+        // 桌面 Electron 应用无窗口 AUMID，通过反查的 exe 命中，且无标题提示时按 MRU 选最近用过的
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("c:\\apps\\antigravity.exe"), None), Some(11));
+        // 多窗口且通知正文提到另一窗口的工作区/会话标题时，精准切到匹配的那一扇
+        assert_eq!(
+            pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("c:\\apps\\antigravity.exe"), Some(("Antigravity", "Antigravity", "Agent finished: DeskGlaze Capybara 插件优化"))),
+            Some(10)
+        );
+        // 若另一扇窗口正在闪烁，优先切到正在闪烁的那扇
+        flash.insert(10);
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "electron.app.Antigravity", Some("C:\\Apps\\Antigravity.exe"), None), Some(10));
+        // 普通 Chrome 与 PWA 互相隔离；未打开的 PWA 不误切到普通 Chrome
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome._crx_mail", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(21));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Chrome._crx_closed", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), None);
+        // UWP / MSIX 按精确 AUMID 匹配，不误命中同为 ApplicationFrameHost 的其他应用
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "OpenAI.Codex_2p2nqsd0c76g0!App", None, None), Some(31));
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "Other.Uwp_8wekyb3d8bbwe!App", None, None), None);
+        // 闪烁代记（路径直接作 aumid）也能按 exe 命中并避开 PWA
+        assert_eq!(pick_note_window(&wins, &flash, &mru, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+    }
+    #[test]
+    fn note_open_grace_and_recent_system_dedup() {
+        let t0 = Instant::now();
+        let log = vec![("c:\\apps\\antigravity.exe".to_string(), t0)];
+        assert!(recently_opened(&log, "C:\\Apps\\Antigravity.exe", t0 + Duration::from_millis(500)));
+        assert!(!recently_opened(&log, "C:\\Apps\\Antigravity.exe", t0 + Duration::from_millis(3500)));
+        assert!(!recently_opened(&log, "C:\\Apps\\Weixin.exe", t0 + Duration::from_millis(500)));
+
+        let now = 200_000_000_000i64;
+        let sys = Note { id: 100, app: "A".into(), aumid: "electron.app.Antigravity".into(), title: "t".into(), body: "b".into(), time: now - 5 * 10_000_000 };
+        let old = Note { time: now - 30 * 10_000_000, ..sys.clone() };
+        let loc = Note { id: 0xF000_0001, aumid: "C:\\Apps\\Antigravity.exe".into(), ..sys.clone() };
+        assert!(is_recent_system_note(&sys, now));
+        assert!(!is_recent_system_note(&old, now));
+        assert!(!is_recent_system_note(&loc, now));
     }
 }
