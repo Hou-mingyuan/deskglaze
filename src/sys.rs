@@ -25,6 +25,8 @@ fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
     unsafe { RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
 }
+/// Windows「设置 → 辅助功能 → 文本大小」，1 是没改过
+pub fn text_scale() -> f32 { reg_dw(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100).clamp(100, 225) as f32 / 100.0 }
 fn reg_bin(k: PCWSTR, v: PCWSTR) -> Vec<u8> {
     let mut b = vec![0u8; 4096];
     let mut n = b.len() as u32;

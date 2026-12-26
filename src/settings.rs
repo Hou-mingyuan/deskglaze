@@ -847,6 +847,10 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            r.head(t!("set.ui"));
+            r.slide(t!("set.ui.scale"), "ui_scale", pc);
+            r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
+            r.note(t!("set.ui.note"));
             return;
         }
         if r.sec == 3 {
@@ -1001,8 +1005,9 @@ impl App {
             r.flip(t!("set.dock.hide"), "autohide");
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
+                r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
                 r.note(t!("set.dock.hide.note"));
-            }
+            } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
             r.flip(t!("set.previews"), "previews");
             if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
             r.flip(t!("set.labels"), "labels");
@@ -1396,6 +1401,7 @@ impl App {
 
     fn sec_anim(&self, r: &mut Rows) {
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
+        r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
@@ -1406,7 +1412,15 @@ impl App {
         let key = self.cfg.apps_key();
         r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
         if !self.hot_bad.is_empty() { r.note(&t!("set.hotkey.bad", self.hot_bad.join(t!("set.sep")))); }
-        if key == "win" { r.note(t!("set.hotkey.win.note")); }
+        if key != "win" { return; }
+        r.note(t!("set.hotkey.win.note"));
+        // 管理员窗口在前台时要靠助手
+        if !crate::admin::useful() { return; }
+        if !self.cfg.admin { r.note(t!("set.hotkey.win.admin")); } else if crate::admin::stale() {
+            r.note(t!("set.hotkey.win.old"));
+            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+        }
     }
 
     fn tab_keys(&self, r: &mut Rows) {
@@ -1764,7 +1778,7 @@ impl App {
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
-        if x.id == plugin::ISLE { self.isle_order(r); }
+        if x.id == plugin::ISLE { self.isle_order(r); self.isle_hush(r); }
         if let Some(cur) = &x.nic {
             let set = |n: &str| Act::PlugSet(plugin::NIC.into(), n.into());
             let all = sys::NICS.lock().unwrap();
@@ -1822,6 +1836,19 @@ impl App {
         }
         r.end();
         r.note(t!("set.isle.order.note"));
+    }
+
+    /// 灵动岛的设置页：视频要不要上岛，哪些应用的播放、进度不上岛
+    fn isle_hush(&self, r: &mut Rows) {
+        let val = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        r.head(t!("set.isle.hush"));
+        let on = val(plugin::ISLE_VIDEO) == "1";
+        r.switch(t!("set.isle.video"), t!("set.isle.video.sub"), on, Act::PlugSet(plugin::ISLE_VIDEO.into(), if on { "0" } else { "1" }.into()));
+        for (job, k, sub) in [(false, plugin::ISLE_NOPLAY, t!("set.isle.hush.play")), (true, plugin::ISLE_NOJOB, t!("set.isle.hush.job"))] {
+            for (app, name) in crate::island::hush_list(val(k)) { r.switch(name, sub, false, Act::IsleHush(job, app.into(), name.into())); }
+        }
+        r.end();
+        r.note(t!("set.isle.hush.note"));
     }
 
     /// 插件商店：清单、下载源
@@ -2293,6 +2320,13 @@ impl App {
                 self.cfg.plug_shift(&id, d, &row);
             }
             Act::IsleAllow(id) => { let on = self.cfg.val(&id, plugin::ISLE_ON) != Some("0"); self.cfg.put(&id, plugin::ISLE_ON, if on { "0" } else { "1" }.into()); }
+            Act::IsleHush(job, app, name) => {
+                let k = if job { plugin::ISLE_NOJOB } else { plugin::ISLE_NOPLAY };
+                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE, k).unwrap_or(""), &app, &name);
+                self.cfg.put(plugin::ISLE, k, v);
+                self.apply(&old);
+                return self.home(|a| { a.isle_progress(); a.island_update(); a.anim(); });
+            }
             Act::IsleShift(id, d) => {
                 let mut v: Vec<String> = self.plugins.isle_line().into_iter().map(String::from).collect();
                 let Some(a) = v.iter().position(|x| *x == id) else { return };
