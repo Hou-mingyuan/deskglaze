@@ -82,6 +82,7 @@ pub fn run() {
         a.bar.surf.save(&out.join(format!("{n}-bar.bmp")));
         a.dock.surf.save(&out.join(format!("{n}-dock.bmp")));
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
+        for l in &a.layers { l.surf.save(&out.join(format!("{n}-layer-{}.bmp", l.name))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
         // 横幅和右键菜单不会同时出现，存在同一层；若有级联二级菜单一并保存
@@ -418,6 +419,12 @@ pub fn run() {
                 pump(1200);
                 with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
             }
+            // 插件的图层都在哪、多大
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            // 对插件做一个动作：plugact:标识/动作
+            "plugact" => { let (id, x) = v.split_once('/').unwrap_or((v, "")); with(|a| a.plugins.act(a.ctl, id, x, "")); pump(900); }
+            // 图层收滚轮：layerwheel:名字/格数
+            "layerwheel" => { let (n, d) = v.split_once('/').unwrap_or((v, "1")); let mut h = 0; with(|a| h = a.layers.iter().find(|l| l.name == n).map_or(0, |l| l.surf.hwnd.0 as isize)); emit(Ev::Wheel(h, d.parse::<i32>().unwrap_or(1) * 120)); pump(400); }
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们

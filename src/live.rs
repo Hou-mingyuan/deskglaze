@@ -24,7 +24,7 @@ const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// (第几个子进程, 消息)：旧进程迟到的消息不算
@@ -101,6 +101,13 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     }
     e
 }
+/// 图层：没写的不动，v 是 null 就拿掉
+fn layer(m: &JsonObject) -> crate::layer::Put {
+    let name = word(m, "name").chars().take(40).collect();
+    let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
+    let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
+    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), gone: false }
+}
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
     let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
@@ -130,6 +137,7 @@ pub fn parse(s: &str) -> Option<Msg> {
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
         "log" => What::Log(short("level", 8), short("text", 500)),
+        "layer" => What::Layer(layer(&o)),
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -156,6 +164,12 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
                 return false;
             }
             What::Out(n)
+        }
+        // 一秒几十次的挪动，界面忙的时候只留最后的样子
+        What::Layer(mut n) => {
+            let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Layer(o) if x.0 == gen && x.1.id == id && o.name == n.name => Some(o), _ => None });
+            if old.is_some_and(|o| o.join(&mut n)) { return false; }
+            What::Layer(n)
         }
         w => w,
     };
@@ -253,6 +267,22 @@ mod tests {
         assert_eq!((i.w, i.draw.len(), i.bare), (180.0, 2, false));
         let bare = |v: &str| out(&format!(r#"{{"t":"out","id":"a","island":{{"text":"a","bare":{v}}}}}"#)).isle.unwrap().unwrap().bare;
         assert!(bare("true") && !bare("false"));
+    }
+    #[test]
+    fn layers() {
+        let l = |s: &str| match parse(&format!(r#"{{"t":"layer","id":"a","name":"p","v":{s}}}"#)).unwrap().what { What::Layer(l) => l, x => panic!("{x:?}") };
+        let a = l(r#"{"x":5,"draw":["circle 1 1 1 fg","circle 2 2 2 fg"],"hit":false}"#);
+        assert_eq!((a.x, a.y, a.draw.as_ref().unwrap().len(), a.hit, a.gone), (Some(5.0), None, 2, Some(false), false));
+        assert!(l("null").gone);
+        let g = l(r#"{"level":"desktop","glass":18}"#);
+        assert_eq!((g.near, l(r#"{"near":160}"#).near), (None, Some(160.0)));
+        assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
+        let mut v = vec![];
+        let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };
+        for s in [r#"{"x":5}"#, r#"{"x":6,"y":7}"#, "null", r#"{"x":8}"#, r#"{"y":9}"#] { push(&mut v, 1, m(l(s))); }
+        let got: Vec<_> = v.iter().map(|x| match &x.1.what { What::Layer(l) => (l.x, l.y, l.gone), _ => unreachable!() }).collect();
+        assert_eq!(got, [(Some(6.0), Some(7.0), false), (None, None, true), (Some(8.0), Some(9.0), false)]);
     }
     #[test]
     fn reading() {

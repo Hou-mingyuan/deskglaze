@@ -534,7 +534,7 @@ impl App {
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
-        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); let isle = self.home(|a| a.isle_pics()); self.icons.drop_pics(self.prefs.is_some(), &isle); }
+        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
@@ -1217,6 +1217,7 @@ impl App {
     fn is_toast(&self, h: isize) -> bool { self.toast.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
+        if self.layer_mouse(h, "move", 0) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
@@ -1332,6 +1333,7 @@ impl App {
     }
 
     pub fn on_leave(&mut self, h: isize) {
+        if self.layer_mouse(h, "leave", 0) { return; }
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
             if self.dock.drag.is_none() { self.dock.mouse = None; }
@@ -1374,6 +1376,7 @@ impl App {
     }
 
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if self.layer_mouse(h, "down", b) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
         if self.is_isle(h) { return self.island_down(b, x, y); }
@@ -1458,6 +1461,7 @@ impl App {
     }
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if self.layer_mouse(h, "up", b) { return; }
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }

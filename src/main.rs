@@ -3,6 +3,7 @@
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
 #[macro_use]
 mod lang;
+mod layer;
 mod admin;
 mod app;
 mod autostart;

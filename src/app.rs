@@ -58,6 +58,8 @@ pub const T_PEEK: usize = 33;
 pub const T_GLANCE: usize = 34;
 /// 拖着的图标在另一个正中停够了，松手就合成一组
 pub const T_MERGE: usize = 35;
+/// 看一眼布局，告诉用图层的插件
+pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -294,6 +296,8 @@ pub struct App {
     room: Vec<[i32; 4]>,
     /// 从别处拖着东西，正停在哪个应用上
     pub spring: Option<crate::drop::Spring>,
+    /// 插件放在屏幕上的画布
+    pub layers: Vec<crate::layer::Layer>,
     /// 开始菜单最近一次出现
     start_at: Instant,
     pub st: Status,
@@ -492,7 +496,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
-            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, start_at: Instant::now(),
+            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         a.wall();
@@ -644,6 +648,7 @@ impl App {
         self.plug_tick();
         self.island_sync();
         self.anim();
+        self.layer_sync();
     }
 
     /// 音乐动画：音乐条在单独的小图层上逐帧画（beat_tick）；这里只管歌词换句和进度
@@ -1369,6 +1374,7 @@ impl App {
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
             Ev::Timer(T_SPRING) => self.spring_go(),
             Ev::Timer(T_START) => self.start_check(),
+            Ev::Timer(T_LAYER) => self.layer_tick(),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
@@ -1466,6 +1472,7 @@ impl App {
                 if h == self.bar.surf.hwnd.0 as isize { self.bar_down(0, x, y, true); } else if self.on_title(x, y) { self.run(Act::Win(2)); } else { self.on_down(h, 0, x, y); }
             }
             Ev::Wheel(h, d) => {
+                if self.layer_wheel(h, d) { return; }
                 if h == self.bar.surf.hwnd.0 as isize {
                     match self.cfg.bar_wheel {
                         0 => if let (Some(a), Some((v, _))) = (&self.audio, self.st.vol) { a.set(v + d as f32 / 120.0 * 0.02); },
@@ -1491,6 +1498,7 @@ impl App {
                 self.closed_at = Some((k, Instant::now()));
             },
             Ev::Cancel(h) => {
+                if self.layer_mouse(h, "cancel", 0) { return; }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
                 else if self.is_pop(h) && self.apps_drag_cancel(false) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
@@ -1640,6 +1648,7 @@ impl App {
                 let (apps, other) = self.icons.drain(&self.g);
                 if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
                 if other && self.prefs.is_some() { self.draw_prefs(); }
+                if other { self.home(|a| a.layer_draw()); }
                 if other && self.isle_pic_due() { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
                 if apps && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
@@ -1689,6 +1698,7 @@ impl App {
                     self.next_toast();
                     for (t, a) in std::mem::take(&mut self.plugins.opens) { self.command(&t, &a); }
                 }
+                if !self.plugins.puts.is_empty() { self.layer_put(); }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问

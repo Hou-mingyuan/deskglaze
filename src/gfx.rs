@@ -233,6 +233,23 @@ impl Gfx {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
+    /// 动作图里的一格画进 r。b 是补成正方形的整张图，按格子的长宽比算出图真正占的那一块
+    pub fn sprite(&self, b: &ID2D1Bitmap, r: R, (cols, rows, n): (u32, u32, u32), flip: bool) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        unsafe {
+            let z = b.GetSize().width;
+            let (w, h) = (r.w * cols as f32, r.h * rows as f32);
+            let k = z / w.max(h);
+            let (cw, ch) = (r.w * k, r.h * k);
+            let (sx, sy) = ((z - w * k) / 2.0 + (n % cols) as f32 * cw, (z - h * k) / 2.0 + (n / cols) as f32 * ch);
+            let src = D2D_RECT_F { left: sx, top: sy, right: sx + cw, bottom: sy + ch };
+            let mut old = Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            if flip { self.rt.SetTransform(&Matrix3x2 { M11: -old.M11, M31: old.M31 + (2.0 * r.x + r.w) * old.M11, ..old }); }
+            self.rt.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            if flip { self.rt.SetTransform(&old); }
+        }
+    }
     /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
     pub fn image_wide(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_in(b, r, rad, 1.0) }
     pub fn image_in(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w; self.image_part(b, R::new(r.x, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
@@ -656,6 +673,8 @@ pub struct Surface {
     acrylic: Option<Acrylic>,
     /// 普通窗口不置顶
     top: std::cell::Cell<bool>,
+    /// 贴着桌面，在所有窗口下面
+    deep: std::cell::Cell<bool>,
     /// 材质是液态玻璃：打开了「真正的液态玻璃」时用显卡折射代替系统模糊
     pub liquid: std::cell::Cell<bool>,
     #[cfg(feature = "shot")]
@@ -684,11 +703,28 @@ impl Surface {
         self.top.set(false);
         for h in self.under().into_iter().chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
     }
+    /// 改为贴着桌面：在所有窗口下面、桌面图标上面
+    pub fn sink(&self) { self.normal(); self.deep.set(true); self.raise(); }
+    /// 按 Win+D 时桌面会升到最上面，把贴着它的窗口盖住：跟上去，仍旧在它前面一点点
+    pub fn follow(&self) {
+        if !self.deep.get() || !self.shown.get() { return; }
+        unsafe {
+            let (mut h, mut desk) = (self.hwnd, None);
+            while let Ok(p) = GetWindow(h, GW_HWNDPREV) {
+                if IsWindowVisible(p).as_bool() && matches!(crate::tasks::class_of(p).as_str(), "Progman" | "WorkerW") { desk = Some(p); }
+                h = p;
+            }
+            let Some(d) = desk else { return };
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.hwnd, Some(GetWindow(d, GW_HWNDPREV).unwrap_or(HWND_TOP)), 0, 0, 0, 0, f);
+            if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+        }
+    }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
+            let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
             if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
     }
@@ -716,7 +752,7 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -900,7 +936,7 @@ impl Surface {
             if self.glass.as_ref().is_some_and(|g| g.pane.is_some()) { crate::lens::hide(hwnd, true); }
             let g = Surface {
                 hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
-                glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), liquid: self.liquid.clone(),
+                glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
             };

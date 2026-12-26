@@ -113,6 +113,8 @@ impl Island {
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
+    /// 正要变成的大小
+    pub fn size(&self) -> (f32, f32) { self.to }
     fn step(&mut self) {
         let dt = self.last.elapsed().as_secs_f32().min(0.04);
         self.last = Instant::now();
