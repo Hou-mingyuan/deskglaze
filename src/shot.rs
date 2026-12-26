@@ -485,6 +485,32 @@ pub fn run() {
                 let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
                 if let Some(px) = wall::picture(w, h) { let _ = std::fs::write(out.join("wall.raw"), [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat()); }
             }
+            // 在按钮最后一行点击，模拟弹层出现后顶栏收到离开和重新移入。
+            "menu-edge" => {
+                with(|a| {
+                    let h = a.bar.surf.hwnd.0 as isize;
+                    let logo = a.bar.rect(&bar::Hit::Logo);
+                    let x = ((logo.x + logo.w / 2.0) * a.scale) as i32;
+                    let y = ((logo.y + logo.h) * a.scale) as i32 - 1;
+                    a.on_move(h, x, y);
+                    a.bar_down(0, x, y, false);
+                    a.bar_up(0, x, y);
+                    let menu = a.pop.as_ref().unwrap().surf.hwnd;
+                    a.on_leave(h);
+                    a.on_move(h, x, y);
+                    assert_eq!(a.pop.as_ref().unwrap().surf.hwnd, menu);
+                    let app = a.bar.rect(&bar::Hit::App);
+                    let next = ((app.x + app.w / 2.0) * a.scale) as i32;
+                    a.on_move(h, next, y);
+                    assert!(a.pop.as_ref().is_some_and(|p| p.at == popup::At::Below(app.x)));
+                    a.on_move(h, x, y);
+                    assert!(a.pop.as_ref().is_some_and(|p| p.at == popup::At::Below(logo.x)));
+                    a.bar_down(0, x, y, false);
+                    a.bar_up(0, x, y);
+                    assert!(a.pop.is_none());
+                    say("菜单边缘重入、相邻切换、再次点击通过".into());
+                });
+            }
             // 多显示器（先设 DESKGLAZE_SCREENS=1）：各屏的位置和内容、面板开在哪、开关、换主位
             "screens" => {
                 let inside = |s: RECT, f: &gfx::Surface| f.x >= s.left - 40 && f.y >= s.top - 40 && f.x + f.w <= s.right + 40 && f.y + f.h <= s.bottom + 40;
