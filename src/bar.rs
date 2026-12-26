@@ -877,6 +877,16 @@ impl App {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
+        if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) {
+            if let Some(w) = crate::fx::visible_main(hw) {
+                let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                if !self.no_fx.contains(&w) && crate::fx::allow_tray_press(w, now) {
+                    let was_fg = w == self.fg || unsafe { GetForegroundWindow() } == tasks::hw(w);
+                    let s = self.spot_out(w);
+                    let _ = crate::fx::send(crate::fx::Cmd::TrayHide(w, s, was_fg));
+                }
+            }
+        }
         // 点托盘图标时，系统任务栏自己会成为前台窗口，随后主人点哪里前台都会变。不少应用的菜单（ToDesk 这类自绘、
         // 不抢前台的弹窗）就靠「前台变了」来收起。顶栏点了不激活，前台还是原来那个应用，主人再点它时前台没变，菜单就一直挂着。
         // 所以和任务栏一样先成为前台；面板里点的不用，面板本来就是前台

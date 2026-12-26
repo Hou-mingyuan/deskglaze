@@ -15,6 +15,8 @@ use crate::lang::tr;
 pub const KINDS: [&str; 9] = ["kind.ai", "kind.social", "kind.office", "kind.web", "kind.dev", "kind.media", "kind.games", "kind.system", "kind.other"];
 /// 面板样式，与 apps_view 对应
 pub const VIEWS: [&str; 7] = ["view.grid", "view.list", "view.full", "view.start", "view.columns", "view.compact", "view.search"];
+/// 应用面板位置，与 apps_pos 对应
+pub const POSITIONS: [&str; 10] = ["pos.default", "pos.lt", "pos.ct", "pos.rt", "pos.lm", "pos.center", "pos.rm", "pos.lb", "pos.cb", "pos.rb"];
 const TINT: [u32; 9] = [0x7A5AF8, 0x30B94D, 0x0A84FF, 0x32ADE6, 0x5E5CE6, 0xFF375F, 0xFF9F0A, 0x8E8E93, 0x64748B];
 const SIGN: [u32; 9] = [0xE99A, 0xE8BD, 0xE8A5, 0xE774, 0xE943, 0xE8B2, 0xE7FC, 0xE90F, 0xECAA];
 const TABS: [&str; 5] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind", "apps.tab.group"];
@@ -656,7 +658,7 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
 pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool }
-const MAGIC: &[u8; 4] = b"DGA4";
+const MAGIC: &[u8; 4] = b"DGA5";
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 

@@ -108,6 +108,8 @@ pub struct Icons {
     warming: std::cell::Cell<bool>,
     /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
+    apps_tile: std::cell::Cell<bool>,
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
@@ -137,7 +139,7 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default() }
+        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -149,6 +151,7 @@ impl Icons {
         let tile = crate::tile::ON.load(SeqCst);
         let cached = Cache::load(tile);
         if warm && cached.as_ref().is_some_and(|c| !c.1.old) { return; }
+        self.apps_tile.set(tile);
         APPS_NEW.store(cached.is_none(), SeqCst);
         if let Some((v, c)) = cached { *APPS.lock().unwrap() = v; *self.cache.borrow_mut() = Some(c); }
         self.warming.set(warm);
@@ -197,7 +200,7 @@ impl Icons {
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
         let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
-        if !items.is_empty() && (new || gain) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
+        if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().clear();
@@ -1291,22 +1294,23 @@ impl App {
             Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) => *h,
             _ => 0,
         };
-        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.sub.is_some() && h != 0 {
             if self.is_sub_child(h) { return self.in_sub_child(h, |a| a.route(e)); }
             if self.is_sub(h) { return self.in_sub(|a| a.route(e)); }
             match &e {
-                // 菜单开着时，键盘归菜单；点面板别处只收起菜单
-                Ev::Key(_, k) if self.is_pop(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
-                Ev::Char(..) if self.is_pop(h) => return,
-                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
+                // 菜单开着时，键盘归菜单；点面板或设置窗口别处只收起菜单
+                Ev::Key(_, k) if self.is_pop(h) || self.is_prefs(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
+                Ev::Char(..) if self.is_pop(h) || self.is_prefs(h) => return,
+                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h) || self.is_prefs(h); if self.eat { return; } }
                 Ev::Wheel(..) => { self.cancel_menu_sub(); self.sub = None; }
+                Ev::Blur(_) if self.is_prefs(h) => { self.cancel_menu_sub(); self.sub = None; }
                 _ => {}
             }
         } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
             return self.in_pop_child(h, |a| a.route(e));
         }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
+        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         self.route(e)
     }
 
@@ -1321,7 +1325,12 @@ impl App {
                 if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
             }
             Ev::Dirty => self.dirty(),
-            Ev::Press(h) => if self.genie_ok() && !self.no_fx.contains(&h) { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Press(h, s)); },
+            Ev::Press(h) => {
+                if self.genie_ok() && !self.no_fx.contains(&h) && fx::allow_press(h, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }) {
+                    let s = self.spot_out(h);
+                    let _ = fx::send(fx::Cmd::Press(h, s));
+                }
+            }
             Ev::Shrunk(h) => if self.genie_ok() { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Shrink(h, s)); } else { fx::leave(h); },
             Ev::Peek(h) => if self.cfg.autohide {
                 self.each(|a| if a.dock.items.iter().any(|i| i.wins.contains(&h)) { a.dock.peek = true; a.dock.dirty = true; });
@@ -1751,7 +1760,7 @@ impl App {
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.any_full() && !sys::saver()
     }
-    fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
+    pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         // 未走神奇动画时，最小化前同步留一帧最新预览，避免异步抓帧与最小化竞态
@@ -1829,6 +1838,10 @@ impl App {
     pub fn open_sub(&mut self, m: Vec<Mi>, x: i32, y: i32) {
         let Some(p) = &self.pop else { return };
         let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
+        self.open_sub_at(m, at);
+    }
+    /// 在指定位置打开子菜单（右键菜单或下拉菜单），宿主窗口不关闭
+    pub fn open_sub_at(&mut self, m: Vec<Mi>, at: At) {
         self.pop_fx();
         let Ok(s) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return };
         self.sub = Some(Popup::new(Kind::Menu(m), s, at));

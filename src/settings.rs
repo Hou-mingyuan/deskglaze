@@ -311,23 +311,19 @@ impl Rows<'_> {
         let c = self.o.pick(k).map(|p| *p.0 as usize);
         self.seg(t, self.l(), opts, c, |i| Act::Pick(k, i as u8));
     }
-    /// 选项很多时用左右箭头切换
-    fn cycle(&mut self, t: &str, k: &'static str, opts: &[&str]) {
+    /// 选项很多时用下拉菜单选择
+    fn dropdown(&mut self, t: &str, k: &'static str, opts: &'static [&'static str]) {
         let Some(v) = self.o.pick(k).map(|p| *p.0 as usize) else { return };
         self.row();
         let (g, n) = (self.g, opts.len());
         self.label(t);
-        self.more(&opts.join(" "));
+        self.more(&opts.iter().map(|s| tr(s)).collect::<Vec<_>>().join(" "));
         let b = R::new(self.e() - 170.0, self.y + 6.0, 170.0, 26.0);
         g.fill(b, 13.0, g.track());
-        g.text(opts[v.min(n - 1)], R::new(b.x + 28.0, b.y, b.w - 56.0, b.h), 12.0, v != 0, Al::C, g.fg());
-        self.hit(b, Act::Pick(k, ((v + 1) % n) as u8));
-        for (x, c, to) in [(b.x + 2.0, 0xE76B, (v + n - 1) % n), (b.x + b.w - 28.0, 0xE76C, (v + 1) % n)] {
-            let q = R::new(x, b.y, 26.0, 26.0);
-            if self.over(q) { g.fill(q.inset(2.0), 11.0, g.hover()); }
-            g.glyph(c, q, 9.0, g.fg2());
-            self.hit(q, Act::Pick(k, to as u8));
-        }
+        if self.over(b) { g.fill(b, 13.0, g.hover()); }
+        g.text(tr(opts[v.min(n - 1)]), R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, v != 0, Al::L, g.fg());
+        g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
+        self.hit(b, Act::Drop(k, opts));
         self.y += 38.0;
     }
     /// 颜色圆点；None 是「自动」
@@ -1212,6 +1208,7 @@ impl App {
             r.note(t!("set.apps.switch"));
             r.pick(t!("set.material"), "apps_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
             if self.cfg.apps_style != 0 { r.slide(t!("set.tint"), "apps_alpha", pc); }
+            if self.cfg.apps_view != 2 { r.dropdown(t!("set.apps.pos"), "apps_pos", &crate::launcher::POSITIONS); }
             if self.cfg.apps_view != 2 { r.slide(t!("set.radius"), "apps_radius", auto_px); }
             if matches!(self.cfg.apps_view, 0 | 1) {
                 r.slide(t!("set.width"), "apps_w", px);
@@ -1417,7 +1414,7 @@ impl App {
         if r.log.is_none() { self.apps_key(r); }
         r.note(t!("set.hotkey.note"));
         r.head(t!("set.hot"));
-        for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.cycle(t, k, &crate::app::CORNERS.map(tr)); }
+        for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
         r.note(t!("set.hot.note"));
     }
 
