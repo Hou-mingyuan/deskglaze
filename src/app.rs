@@ -876,8 +876,11 @@ impl App {
             self.top.release();
             self.bot.release();
             self.arrange_one();
-        } else if e[3] == 0 && r.bottom < s.bottom && self.cfg.hide_taskbar {
-            taskbar::free_bottom(s, r);
+        } else if self.cfg.hide_taskbar {
+            // 系统任务栏可能停在任何一边；e 的顺序和 ABE_LEFT、TOP、RIGHT、BOTTOM 一致
+            for (i, gap) in [r.left > s.left, r.top > s.top, r.right < s.right, r.bottom < s.bottom].into_iter().enumerate() {
+                if gap && e[i] == 0 { taskbar::free_side(s, r, i as u32); }
+            }
         }
     }
 

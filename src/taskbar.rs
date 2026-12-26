@@ -123,8 +123,19 @@ pub fn keep_hidden() {
 
 // 部分双屏系统会撤销 ABM_SETSTATE。只释放与隐藏任务栏完全吻合的一条，不覆盖其他 AppBar。
 const WORK: PCWSTR = w!("DeskGlaze.WorkArea");
-fn bottom_strip(screen: RECT, work: RECT, bar: RECT) -> bool {
-    work.bottom < screen.bottom && bar == RECT { top: work.bottom, ..screen }
+const EDGES: [u32; 4] = [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM];
+/// 矩形某条边的坐标
+fn side(r: RECT, e: u32) -> i32 { match e { ABE_LEFT => r.left, ABE_TOP => r.top, ABE_RIGHT => r.right, _ => r.bottom } }
+fn with_side(mut r: RECT, e: u32, v: i32) -> RECT {
+    *match e { ABE_LEFT => &mut r.left, ABE_TOP => &mut r.top, ABE_RIGHT => &mut r.right, _ => &mut r.bottom } = v;
+    r
+}
+/// 停在 e 边的任务栏朝屏幕里面的那条边
+fn inner(bar: RECT, e: u32) -> i32 { side(bar, (e + 2) % 4) }
+/// e 边的空白正好是停在那里的任务栏。两头可以让开别的占位（如顶栏）
+fn strip(screen: RECT, work: RECT, bar: RECT, e: u32) -> bool {
+    side(work, e) != side(screen, e) && side(bar, e) == side(screen, e) && inner(bar, e) == side(work, e)
+        && [(e + 1) % 4, (e + 3) % 4].into_iter().all(|p| [side(screen, p), side(work, p)].contains(&side(bar, p)))
 }
 
 fn set_work(mut work: RECT) -> bool {
@@ -147,21 +158,22 @@ fn work_area(b: HWND) -> Option<WorkArea> {
 }
 
 // SPI_SETWORKAREA 写入整个矩形。写前重读，其他 AppBar 已改变任一边就留待下次核对。
-fn change_bottom(expected: WorkArea, current: Option<WorkArea>, bottom: i32, write: impl FnOnce(RECT) -> bool) -> bool {
-    current == Some(expected) && write(RECT { bottom, ..expected.work })
+fn change_side(expected: WorkArea, current: Option<WorkArea>, e: u32, to: i32, write: impl FnOnce(RECT) -> bool) -> bool {
+    current == Some(expected) && write(with_side(expected.work, e, to))
 }
 
-pub(crate) fn free_bottom(screen: RECT, work: RECT) {
+/// 释放藏起来的任务栏在 e 边留下的空白（ABE_*）
+pub(crate) fn free_side(screen: RECT, work: RECT, e: u32) {
     if !HIDDEN.get() { return; }
     for b in bars() {
         let mut bar = RECT::default();
         unsafe {
-            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut bar).is_err() || !bottom_strip(screen, work, bar) { continue; }
+            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut bar).is_err() || !strip(screen, work, bar, e) { continue; }
             // 本次未写入时，只撤销本次新建的标记，不能丢掉之前的恢复责任。
             let marked = !GetPropW(b, WORK).0.is_null();
             if !marked && SetPropW(b, WORK, Some(HANDLE(1 as _))).is_err() { return; }
             let expected = WorkArea { screen, work, bar };
-            if (IsWindowVisible(b).as_bool() || !change_bottom(expected, work_area(b), screen.bottom, set_work)) && !marked {
+            if (IsWindowVisible(b).as_bool() || !change_side(expected, work_area(b), e, side(screen, e), set_work)) && !marked {
                 let _ = RemovePropW(b, WORK);
             }
         }
@@ -173,9 +185,8 @@ fn restore_work(b: HWND, mut read: impl FnMut(HWND) -> Option<WorkArea>, write: 
     if unsafe { GetPropW(b, WORK) }.0.is_null() { return true; }
     let Some(area) = read(b) else { return false };
     let WorkArea { screen, work, bar } = area;
-    let original = RECT { bottom: bar.top, ..work };
-    if work.bottom == screen.bottom && bottom_strip(screen, original, bar)
-        && !change_bottom(area, read(b), bar.top, write) { return false; }
+    let freed = EDGES.into_iter().find(|&e| side(work, e) == side(screen, e) && strip(screen, with_side(work, e, inner(bar, e)), bar, e));
+    if let Some(e) = freed { if !change_side(area, read(b), e, inner(bar, e), write) { return false; } }
     // 已写回或 Explorer 已重新布局，不再需要恢复这条边。
     unsafe { RemovePropW(b, WORK) }.is_ok()
 }
@@ -353,11 +364,40 @@ mod tests {
         for screen in [RECT { left: -1920, top: 0, right: 0, bottom: 1080 }, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }] {
             let work = RECT { top: 30, bottom: screen.bottom - 48, ..screen };
             let bar = RECT { top: work.bottom, ..screen };
-            assert!(bottom_strip(screen, work, bar));
-            assert!(!bottom_strip(screen, RECT { bottom: work.bottom - 20, ..work }, bar));
-            assert!(!bottom_strip(screen, screen, bar));
-            assert!(!bottom_strip(screen, work, RECT { left: bar.left + 1, ..bar }));
+            let bottom = |work, bar| strip(screen, work, bar, ABE_BOTTOM);
+            assert!(bottom(work, bar));
+            assert!(!bottom(RECT { bottom: work.bottom - 20, ..work }, bar));
+            assert!(!bottom(screen, bar));
+            assert!(!bottom(work, RECT { left: bar.left + 1, ..bar }));
         }
+    }
+    #[test]
+    fn strip_on_every_edge() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        for e in EDGES {
+            let n = if e == ABE_LEFT || e == ABE_TOP { 62 } else { -62 };
+            let work = with_side(screen, e, side(screen, e) + n);
+            let bar = with_side(screen, (e + 2) % 4, side(work, e));
+            for x in EDGES { assert_eq!(strip(screen, work, bar, x), x == e, "任务栏在 {e}，看 {x}"); }
+            // Dock 或别的占位也在这条边：空白比任务栏宽，不动
+            assert!(!strip(screen, with_side(work, e, side(work, e) + n), bar, e));
+            let area = WorkArea { screen, work, bar };
+            assert!(change_side(area, Some(area), e, side(screen, e), |r| r == screen));
+        }
+        // 任务栏竖着时，上面让开顶栏
+        let work = RECT { top: 30, right: 2498, ..screen };
+        for top in [0, 30] { assert!(strip(screen, work, RECT { left: 2498, top, ..screen }, ABE_RIGHT)); }
+        assert!(!strip(screen, work, RECT { left: 2498, top: 12, ..screen }, ABE_RIGHT));
+    }
+    #[test]
+    fn restore_puts_back_the_right_edge() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { left: 2498, ..screen } };
+        let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        assert!(restore_work(h, |_| Some(area), |r| r == RECT { right: 2498, ..area.work }));
+        assert!(unsafe { GetPropW(h, WORK) }.0.is_null());
+        unsafe { DestroyWindow(h).unwrap(); }
     }
     #[test]
     fn work_area_changes_cancel_write() {
@@ -366,9 +406,9 @@ mod tests {
         let area = WorkArea { screen, work, bar: RECT { top: work.bottom, ..screen } };
         let changed = WorkArea { work: RECT { left: -1900, ..work }, ..area };
         for current in [None, Some(changed)] {
-            assert!(!change_bottom(area, current, screen.bottom, |_| panic!("不能覆盖新占位")));
+            assert!(!change_side(area, current, ABE_BOTTOM, screen.bottom, |_| panic!("不能覆盖新占位")));
         }
-        assert!(change_bottom(changed, Some(changed), screen.bottom, |r| r == RECT { left: -1900, top: 30, ..screen }));
+        assert!(change_side(changed, Some(changed), ABE_BOTTOM, screen.bottom, |r| r == RECT { left: -1900, top: 30, ..screen }));
     }
     #[test]
     fn restore_retries_until_work_is_restored() {
