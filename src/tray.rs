@@ -272,6 +272,7 @@ struct SlotRt {
 thread_local! {
     static SLOT_RT: RefCell<SlotRt> = RefCell::new(SlotRt::default());
     static SLOT_RGN: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
+    static MANAGED_SLOTS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn dummy_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -304,6 +305,10 @@ struct SlotPlan {
 fn rect_intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
+fn rect_inter(a: RECT, b: RECT) -> Option<RECT> {
+    let r = RECT { left: a.left.max(b.left), top: a.top.max(b.top), right: a.right.min(b.right), bottom: a.bottom.min(b.bottom) };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
 
 /// 计算代理 Shell_TrayWnd 窗口的位置、锚点、裁剪并集和顶栏占位宽度
 fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(usize, RECT)], was_relocating: bool) -> SlotPlan {
@@ -316,9 +321,9 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
     let sum_max_px = ((sum_max_f * scale).round() as i32).min(max_anchor).max(1);
     let room_left = (host.slot_right - host.bar.left).clamp(1, max_anchor);
     let base = (960.0 * scale).round() as i32;
-    // 右区/中区保持稳定锚点避免托盘增减导致抖动；左区严格受 room_left 约束，避免锚点越过占位右边界压住相邻模块
+    // 右区/中区保持稳定锚点避免托盘增减导致抖动；左区严格受 room_left 约束，且需要扩宽时立即跟随 desired 避免首次测量锁死在极窄宽度
     let desired = max_anchor.min(sum_max_px.max(base)).min(room_left).max(1);
-    let anchor = if cur_anchor >= 1 && cur_anchor <= max_anchor && cur_anchor <= room_left && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
+    let anchor = if cur_anchor >= desired && cur_anchor <= max_anchor && cur_anchor <= room_left && (cur_anchor - desired).abs() < (64.0 * scale).round() as i32 {
         cur_anchor
     } else {
         desired
@@ -372,61 +377,75 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         };
     }
 
-    // 先把匹配子窗口矩形裁剪到 [0..anchor] x [0..bar_h]，再按各自插槽的 slot_max 右对齐裁剪
+    // 可见裁剪矩形严格限制在共同宿主 [0..anchor] x [0..bar_h] 内
     let raw_clipped: Vec<(usize, RECT)> = matched.iter().filter_map(|&(idx, r)| {
         if idx >= specs.len() { return None; }
         let c = RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(anchor), bottom: r.bottom.min(bar_h) };
         (c.right > c.left && c.bottom > c.top).then_some((idx, c))
     }).collect();
 
+    // 测量宽度基于与宿主相交子窗口的原始水平跨度（仅受各自 slot_max 限制），
+    // 防止左区首次测量因初始占位过窄而被裁剪反噬锁死
     let mut per_slot_clip_left = vec![0i32; specs.len()];
-    let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+    let (mut meas_min_x, mut meas_max_x) = (i32::MAX, i32::MIN);
     for (idx, item) in items.iter_mut().enumerate() {
         let (mut l, mut r) = (i32::MAX, i32::MIN);
-        for &(i, rc) in &raw_clipped {
-            if i == idx { l = l.min(rc.left); r = r.max(rc.right); }
+        let (mut vl, mut vr) = (i32::MAX, i32::MIN);
+        for &(i, rc) in matched {
+            if i != idx || rc.right <= rc.left || rc.bottom <= rc.top { continue; }
+            let vc = RECT { left: rc.left.max(0), top: rc.top.max(0), right: rc.right.min(anchor), bottom: rc.bottom.min(bar_h) };
+            if vc.right > vc.left && vc.bottom > vc.top {
+                l = l.min(rc.left); r = r.max(rc.right);
+                vl = vl.min(vc.left); vr = vr.max(vc.right);
+            }
         }
-        if r > l {
+        if r > l && vr > vl {
             let cap_px = (specs[idx].max_w * scale).round() as i32;
-            let kept = (r - l).min(cap_px.max(1));
-            let clip_l = r - kept;
-            per_slot_clip_left[idx] = clip_l;
+            let meas_kept = (r - l).min(cap_px.max(1));
+            let meas_l = r - meas_kept;
+            per_slot_clip_left[idx] = meas_l;
             item.found = true;
             item.capped = r - l > cap_px;
-            item.w = (kept as f32) / scale;
-            min_x = min_x.min(clip_l);
-            max_x = max_x.max(r);
+            item.w = (meas_kept as f32) / scale;
+            meas_min_x = meas_min_x.min(meas_l);
+            meas_max_x = meas_max_x.max(r);
         }
     }
 
-    let clipped: Vec<(usize, RECT)> = raw_clipped.into_iter().filter_map(|(idx, r)| {
+    let clipped: Vec<(usize, RECT)> = raw_clipped.iter().filter_map(|&(idx, r)| {
         let rc = RECT { left: r.left.max(per_slot_clip_left[idx]), ..r };
         (rc.right > rc.left && rc.bottom > rc.top).then_some((idx, rc))
     }).collect();
 
-    let mut overlap = false;
-    for a in 0..clipped.len() {
-        for b in (a + 1)..clipped.len() {
-            if clipped[a].0 != clipped[b].0 && rect_intersects(clipped[a].1, clipped[b].1) {
-                overlap = true;
-                items[clipped[a].0].overlap = true;
-                items[clipped[b].0].overlap = true;
-            }
-        }
-    }
-
     // 代理窗口必须始终落在显示器/顶栏边界内：越界哪怕 1px，部分任务栏监控会误判为自动隐藏并加上 WS_EX_TRANSPARENT 导致鼠标穿透
-    let (h_left, total_w, rgn_rects) = if max_x > min_x {
-        let total_px = (max_x - min_x).min(sum_max_px);
-        let clip_left = max_x - total_px;
+    let (h_left, total_w, rgn_rects) = if meas_max_x > meas_min_x {
+        let total_px = (meas_max_x - meas_min_x).min(sum_max_px);
+        let clip_left = meas_max_x - total_px;
+        let vis_max_x = clipped.iter().map(|(_, r)| r.right).max().unwrap_or(anchor);
         let rects: Vec<RECT> = clipped.into_iter().filter_map(|(_, r)| {
             let rc = RECT { left: r.left.max(clip_left), ..r };
             (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
         }).collect();
-        ((host.slot_right - max_x).clamp(host.bar.left, max_left), (total_px as f32) / scale, rects)
+        ((host.slot_right - vis_max_x).clamp(host.bar.left, max_left), (total_px as f32) / scale, rects)
     } else {
         ((host.slot_right - anchor).clamp(host.bar.left, max_left), 0.0, vec![])
     };
+
+    // apply_rgn() 仅对共同宿主设置 rgn_rects 的并集，未逐子窗口裁剪；
+    // 因此按原始宿主可见矩形在最终并集区域内的实际交集诊断重叠
+    let mut overlap = false;
+    for a in 0..raw_clipped.len() {
+        for b in (a + 1)..raw_clipped.len() {
+            if raw_clipped[a].0 == raw_clipped[b].0 { continue; }
+            if let Some(inter) = rect_inter(raw_clipped[a].1, raw_clipped[b].1) {
+                if rgn_rects.iter().any(|&rg| rect_intersects(inter, rg)) {
+                    overlap = true;
+                    items[raw_clipped[a].0].overlap = true;
+                    items[raw_clipped[b].0].overlap = true;
+                }
+            }
+        }
+    }
     SlotPlan {
         h_left,
         h_top: host.bar.top,
@@ -495,6 +514,10 @@ unsafe extern "system" fn enum_slot_child(h: HWND, lp: LPARAM) -> BOOL {
         break;
     }
     let Some(idx) = matched else { return true.into() };
+    MANAGED_SLOTS.with(|m| {
+        let mut v = m.borrow_mut();
+        if !v.contains(&raw) { v.push(raw); }
+    });
     let mut rc = RECT::default();
     if GetWindowRect(h, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top {
         ctx.out.push((idx, RECT {
@@ -541,12 +564,16 @@ unsafe fn retire_dummy(slot: &mut Option<HWND>, skip: &[isize], closing: bool) {
 }
 
 unsafe fn restore_foreign_children(h: HWND, rt: &SlotRt, skip: &[isize]) {
+    MANAGED_SLOTS.with(|m| m.borrow_mut().retain(|&x| IsWindow(Some(HWND(x as _))).as_bool()));
+    if MANAGED_SLOTS.with(|m| m.borrow().is_empty()) { return; }
     let Some(ex) = crate::taskbar::explorer_tray() else { return };
     if ex == h { return; }
     struct CollectCtx<'a> { parent: HWND, skip: &'a [isize], out: Vec<HWND> }
     unsafe extern "system" fn collect_cb(ch: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp.0 as *mut CollectCtx);
-        if !ctx.skip.contains(&(ch.0 as isize)) && GetParent(ch).ok() == Some(ctx.parent) {
+        let raw = ch.0 as isize;
+        let managed = MANAGED_SLOTS.with(|m| m.borrow().contains(&raw));
+        if managed && !ctx.skip.contains(&raw) && GetParent(ch).ok() == Some(ctx.parent) {
             ctx.out.push(ch);
         }
         true.into()
@@ -558,10 +585,11 @@ unsafe fn restore_foreign_children(h: HWND, rt: &SlotRt, skip: &[isize]) {
         foreign.extend(ctx.out);
     }
     for ch in foreign {
-        // 先确认对方消息循环未挂起，避免退出或停用时阻塞托盘线程；若因提权（UIPI）失败则保留给后续处理
+        // 先确认对方消息循环未挂起，避免退出或停用时阻塞托盘线程；仅在移交成功后从托管列表移除
         let alive = SendMessageTimeoutW(ch, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, None).0 != 0;
-        if alive {
-            let _ = SetParent(ch, Some(ex));
+        if alive && SetParent(ch, Some(ex)).is_ok() {
+            let raw = ch.0 as isize;
+            MANAGED_SLOTS.with(|m| m.borrow_mut().retain(|&x| x != raw));
         }
     }
 }
@@ -1987,6 +2015,16 @@ mod tests {
         assert!(p.state.overlap && p.state.items[0].overlap && p.state.items[1].overlap);
         assert_eq!(p.state.total_w, 280.0);
         assert_eq!(p.rgn_rects, vec![ra, rb]);
+        // 共同宿主并集裁剪下，即使 slot_max 把 A 裁剪到 [760,800]，B 的 [600,700] 区域仍会露出 A 的内容，必须告警
+        let leak = plan_slots(
+            &[spec("a", 40.0), spec("b", 600.0)],
+            host,
+            1200,
+            &[(0, RECT { left: 500, top: 0, right: 800, bottom: 30 }), (1, RECT { left: 600, top: 0, right: 700, bottom: 30 })],
+            false,
+        );
+        assert!(leak.state.overlap && leak.state.items[0].overlap && leak.state.items[1].overlap);
+        assert_eq!(leak.rgn_rects, vec![RECT { left: 760, top: 0, right: 800, bottom: 30 }, RECT { left: 600, top: 0, right: 700, bottom: 30 }]);
     }
     #[test]
     fn slot_anchor_clamp_and_hidden() {
@@ -2005,9 +2043,19 @@ mod tests {
         // 200% DPI / 窄顶栏下 anchor == bar_w - 1，保证 h_left + h_w <= bar.right
         let narrow = plan_slots(&[spec("a", 1000.0)], SlotHost { bar: RECT { left: 0, top: 0, right: 800, bottom: 30 }, slot_right: 800, scale: 1.0, visible: true }, 0, &[], false);
         assert!(narrow.h_w <= 800 && narrow.h_left + narrow.h_w <= 800);
-        // 极窄左侧插槽（< 200px）也不得因 min_floor 越出占位右边界
+        // 极窄左侧插槽（< 200px）也不得因 min_floor 越出占位右边界，且首次测量需保留原始宽度并在后续扩宽时绕过滞回
         let tiny_left = plan_slots(&specs, SlotHost { slot_right: 108, ..host }, 0, &[(0, RECT { left: 100, top: 0, right: 200, bottom: 30 })], false);
         assert_eq!(tiny_left.anchor, 108);
+        assert_eq!(tiny_left.state.total_w, 100.0);
+        assert_eq!(tiny_left.rgn_rects, vec![RECT { left: 100, top: 0, right: 108, bottom: 30 }]);
+        let first_8 = plan_slots(&specs, SlotHost { slot_right: 8, ..host }, 0, &[(0, RECT { left: 0, top: 0, right: 100, bottom: 30 })], false);
+        assert_eq!((first_8.anchor, first_8.state.total_w), (8, 100.0));
+        assert_eq!(first_8.rgn_rects, vec![RECT { left: 0, top: 0, right: 8, bottom: 30 }]);
+        let grow_16 = plan_slots(&specs, SlotHost { slot_right: 16, ..host }, first_8.anchor, &[(0, RECT { left: 0, top: 0, right: 100, bottom: 30 })], false);
+        assert_eq!(grow_16.anchor, 16);
+        let right_aligned_8 = plan_slots(&specs, SlotHost { slot_right: 8, ..host }, 0, &[(0, RECT { left: -92, top: 0, right: 8, bottom: 30 })], false);
+        assert_eq!((right_aligned_8.anchor, right_aligned_8.state.total_w), (8, 100.0));
+        assert_eq!(right_aligned_8.rgn_rects, vec![RECT { left: 0, top: 0, right: 8, bottom: 30 }]);
         // 多插槽并存时，即使总跨度未超 sum(slot_max)，也要按各自的 slot_max 单独裁剪
         let per_cap = plan_slots(
             &[spec("a", 40.0), spec("b", 600.0)],
