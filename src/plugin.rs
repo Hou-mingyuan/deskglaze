@@ -52,14 +52,14 @@ pub const ISLE_MUSIC: &str = ":music";
 pub enum Level { Passive, #[default] Active, Urgent }
 /// 灵动岛上的一个活动，变量已经算好
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Show { pub line: Line, pub sub: String, pub level: Level }
-/// 没有文字就是不上岛
+pub struct Show { pub line: Line, pub sub: String, pub level: Level, pub w: f32, pub draw: Vec<crate::canvas::Op>, pub bare: bool }
+/// 没有文字也没有画布就是不上岛
 fn show(e: &El, icon: u32, mut f: impl FnMut(&str) -> String) -> Option<Show> {
     let mut f = |s: &str| f(s).chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string();
     let value = f(&e.value).trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
     let line = Line { text: f(&e.text), icon: if e.icon != 0 { e.icon } else { icon }, color: e.color, value, ..Default::default() };
     let sub = f(&e.sub);
-    (!line.text.is_empty()).then_some(Show { line, sub, level: e.level })
+    (!line.text.is_empty() || !e.draw.is_empty()).then_some(Show { line, sub, level: e.level, w: e.w, draw: e.draw.clone(), bare: e.bare })
 }
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
@@ -280,8 +280,8 @@ pub struct Plugin {
     raw_isle: Option<El>,
     isle: Option<Show>,
     isle_until: u64,
-    /// 上次弹出过的内容，一直不变就不再弹
-    popped: String,
+    /// 上次弹出过的内容，一直不变就不再弹；只有画布的活动文字是空的，和没弹过不是一回事
+    popped: Option<String>,
     /// 脚本要求的下次运行时刻（Unix 秒），0 没有；上次因此运行的时间；这次是不是因此运行的
     wake: u64,
     woke: Option<Instant>,
@@ -408,6 +408,12 @@ impl Plugin {
     }
     /// 岛上显示的内容；官方的灵动岛就是正在播放的那一行
     pub fn isle_bar(&self) -> &Line { self.isle.as_ref().map_or(&self.bar, |i| &i.line) }
+    pub fn isle_draw(&self) -> &[crate::canvas::Op] { self.isle.as_ref().map_or(&[], |i| &i.draw) }
+    /// 收起时画布的宽度
+    pub fn isle_w(&self) -> f32 { self.isle.as_ref().map(|i| i.w).filter(|w| *w > 0.0).map_or(140.0, |w| w.clamp(40.0, 360.0)) }
+    pub fn isle_bare(&self) -> bool { self.isle.as_ref().is_some_and(|i| i.bare) }
+    /// 标题和提醒里的文字；只有画布的活动用插件名
+    pub fn isle_text(&self) -> &str { Some(self.isle_bar().text.as_str()).filter(|t| !t.is_empty()).unwrap_or(&self.name) }
     pub fn isle_sub(&self) -> &str { self.isle.as_ref().map(|i| i.sub.as_str()).filter(|s| !s.is_empty()).unwrap_or(if self.sub.is_empty() { &self.name } else { &self.sub }) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();
@@ -472,8 +478,8 @@ impl Plugin {
         self.count_isle(now);
         // 要紧的弹一下：内容没变不重复，和 notify 合在一起限次数
         match live.filter(|e| e.level == Level::Urgent) {
-            Some(e) => if isle && self.isle_ok && self.isle.is_some() && e.text != self.popped && may_say(&mut self.said, Instant::now()) { self.popped = e.text; return true; },
-            None => self.popped.clear(),
+            Some(e) => if isle && self.isle_ok && self.isle.is_some() && self.popped.as_ref() != Some(&e.text) && may_say(&mut self.said, Instant::now()) { self.popped = Some(e.text); return true; },
+            None => self.popped = None,
         }
         false
     }
@@ -514,7 +520,7 @@ impl Plugin {
         self.raw.clear();
         (self.until, self.wake, self.isle_until) = (0, 0, 0);
         (self.isle, self.raw_isle, self.ctl) = (None, None, None);
-        self.popped.clear();
+        self.popped = None;
         self.acts.clear();
         self.ran = None;
         self.bar = Line::default();

@@ -14,6 +14,7 @@ pub enum Side { L, C, R }
 pub enum Op {
     Rect([f32; 5], Ink), Line([f32; 5], Ink), Circle([f32; 3], Ink), /** x y 半径 粗细 比例 */ Ring([f32; 5], Ink),
     Text([f32; 5], Side, Ink, String), Poly(f32, Ink, Vec<(f32, f32)>), Icon([f32; 3], u32, Ink),
+    /** x y 宽 高 圆角 文件名 */ Img([f32; 5], String),
 }
 
 fn ink(s: &str) -> Option<Ink> {
@@ -46,13 +47,18 @@ fn op(s: &str) -> Option<Op> {
             Op::Poly(w, c, v)
         }
         "icon" => Op::Icon(nums!(3), crate::plugin::hex(word()?).filter(|c| (0xE000..=0xF8FF).contains(c))?, ink(word()?)?),
+        "img" => {
+            let a = nums!(5);
+            let f = word().filter(|s| crate::panel::name_ok(s))?;
+            Op::Img(a, f.into())
+        }
         _ => return None,
     })
 }
 pub fn parse(s: &str) -> Vec<Op> { s.split(';').filter_map(op).take(MAX).collect() }
 
 /// 画在 r 里，k 是逻辑坐标到界面坐标的倍数
-pub fn draw(g: &Gfx, r: R, k: f32, v: &[Op]) {
+pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], mut pic: impl FnMut(&str, i32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
     if g.dry.get() { return; }
     let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
     let (x, y) = (|v: f32| r.x + v * k, |v: f32| r.y + v * k);
@@ -69,6 +75,14 @@ pub fn draw(g: &Gfx, r: R, k: f32, v: &[Op]) {
             Op::Text([a, b, w, h, n], s, i, t) => g.text(t, R::new(x(*a), y(*b), (w * k).max(1.0), (h * k).max(1.0)), size(*n), false, match s { Side::L => Al::L, Side::C => Al::C, Side::R => Al::R }, c(*i)),
             Op::Poly(w, i, p) => g.poly(&p.iter().map(|p| (x(p.0), y(p.1))).collect::<Vec<_>>(), c(*i), thick(*w)),
             Op::Icon([a, b, n], q, i) => { let n = size(*n); g.glyph(*q, R::new(x(*a) - n * 0.2, y(*b) - n * 0.2, n * 1.4, n * 1.4), n, c(*i)) }
+            Op::Img([a, b, w, h, rad], f) => if *w > 0.0 && *h > 0.0 {
+                let sz = ((*w).max(*h) * k * scale).ceil().clamp(8.0, 512.0) as i32;
+                if let Some(bm) = pic(f, sz) {
+                    let q = R::new(x(*a), y(*b), w * k, h * k);
+                    let rd = (rad * k).clamp(0.0, (q.w.min(q.h) / 2.0).max(0.0));
+                    if rd > 0.0 { g.image_round(&bm, q, rd); } else { g.image(&bm, q, 1.0); }
+                }
+            }
         }
     }
     g.clip(None);
@@ -83,6 +97,7 @@ mod tests {
         assert_eq!(parse("text 0 1 50 20 12 c accent 你好 世界"), [Op::Text([0.0, 1.0, 50.0, 20.0, 12.0], Side::C, Ink::Accent, "你好 世界".into())]);
         assert_eq!(parse("poly 2 track 0 0 5 5 9 1"), [Op::Poly(2.0, Ink::Track, vec![(0.0, 0.0), (5.0, 5.0), (9.0, 1.0)])]);
         assert_eq!(parse("icon 1 2 16 E916 fg2"), [Op::Icon([1.0, 2.0, 16.0], 0xE916, Ink::Fg2)]);
+        assert_eq!(parse("img 1 2 20 20 4 logo.png; img 1 2 20 20 4 ../bad.png"), [Op::Img([1.0, 2.0, 20.0, 20.0, 4.0], "logo.png".into())]);
         // 写错的那条跳过，不影响别的
         assert_eq!(parse("; blob 1; rect 1 2 3; circle NaN 1 1 fg; circle inf 1 1 fg; circle 1 1 1 red; circle 1 1 1 #12; poly 1 fg 1 1 2; poly 1 fg 1 1; text 0 0 1 1 9 l fg ; line 0 0 1 1 1 fg").len(), 1);
         assert_eq!(parse("circle 9e9 -9e9 1 fg"), [Op::Circle([4000.0, -4000.0, 1.0], Ink::Fg)]);
