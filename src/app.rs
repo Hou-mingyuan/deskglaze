@@ -775,6 +775,12 @@ impl App {
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
         if n.desk_here != old.desk_here { self.wins = self.scan(); }
+        // 切到最大化时隐藏，先按各屏窗口状态确定占位，避免用旧模式的遮挡状态误触发桌面整理。
+        if n.bar_autohide && n.bar_hide_when == 1 && (!old.bar_autohide || old.bar_hide_when != 1) {
+            self.each(|a| {
+                if a.cfg.bar_on() && !a.cfg.low() { a.bar.blocked = a.full || a.maxed(); }
+            });
+        }
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
