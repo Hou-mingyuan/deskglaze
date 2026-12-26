@@ -347,8 +347,8 @@ impl Config {
         let mut c = Config { first_run: false, ..Default::default() };
         let (mut secs, mut solid, mut styled, mut clock, mut bar_hide_when) = (false, false, false, false, false);
         for l in s.trim_start_matches('\u{feff}').lines() {
-            let Some((k, v)) = l.split_once('=') else { continue };
-            let (k, v) = (k.trim(), v.trim());
+            let Some((k, raw_v)) = l.split_once('=') else { continue };
+            let (k, v) = (k.trim(), raw_v.trim());
             if let Some(b) = c.flag(k) { *b = v == "1"; continue; }
             if let Some((x, lo, hi)) = c.num(k) {
                 if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()) { *x = n.clamp(lo, hi); }
@@ -372,8 +372,8 @@ impl Config {
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
-                    let mut p = v.splitn(3, '|');
-                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a, b, x.into()); }
+                    let mut p = raw_v.trim_start().splitn(3, '|');
+                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a.trim(), b.trim(), x.into()); }
                 }
                 "hotkey" => {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
@@ -744,6 +744,13 @@ mod tests {
         assert_eq!((c.icon, c.style, c.clock.as_str()), (28.0, FROST, "M月d日 ddd  HH:mm:ss"));
         assert_eq!(c.pins[0].target, "C:\\Windows\\explorer.exe");
         assert_eq!(Config::parse("glass=0").style, SOLID);
+    }
+    #[test]
+    fn set_keeps_spaces() {
+        let mut c = Config::parse("set= a | label |  文字 | x  \r\n");
+        assert_eq!(c.val("a", "label"), Some("  文字 | x  "));
+        c.put("a", "blank", "   ".into());
+        assert_eq!(Config::parse(&c.text()).sets, c.sets);
     }
     #[test]
     fn roundtrip() {

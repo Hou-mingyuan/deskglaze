@@ -162,7 +162,7 @@ struct Shared {
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, sets: Vec<String>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -310,7 +310,7 @@ impl Plug {
             s.last[k] = Some(v);
         }
         if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
-        out.append(&mut s.sets);
+        out.extend(s.sets.drain(..).map(|(_, line)| line));
         out.append(&mut s.says);
     }
 }
@@ -337,10 +337,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if !crate::plugin::write_key(&k) { return; }
         let mut s = q.borrow_mut();
         // 使用独立队列避免被大量日志挤丢；保留最多 2048 字符，供主进程先剥离控制字符再按字段限长。
-        if s.sets.len() >= SETS { return; }
         let rev = s.rev;
         let line = format!("{{\"t\":\"set\",\"id\":{},\"rev\":{rev},\"k\":{},\"v\":{}}}", quote(&s.id), quote(&k), quote(&cut(&v, 2048)));
-        s.sets.push(line);
+        if let Some(entry) = s.sets.iter_mut().find(|entry| entry.0 == k) { entry.1 = line; }
+        else {
+            if s.sets.len() >= SETS { return; }
+            s.sets.push((k, line));
+        }
     })?)?;
     let q = s.clone();
     o.set("log", Function::new(c.clone(), move |l: String, t: String| q.borrow_mut().say("log", &format!(",\"level\":{},\"text\":{}", quote(&l), quote(&cut(&t, 500)))))?)?;
@@ -808,6 +811,15 @@ mod tests {
         for n in 1..=3 { let o = t.wait(); assert!(o.contains(&format!("\"sub\":\"{n}\"")), "{o}"); }
         assert!(s.elapsed() >= Duration::from_millis(290) && t.h.due().is_none());
         assert!(t.load("b", "for (let i = 0; i < 999; i++) setTimeout(() => {}, 1e6)", "").contains("\"error\""));
+    }
+    #[test]
+    fn writeback_limit_counts_distinct_keys() {
+        let mut t = T::new("set_limit");
+        let out = t.load("a", "for (let i = 0; i < 65; i++) desk.set('count', i);", "");
+        assert_eq!(out, r#"{"t":"set","id":"a","rev":0,"k":"count","v":"64"}"#);
+        let out = t.load("b", "for (let i = 0; i < 65; i++) desk.set('k' + i, i); desk.set('k0', 'last');", "");
+        assert_eq!(out.lines().count(), SETS);
+        assert!(out.starts_with(r#"{"t":"set","id":"b","rev":0,"k":"k0","v":"last"}"#) && !out.contains("k64"));
     }
     #[test]
     fn writeback_revision_and_settings_event() {

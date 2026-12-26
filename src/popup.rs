@@ -230,6 +230,7 @@ impl Drop for Popup {
     }
 }
 impl Popup {
+    pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
         self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
             || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
@@ -1550,7 +1551,7 @@ impl App {
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
             if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
             if matches!(a, Act::Slide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
-            if matches!(a, Act::WinSize(_)) { self.cfg.save(); }
+            if matches!(a, Act::WinSize(_)) { self.save_cfg(); }
             // 松手才告诉插件，拖的时候只在这边跟手
             if let Act::CtlSlide(id) = &a {
                 let e = self.plugins.list.iter().find(|p| p.id == *id).and_then(|p| p.ctl.clone());
@@ -2824,6 +2825,24 @@ mod tests {
         assert!(accept_up(&Kind::Settings, 0, &mut pressed, true));
         assert!(!accept_up(&Kind::Settings, 0, &mut pressed, false));
         assert!(accept_up(&Kind::Apps, 0, &mut pressed, false));
+    }
+    #[test]
+    fn prefs_busy_during_input_or_press() {
+        let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        assert!(!p.prefs_busy());
+        p.focus = Some("text".into());
+        assert!(p.prefs_busy());
+        p.focus = None;
+        p.draft = Some(String::new());
+        assert!(p.prefs_busy());
+        p.draft = None;
+        p.drag = Some((R::default(), Act::PlugSlide("n".into())));
+        assert!(p.prefs_busy());
+        p.drag = None;
+        p.prefs_pressed = true;
+        assert!(p.prefs_busy());
+        p.prefs_pressed = false;
+        assert!(!p.prefs_busy());
     }
     #[test]
     fn prefs_writeback_while_dragging_with_text_focus() {

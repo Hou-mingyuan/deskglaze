@@ -193,13 +193,15 @@ impl App {
     fn layer_near(&mut self) {
         let mut c = POINT::default();
         if !self.layers.iter().any(|l| l.near > 0.0 || l.met.is_some()) || unsafe { GetCursorPos(&mut c) }.is_err() { return; }
-        let m = ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale);
+        let m = in_rect(c, self.screen).then(|| ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale));
         for l in &mut self.layers {
-            let now = Some(m).filter(|m| l.near > 0.0 && !l.down && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
+            let now = m.filter(|m| l.near > 0.0 && !l.down && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
             if now == l.met { continue; }
+            // 移到别的屏时只发一次 far，沿用上次在主位屏上的坐标。
+            let Some((x, y)) = m.or(l.met) else { continue };
             l.met = now;
             let what = if now.is_some() { "near" } else { "far" };
-            self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{:.0},\"y\":{:.0}}}", crate::live::quote(&l.name), m.0, m.1));
+            self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{x:.0},\"y\":{y:.0}}}", crate::live::quote(&l.name)));
         }
     }
     /// 滚轮：delta 是格数，往上为正
@@ -239,6 +241,7 @@ impl App {
         true
     }
 }
+fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 /// 点到矩形的距离，在里面是 0
 fn gap(m: (f32, f32), at: (f32, f32), size: (f32, f32)) -> f32 { (at.0 - m.0).max(m.0 - at.0 - size.0).max(0.0).hypot((at.1 - m.1).max(m.1 - at.1 - size.1).max(0.0)) }
 /// 挨得很近的几段并成一段
@@ -252,6 +255,14 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn home_monitor_bounds() {
+        let r = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let inside = |x, y| in_rect(POINT { x, y }, r);
+        assert!(inside(-1920, -80) && inside(-1, 999));
+        assert!(!inside(-1921, 0) && !inside(0, 0));
+        assert!(!inside(-1, -81) && !inside(-1, 1000));
+    }
     #[test]
     fn gaps() {
         assert_eq!(busy(vec![(100.0, 130.0), (0.0, 20.0), (25.0, 60.0), (30.0, 40.0), (70.0, 70.0)]), [(0.0, 60.0), (100.0, 130.0)]);

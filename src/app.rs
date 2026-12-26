@@ -63,6 +63,7 @@ pub const T_STAY: usize = 41;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
+pub const T_SAVE: usize = 42;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -332,6 +333,7 @@ pub struct App {
     pub full_win: isize,
     pending: bool,
     pub cfg_unsaved: bool,
+    cfg_save_try: u8,
     look: (isize, usize, String),
     pub closed_at: Option<(u32, Instant)>,
     /// 当前面板是从 Dock 哪一项打开的；这次按下时收起了哪一项的面板
@@ -489,6 +491,13 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     crate::tile::ON.store(c.tile, SeqCst);
 }
 
+fn save_retry(tries: &mut u8) -> Option<u32> {
+    const BACKOFF: [u32; 5] = [1000, 2000, 5000, 15000, 30000];
+    let ms = *BACKOFF.get(*tries as usize)?;
+    *tries += 1;
+    Some(ms)
+}
+
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         let mut cfg = Config::load();
@@ -508,7 +517,7 @@ impl App {
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
-            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, look: (0, 0, String::new()), closed_at: None,
+            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
@@ -571,6 +580,19 @@ impl App {
     }
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
+
+    /// 保存失败后独立重试，不用等插件再写一次。
+    pub fn save_cfg(&mut self) -> bool {
+        if self.cfg.save() {
+            self.cfg_unsaved = false;
+            self.cfg_save_try = 0;
+            self.untimer(T_SAVE);
+            return true;
+        }
+        self.cfg_unsaved = true;
+        if let Some(ms) = save_retry(&mut self.cfg_save_try) { self.timer(T_SAVE, ms); }
+        false
+    }
 
     fn arm_clock(&self) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -786,7 +808,7 @@ impl App {
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie, n.wobble);
-        self.cfg_unsaved = !n.save();
+        self.save_cfg();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
         self.prepare_layout(old);
@@ -1498,6 +1520,7 @@ impl App {
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
+            Ev::Timer(T_SAVE) => { self.untimer(T_SAVE); if self.cfg_unsaved { self.save_cfg(); } }
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
                 self.untimer(T_FLASH);
@@ -1780,13 +1803,14 @@ impl App {
                 let changed = self.plugins.drain(self.ctl);
                 let had_sets = !self.plugins.sets_out.is_empty();
                 let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
+                if had_sets { self.cfg_save_try = 0; }
                 if dirty {
                     // 布局、主题等清单属性变了才需要完整应用，普通字段只通知脚本并保存。
                     if self.plugins.set(&self.cfg.sets) { self.apply(&self.cfg.clone()); }
-                    else { self.cfg_unsaved = !self.cfg.save(); }
+                    else { self.save_cfg(); }
                 } else if had_sets && self.cfg_unsaved {
-                    // 上次落盘失败时保留保存义务，同值重试或存储恢复后可补写磁盘。
-                    self.cfg_unsaved = !self.cfg.save();
+                    // 上次保存失败，同值回写也重新试。
+                    self.save_cfg();
                 }
                 if changed || dirty {
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });
@@ -1797,7 +1821,10 @@ impl App {
                     self.draw_prefs();
                     self.plug_tick();
                     self.next_toast();
-                    for (t, a) in std::mem::take(&mut self.plugins.opens) { self.command(&t, &a); }
+                    for (t, a) in std::mem::take(&mut self.plugins.opens) {
+                        if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
+                        else { self.command(&t, &a); }
+                    }
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
@@ -1917,5 +1944,16 @@ impl App {
     pub fn name_of(&self, w: &Win) -> String {
         if let Some(i) = std::iter::once(&self.dock).chain(self.rest.iter().map(|v| &v.dock)).flat_map(|d| d.items.iter().chain(&d.others)).find(|i| i.key == w.key) { return i.name.clone(); }
         w.title.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn save_retries_are_bounded() {
+        let mut tries = 0;
+        for ms in [1000, 2000, 5000, 15000, 30000] { assert_eq!(super::save_retry(&mut tries), Some(ms)); }
+        assert_eq!(super::save_retry(&mut tries), None);
+        assert_eq!(tries, 5);
     }
 }

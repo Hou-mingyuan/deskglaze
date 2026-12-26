@@ -409,17 +409,12 @@ impl Plugin {
             }
         }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
-        let vals: Vec<(String, String)> = p.fields.iter_mut().map(|f| {
+        let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
-            // 不能让脚本改自己的权限、入口、替代模块或 API 版本，包括切换语言后才生效的声明。
-            let token = format!("{{@{}}}", f.key);
-            f.writable = !lines().any(|(k, v)| matches!(k.split('.').next(), Some("permissions" | "js" | "run" | "replaces" | "api")) && v.contains(&token));
-            (token, v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
+            (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        let mut actions = vec![];
         for (k, v) in lines().filter(|l| !matches!(l.0, "set" | "def")) {
             let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
-            if matches!(k, "menu" | "ui") { actions.push((k, v)); continue; }
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
@@ -461,6 +456,11 @@ impl Plugin {
                 "slot_seek" => p.slot_seek = matches!(v, "1" | "true"),
                 "slot_max" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { p.slot_max = x.clamp(40.0, 1200.0); } },
                 "run" => p.run = v.into(),
+                "menu" if p.base.len() < MENU => {
+                    let l = line(v);
+                    if l.sep || !l.text.is_empty() { p.base.push(l); }
+                }
+                "ui" if p.ui_t.len() < crate::panel::MAX => if let Some(e) = crate::panel::el(v) { p.ui_t.push(e); },
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
@@ -469,21 +469,15 @@ impl Plugin {
                 _ => {}
             }
         }
-        // 等 js、permissions 都读完。脚本经设置改变的启动目标或参数也要经过 desk.open 的权限检查。
-        for (k, raw) in actions {
-            let v = expand_fields(raw, &vals);
-            let guard = |open: &str| !p.js.is_empty() && raw != v && !crate::live::may_open(&p.perms, open);
-            if k == "menu" && p.base.len() < MENU {
-                let mut l = line(&v);
-                if guard(&l.open) {
-                    let old = line(raw);
-                    if old.open != l.open || old.args != l.args { l.open.clear(); }
-                }
-                if l.sep || !l.text.is_empty() { p.base.push(l); }
-            } else if k == "ui" && p.ui_t.len() < crate::panel::MAX {
-                let Some(mut e) = crate::panel::el(&v) else { continue };
-                if guard(&e.open) && crate::panel::el(raw).is_none_or(|old| old.open != e.open || old.args != e.args) { e.open.clear(); }
-                p.ui_t.push(e);
+        // 读完权限再限制脚本回写，所有语言的声明都要看。默认值和主人在设置里填的值照常展开。
+        let run = p.may("run");
+        for (_, v) in lines().filter(|(k, _)| match k.split('.').next() {
+            Some("permissions" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "anim" | "place" | "text") => true,
+            Some("menu" | "ui") => !run,
+            _ => false,
+        }) {
+            for (f, (token, _)) in p.fields.iter_mut().zip(&vals) {
+                if v.contains(token) { f.writable = false; }
             }
         }
         // 自己带了颜色的，不跟随配色方案和壁纸
@@ -553,6 +547,9 @@ impl Plugin {
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
+    fn may_open(&self, t: &str) -> bool {
+        crate::live::may_open(&self.perms, t) && t.strip_prefix(":settings:").is_none_or(|id| id == self.id || self.may("run"))
+    }
     /// 有没有自己的程序：定时运行的脚本，或者 JS
     pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
@@ -1007,6 +1004,10 @@ impl Host {
             layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
+                if n.fields != p.fields {
+                    self.live.set_fields(&n.id, &n.fields);
+                    self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
+                }
                 n.keep(p);
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
@@ -1302,7 +1303,7 @@ impl Host {
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
-                What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
+                What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
@@ -1318,6 +1319,11 @@ impl Host {
         }
         changed
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
+    Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) }
 }
 
 #[cfg(test)]
@@ -1688,7 +1694,7 @@ mod tests {
     fn writeback_is_scoped_to_the_edited_key() {
         let mut h = Host::default();
         let mut c = crate::config::Config::default();
-        let src = "js=main.js\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
+        let src = "js=main.js\npermissions=run\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
         for id in ["a", "b"] {
             h.list.push(Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) });
         }
@@ -1730,15 +1736,61 @@ mod tests {
     }
 
     #[test]
+    fn action_defaults_and_user_settings() {
+        let src = "js=main.js\nset=target | 目标 | text calc.exe\nmenu=打开 | open={@target}\nui=row 打开 | open={@target}";
+        let parse = |sets: &[_]| Plugin::parse("a", PathBuf::new(), src.into(), sets);
+        let saved = [("a".into(), "target".into(), "notepad.exe".into())];
+        for (p, target) in [(parse(&[]), "calc.exe"), (parse(&saved), "notepad.exe")] {
+            assert_eq!((p.base[0].open.as_str(), p.ui_t[0].open.as_str()), (target, target));
+            assert_eq!(p.check_set("target", "powershell.exe"), None);
+        }
+    }
+
+    #[test]
+    fn writeback_respects_other_locales() {
+        for key in ["permissions", "js", "run", "replaces", "api", "lyrics", "cover", "anim", "place", "text", "menu", "ui"] {
+            let src = format!("js=main.js\nset=v | 值 | text x\n{key}.en={{@v}}");
+            let parse = |s| Plugin::parse_in("zh", "a", PathBuf::new(), s, &[]);
+            assert_eq!(parse(src.clone()).check_set("v", "1"), None, "{key}");
+            let p = parse(format!("{src}\npermissions=run"));
+            assert_eq!(p.check_set("v", "1").is_some(), matches!(key, "menu" | "ui"), "{key}");
+        }
+    }
+
+    #[test]
+    fn online_lyrics_require_user_setting() {
+        let src = "js=main.js\nset=mode | 歌词 | choice 关:0; 在线:online\nlyrics={@mode}\ncover=1\ntext={lyric}";
+        let mut h = Host::default();
+        h.list.push(Plugin { on: true, ..Plugin::parse("a", PathBuf::new(), src.into(), &[]) });
+        assert_eq!(h.list[0].check_set("mode", "online"), None);
+        assert_eq!(h.media_needs(), (true, true, false));
+        h.set(&[("a".into(), "mode".into(), "online".into())]);
+        assert_eq!(h.media_needs(), (true, true, true));
+        assert_eq!(h.list[0].check_set("mode", "0"), None);
+    }
+
+    #[test]
+    fn script_opens_own_settings() {
+        let mut p = Plugin::parse("a", PathBuf::new(), "js=main.js".into(), &[]);
+        assert!(p.may_open(":settings:a") && !p.may_open(":settings:other"));
+        assert!(p.may_open("https://example.com") && !p.may_open("calc.exe"));
+        p.perms.push("run".into());
+        assert!(p.may_open(":settings:other"));
+    }
+
+    #[test]
     fn writeback_actions_and_bar_icon() {
         let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";
         let sets = [("a".into(), "label".into(), "B | open=other.exe".into()), ("a".into(), "target".into(), "other.exe".into()), ("a".into(), "ic".into(), "E917".into())];
         let mut p = Plugin::parse("a", PathBuf::new(), src.into(), &[]);
         let mut q = Plugin::parse("a", PathBuf::new(), src.into(), &sets);
-        assert!(q.base[0].open.is_empty() && q.ui_t[0].open.is_empty());
+        assert_eq!((q.base[0].open.as_str(), q.ui_t[0].open.as_str()), ("other.exe", "other.exe"));
         assert_eq!(q.base[1].open, "original.exe");
+        assert_eq!(q.check_set("label", "B | open=other.exe"), None);
+        assert_eq!(q.check_set("target", "other.exe"), None);
         let allowed = Plugin::parse("a", PathBuf::new(), format!("{src}\npermissions=run"), &sets);
-        assert_eq!(allowed.ui_t[0].open, "other.exe");
+        assert_eq!(allowed.check_set("label", "B").as_deref(), Some("B"));
+        assert_eq!(allowed.check_set("target", "other.exe").as_deref(), Some("other.exe"));
         p.put_bar(line("script"), 0);
         q.keep(&mut p);
         assert_eq!((q.bar.text.as_str(), q.bar.icon), ("script", 0xE917));
