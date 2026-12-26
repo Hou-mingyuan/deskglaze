@@ -246,6 +246,14 @@ impl Icons {
     }
     /// 中转站变了：只留还在里面的文件的图标
     pub fn drop_shelf(&self, keep: &[String]) { self.map.borrow_mut().retain(|k, _| k.strip_prefix(SHELF).is_none_or(|f| keep.iter().any(|x| x == f))); }
+    /// 编译进程序的图片，按显示的大小解码。整理图标时会一起清掉，下次要用再解
+    pub fn art(&self, g: &Gfx, key: &str, png: &[u8], size: i32) -> Option<ID2D1Bitmap> {
+        let k = format!("art:{size}:{key}");
+        if let Some(b) = self.map.borrow().get(&k) { return b.clone(); }
+        let b = crate::tasks::image_bytes(png, size).and_then(|(n, px)| g.bitmap(n, &px));
+        self.map.borrow_mut().insert(k, b.clone());
+        b
+    }
     /// 自定义图标（应用面板、内置图标用）
     pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, APP_ICON) }
     /// 取图标；没有则排队加载并返回 None

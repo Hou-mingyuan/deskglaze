@@ -22,13 +22,24 @@ const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
 use crate::lang::tr;
-const TABS: [(&str, u32, u32); 12] = [("tab.style", 0xE790, 0xBF5AF2), ("tab.layout", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D)];
+const TABS: [(&str, u32, u32); 13] = [("tab.style", 0xE790, 0xBF5AF2), ("tab.layout", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D), ("tab.about", 0xE946, 0x3A7BD5)];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
 pub const UPDATE: usize = 110;
+const BUG: usize = 310;
 pub const CONTROL: usize = 7;
 pub const TRAY: usize = 403;
 pub const APPS: usize = 4;
 pub const PLUG: usize = 11;
+const ABOUT: usize = 12;
+const HOME: &str = "https://github.com/perfree/deskglaze";
+const AUTHOR: &str = "perfree";
+/// 贡献者的 GitHub 用户名，按提交数排，与 github.com/perfree/deskglaze/graphs/contributors 一致；有新人时加在这里
+const PEOPLE: [&str; 9] = ["shixiaogaoya", "dreamlonglll", "ibi6", "972321940", "OddlyLabs", "ChiMings", "asuka832", "k10876", "onceMisery"];
+/// 收款码，从 assets 里的原图裁出来的，只留二维码和一圈白边
+const PAY_WECHAT: &[u8] = include_bytes!("../assets/pay-wechat.png");
+const PAY_ALIPAY: &[u8] = include_bytes!("../assets/pay-alipay.png");
+/// 收款码显示多大
+const QR: f32 = 200.0;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const APP_KEYS: [(&str, &str); 5] = [("set.off", ""), ("set.hotkey.win", "win"), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
 
@@ -504,6 +515,7 @@ impl App {
             8 => self.tab_note(r),
             9 => self.tab_keys(r),
             10 => self.tab_sys(r),
+            ABOUT => self.tab_about(r),
             _ => self.tab_plug(r),
         }
     }
@@ -1359,6 +1371,73 @@ impl App {
         for t in news { r.note(&format!("· {t}")); }
     }
 
+    /// 关于：项目、作者、贡献者、捐赠
+    fn tab_about(&self, r: &mut Rows) {
+        let g = r.g;
+        let (white, web) = (rgba(0xFFFFFF, 1.0), |u: String| Act::Launch(u, String::new()));
+        // 项目：底色与仓库横幅一致，深浅外观下都一样
+        let about = crate::panel::wrap(g, t!("about.text"), 12.5, r.w - 80.0, usize::MAX);
+        r.seen("DeskGlaze", t!("about.text"));
+        let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 92.0 + about.len() as f32 * 20.0 + 12.0);
+        g.wash(q, 14.0, &[rgba(0x2B1C66, 1.0), rgba(0x243A8F, 1.0), rgba(0x0D6E84, 1.0)]);
+        let b = R::new(q.x + 22.0, q.y + 20.0, 52.0, 52.0);
+        g.fill(b, 14.0, rgba(0xFFFFFF, 0.16));
+        g.stroke(b.inset(0.4), 13.6, rgba(0xFFFFFF, 0.34), 0.8);
+        crate::bar::logo(g, self.cfg.logo, b.x + 26.0, b.y + 26.0, white, 1.8);
+        g.text(t!("about.name"), R::new(b.x + 68.0, b.y + 2.0, q.w - 110.0, 28.0), 20.0, true, Al::L, white);
+        g.text(&t!("about.version", env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE")), R::new(b.x + 68.0, b.y + 30.0, q.w - 110.0, 18.0), 12.0, false, Al::L, rgba(0xFFFFFF, 0.78));
+        for (i, l) in about.iter().enumerate() { g.text(l, R::new(q.x + 22.0, q.y + 88.0 + i as f32 * 20.0, q.w - 40.0, 20.0), 12.5, false, Al::L, rgba(0xFFFFFF, 0.92)); }
+        r.y += q.h;
+        r.shut();
+        r.y += 10.0;
+        let fg = g.fg();
+        r.btns(vec![(t!("about.home"), g.accent, web(HOME.into())), (t!("set.update"), fg, Act::Tab(UPDATE)), (t!("bug.title"), fg, Act::Tab(BUG))]);
+
+        r.head(t!("about.author"));
+        r.row();
+        r.seen(AUTHOR, t!("about.author"));
+        let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 54.0);
+        if r.over(q) { g.fill(q.inset(3.0), 9.0, g.hover()); }
+        let b = R::new(r.x(), q.y + 10.0, 34.0, 34.0);
+        g.fill(b, 17.0, g.accent);
+        g.text("P", b, 15.0, true, Al::C, white);
+        g.text(AUTHOR, R::new(b.x + 46.0, q.y + 8.0, q.w - 110.0, 20.0), 13.0, true, Al::L, fg);
+        g.text(&format!("github.com/{AUTHOR}"), R::new(b.x + 46.0, q.y + 28.0, q.w - 110.0, 16.0), 11.0, false, Al::L, g.fg2());
+        g.glyph(0xE76C, R::new(r.e() - 12.0, q.y, 12.0, q.h), 9.0, g.fg2());
+        r.hit(q, web(format!("https://github.com/{AUTHOR}")));
+        r.y += q.h;
+
+        r.head(t!("about.people"));
+        r.seen(t!("about.people"), &PEOPLE.join(" "));
+        let (left, end) = (r.cx + 18.0, r.cx + r.w - 18.0);
+        let mut x = left;
+        for n in PEOPLE {
+            let w = g.width(n, 12.5, false) + 26.0;
+            if x > left && x + w > end { (x, r.y) = (left, r.y + 38.0); }
+            r.btn(R::new(x, r.y, w, 30.0), n, fg, web(format!("https://github.com/{n}")));
+            x += w + 8.0;
+        }
+        r.y += 40.0;
+        r.note(t!("about.people.note"));
+
+        r.head(t!("about.donate"));
+        r.row();
+        r.seen(t!("about.donate"), t!("about.donate.more"));
+        let half = (r.e() - r.x()) / 2.0;
+        // 二维码始终白底黑码，深色外观下也扫得出来
+        for (i, (t, c, key, png)) in [(t!("about.wechat"), 0x07C160, "wechat", PAY_WECHAT), (t!("about.alipay"), 0x1677FF, "alipay", PAY_ALIPAY)].into_iter().enumerate() {
+            let q = R::new((r.x() + half * (i as f32 + 0.5) - QR / 2.0).round(), r.y + 18.0, QR, QR);
+            if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+                g.fill(q.inset(-8.0), 12.0, white);
+                g.stroke(q.inset(-8.0), 12.0, rgba(c, 1.0), 2.0);
+                if let Some(b) = self.icons.art(g, key, png, (QR * self.scale).round() as i32) { g.image(&b, q, 1.0); }
+            }
+            g.text(t, R::new(q.x, q.y + QR + 14.0, QR, 22.0), 13.0, true, Al::C, fg);
+        }
+        r.y += QR + 62.0;
+        r.note(t!("about.donate.note"));
+    }
+
     fn tab_plug(&self, r: &mut Rows) {
         use crate::store::HAVE;
         // 插件每行的高度
@@ -1927,7 +2006,7 @@ impl App {
         match a {
             Act::Win(k) => return self.win(k),
             Act::Tab(i) => {
-                let (i, sec) = ((i % 100).min(PLUG), i / 100);
+                let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
                 if i == PLUG { crate::store::warm(); self.plugins.load(&old, false); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (i, sec, 0.0, None); p.unfind(); }
                 return self.draw_pop();
