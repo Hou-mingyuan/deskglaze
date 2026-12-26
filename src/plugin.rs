@@ -418,8 +418,8 @@ impl Plugin {
     }
     /// 插槽配置本身是否有错误（用于与一次性 run= 的运行时错误区分开）
     pub fn slot_err(&self) -> String {
-        if self.slot_bad { "未知的 slot 类型".into() }
-        else if self.slot == SlotKind::TrayChild && self.slot_class.is_empty() { "缺少 slot_class".into() }
+        if self.slot_bad { t!("slot.bad").into() }
+        else if self.slot == SlotKind::TrayChild && self.slot_class.is_empty() { t!("slot.no.class").into() }
         else { String::new() }
     }
     /// 是否为声明式托盘子窗口插槽插件

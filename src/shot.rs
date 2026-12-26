@@ -485,6 +485,32 @@ pub fn run() {
                 let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
                 if let Some(px) = wall::picture(w, h) { let _ = std::fs::write(out.join("wall.raw"), [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat()); }
             }
+            // 分组的文件夹视图：卡片、正给一个改名时打开另一个
+            "folder" => {
+                use launcher::Do;
+                with(|a| {
+                    (a.cfg.apps_view, a.cfg.apps_tab, a.cfg.apps_group_view) = (0, 4, 0);
+                    a.apply(&a.cfg.clone());
+                    a.open_by_code(3);
+                });
+                pump(2500);
+                let v: Vec<String> = app::APPS.lock().unwrap().iter().filter(|i| i.tier == 0).take(12).map(|i| i.target.clone()).collect();
+                let (x, y) = v.split_at(v.len() * 2 / 3);
+                with(|a| {
+                    a.cfg.groups = [("甲", x), ("乙", y)].map(|(n, t)| config::Group { name: n.into(), items: t.to_vec(), fold: false }).to_vec();
+                    a.draw_pop();
+                });
+                pump(500);
+                save("folder-grid");
+                with(|a| { a.run(popup::Act::Group(Do::Rename("甲".into()))); a.run(popup::Act::Group(Do::OpenFolder("乙".into()))); });
+                pump(400);
+                save("folder-open");
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(p.page.is_none() && p.query.is_empty() && p.folder.as_deref() == Some("乙"));
+                    say(format!("文件夹视图通过，共 {} 个应用", v.len()));
+                });
+            }
             // 在按钮最后一行点击，模拟弹层出现后顶栏收到离开和重新移入。
             "menu-edge" => {
                 with(|a| {

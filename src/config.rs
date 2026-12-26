@@ -126,7 +126,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true, badges = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;

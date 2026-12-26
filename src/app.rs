@@ -785,8 +785,9 @@ impl App {
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
         if n.desk_here != old.desk_here { self.wins = self.scan(); }
-        // 切到最大化时隐藏，先按各屏窗口状态确定占位，避免用旧模式的遮挡状态误触发桌面整理。
-        if n.bar_autohide && n.bar_hide_when == 1 && (!old.bar_autohide || old.bar_hide_when != 1) {
+        // 最大化时隐藏：先按各屏窗口状态确定占位，避免用旧的遮挡状态误触发桌面整理。
+        // 不只是切换模式时：顶栏关掉期间遮挡状态会清掉，重新打开也要先看一遍
+        if n.bar_autohide && n.bar_hide_when == 1 {
             self.each(|a| {
                 if a.cfg.bar_on() && !a.cfg.low() { a.bar.blocked = a.full || a.maxed(); }
             });
@@ -829,7 +830,10 @@ impl App {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), px(c.top_reserve(self.bar.blocked)), side(2), px(self.floor(true))]
+        // 收起后给屏幕边缘留的一条缝，默认不留
+        let thin = if c.bar_on() && c.bar_autohide && c.bar_sliver { 2 } else { 0 };
+        let (top, low) = if c.low() { (0, thin) } else { (thin, 0) };
+        [side(1), px(c.top_reserve(self.bar.blocked)).max(top), side(2), px(self.floor(true)).max(low)]
     }
     /// 占位、定位、重绘全部
     pub fn arrange(&mut self) { self.arrange_views(crate::desk::Change::Layout); }
@@ -847,7 +851,7 @@ impl App {
         let [l, t, r, b] = self.edges();
         let dock = self.cfg.dock_on() && !self.cfg.autohide;
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
-        let bottom_bar = self.cfg.low() && !self.cfg.bar_autohide && !(dock && self.cfg.dock_pos == 0);
+        let bottom_bar = self.cfg.low() && b > 0 && !(dock && self.cfg.dock_pos == 0);
         if t > 0 || bottom_bar {
             self.top.side(if bottom_bar { ABE_BOTTOM } else { ABE_TOP });
             self.top.reserve(self.screen, if bottom_bar { b } else { t });

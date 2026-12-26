@@ -92,6 +92,9 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
 pub fn stop() {
     arm(false);
     shield_down(0, false);
+    // 只挂了遮罩的窗口没有 MARK，rescue 认不出来：系统动画在这里恢复
+    let v = std::mem::take(&mut *PREP.lock().unwrap());
+    for (id, ..) in v { quiet(hw(id), false); }
     if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); }
     rescue();
 }
@@ -437,17 +440,21 @@ fn send_shield(sh: isize, msg: u32, sync: bool, ms: u32, wp: usize, lp: isize) -
         }
     }
 }
+/// 让现在的遮罩失效；返回 (遮罩窗口, 是否要收起, 显示的是第几代)
+fn shield_drop(st: &mut ShieldState) -> (isize, bool, u64) {
+    st.gen = st.gen.wrapping_add(1);
+    if let Some((_, hbmp, _)) = st.pending.take() {
+        unsafe { let _ = DeleteObject(HGDIOBJ(hbmp as _)); }
+    }
+    st.target = 0;
+    st.until = None;
+    (st.hwnd, st.visible, st.shown_gen)
+}
 fn shield_down(id: isize, sync: bool) {
     let (sh, need_hide, shown_gen) = {
         let mut st = SHIELD.lock().unwrap();
         if id != 0 && st.target != id { return; }
-        st.gen = st.gen.wrapping_add(1);
-        if let Some((_, hbmp, _)) = st.pending.take() {
-            unsafe { let _ = DeleteObject(HGDIOBJ(hbmp as _)); }
-        }
-        st.target = 0;
-        st.until = None;
-        (st.hwnd, st.visible, st.shown_gen)
+        shield_drop(&mut st)
     };
     if need_hide {
         let (wp, lp) = if sync { (0, 0) } else { (shown_gen as usize, 1) };
@@ -455,15 +462,16 @@ fn shield_down(id: isize, sync: bool) {
     }
 }
 fn shield_tick() -> bool {
-    let expired = {
-        let st = SHIELD.lock().unwrap();
+    // 判断到期和失效在同一把锁里，免得撤掉别的线程刚续期的遮罩
+    let (sh, need_hide, shown_gen) = {
+        let mut st = SHIELD.lock().unwrap();
         match st.until {
-            Some(u) if Instant::now() >= u => true,
+            Some(u) if Instant::now() >= u => shield_drop(&mut st),
             Some(_) => return true,
             None => return false,
         }
     };
-    if expired { shield_down(0, false); }
+    if need_hide { send_shield(sh, WM_SHIELD_HIDE, false, 100, shown_gen as usize, 1); }
     false
 }
 struct ShieldGuard(isize, bool);
@@ -667,7 +675,8 @@ pub fn arm(on: bool) {
     let t = EYE_TID.load(Ordering::Relaxed);
     // 界面每秒来一次：有提前藏好的窗口时顺便叫眼线程核对一遍
     if t != 0 && PREP.lock().unwrap().iter().any(|x| x.2) { unsafe { let _ = PostThreadMessageW(t, EYE_SWEEP, WPARAM(0), LPARAM(0)); } }
-    if ARMED.swap(on, Ordering::Relaxed) == on { return; }
+    if ARMED.swap(on, Ordering::SeqCst) == on { return; }
+    mouse_look();
     // 能不能做动画变了：要不要听鼠标也跟着变
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_LOOK, WPARAM(0), LPARAM(0)); } }
 }
@@ -700,6 +709,32 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
     CallNextHookEx(None, code, wp, lp)
 }
+/// 低级鼠标钩子单独用一个线程：全系统的鼠标移动都要等它返回，不能和会等别的窗口回话的眼线程放在一起
+static MOUSE_TID: AtomicU32 = AtomicU32::new(0);
+fn mouse_look() {
+    let t = MOUSE_TID.load(Ordering::SeqCst);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_LOOK, WPARAM(0), LPARAM(0)); } }
+}
+fn mouse_watch() {
+    if cfg!(feature = "shot") { return; }
+    let _ = std::thread::Builder::new().name("mouse".into()).stack_size(128 * 1024).spawn(|| unsafe {
+        let mut m = MSG::default();
+        // 先有消息队列，别人才能发消息过来
+        let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
+        MOUSE_TID.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::SeqCst);
+        let mut hook: Option<HHOOK> = None;
+        loop {
+            let on = ARMED.load(Ordering::SeqCst);
+            if on && hook.is_none() {
+                hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), None, 0).ok();
+            } else if !on {
+                if let Some(k) = hook.take() { let _ = UnhookWindowsHookEx(k); }
+            }
+            if !GetMessageW(&mut m, None, 0, 0).as_bool() { break; }
+        }
+        if let Some(k) = hook { let _ = UnhookWindowsHookEx(k); }
+    });
+}
 /// 关掉了打开动画：摘下钩子。否则全系统每个窗口、控件的创建销毁显示隐藏都会白白叫醒眼线程
 pub fn blind() {
     arm(false);
@@ -712,6 +747,7 @@ pub fn eye(ui: HWND) {
         if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_ON, WPARAM(0), LPARAM(0)); } }
         return;
     }
+    mouse_watch();
     let _ = std::thread::Builder::new().name("eye".into()).stack_size(256 * 1024).spawn(|| unsafe {
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
         let _ = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(shield_proc), lpszClassName: SHIELD_CLASS, ..Default::default() });
@@ -733,16 +769,7 @@ pub fn eye(ui: HWND) {
             ];
             v.map(|(a, b, f)| SetWinEventHook(a, b, None, Some(f), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
         };
-        let sync_mouse = |hook: &mut Option<HHOOK>, on: bool| {
-            if cfg!(feature = "shot") { return; }
-            if on && hook.is_none() {
-                *hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), None, 0).ok();
-            } else if !on {
-                if let Some(hh) = hook.take() { let _ = UnhookWindowsHookEx(hh); }
-            }
-        };
         let mut hook = watch();
-        let mut mouse_hook = None;
         // 只用来收原始鼠标输入、从不显示的窗口
         SINK.store(CreateWindowExW(Default::default(), crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap_or_default().0 as isize, Ordering::Relaxed);
         let mut m = MSG::default();
@@ -750,15 +777,12 @@ pub fn eye(ui: HWND) {
         let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
         EYE_TID.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
         tune(GetForegroundWindow());
-        sync_mouse(&mut mouse_hook, ARMED.load(Ordering::Relaxed));
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if m.hwnd.0.is_null() && m.message == EYE_ON {
                 if hook[0].0.is_null() { hook = watch(); }
                 tune(GetForegroundWindow());
-                sync_mouse(&mut mouse_hook, ARMED.load(Ordering::Relaxed));
             } else if m.hwnd.0.is_null() && m.message == EYE_LOOK {
                 tune(GetForegroundWindow());
-                sync_mouse(&mut mouse_hook, ARMED.load(Ordering::Relaxed));
             } else if m.hwnd.0.is_null() && m.message == EYE_TICK {
                 tick();
             } else if m.hwnd.0.is_null() && m.message == EYE_SWEEP {
@@ -768,7 +792,6 @@ pub fn eye(ui: HWND) {
                 DispatchMessageW(&m);
             } else if m.hwnd.0.is_null() && m.message == EYE_OFF {
                 listen(false);
-                sync_mouse(&mut mouse_hook, false);
                 for k in hook.iter_mut().filter(|k| !k.0.is_null()) { let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(*k); *k = HWINEVENTHOOK::default(); }
                 shield_down(0, false);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
@@ -776,8 +799,11 @@ pub fn eye(ui: HWND) {
                 for (id, _, _, faded) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
-                let old: Vec<(isize, Instant, bool)> = v.iter().filter(|x| x.1.elapsed() > HOLD).copied().collect();
-                v.retain(|x| x.1.elapsed() <= HOLD);
+                // 只看一次时间：分两次看，刚好在中间到期的会既不保留也不恢复
+                let now = Instant::now();
+                let due = |x: &(isize, Instant, bool)| now.saturating_duration_since(x.1) > HOLD;
+                let old: Vec<(isize, Instant, bool)> = v.iter().filter(|x| due(x)).copied().collect();
+                v.retain(|x| !due(x));
                 let mut keep = Vec::new();
                 drop(v);
                 for (h, t, faded) in old {
@@ -799,7 +825,6 @@ pub fn eye(ui: HWND) {
                 if !waiting && !slow && !stood && !sh_left && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
             } else { DispatchMessageW(&m); }
         }
-        sync_mouse(&mut mouse_hook, false);
     });
 }
 static TICK: AtomicUsize = AtomicUsize::new(0);

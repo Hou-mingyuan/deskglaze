@@ -1033,6 +1033,7 @@ impl App {
             if self.cfg.bar_autohide {
                 r.pick(t!("set.dock.hide.when"), "bar_hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.note(t!("set.bar.hide.note"));
+                r.switch(t!("set.bar.sliver"), t!("set.bar.sliver.sub"), self.cfg.bar_sliver, Act::Toggle("bar_sliver"));
             }
             // 主屏不显示顶栏、只有别的屏有任务图标时也要能设置
             if self.shows("tasks") {
@@ -1615,29 +1616,29 @@ impl App {
                     slot_err
                 } else if p.is_slot() && p.on {
                     let s = slots.as_ref().unwrap();
-                    let mut text = if !self.cfg.tray_host {
-                        "需要开启「系统 → 接管托盘图标」".into()
+                    let mut text: String = if !self.cfg.tray_host {
+                        t!("slot.need.tray").into()
                     } else if !self.cfg.bar_on() {
-                        "需要开启顶栏显示".into()
+                        t!("slot.need.bar").into()
                     } else if !self.cfg.in_zones("plugins") && !self.plugins.list.iter().any(|q| q.on && q.is_slot() && self.cfg.alone(&q.id)) {
-                        "需要在「顶栏 → 模块位置」启用「插件」或为插槽插件指定位置".into()
+                        t!("slot.need.zone").into()
                     } else if !s.host_on {
-                        "托盘宿主未就绪".into()
+                        t!("slot.host.wait").into()
                     } else if self.full || self.bar.hidden() {
-                        "顶栏已隐藏（随顶栏同步隐藏）".into()
+                        t!("slot.hidden").into()
                     } else if let Some(it) = s.items.iter().find(|it| it.id == p.id && it.found) {
                         if !s.shown {
-                            "顶栏空间不足，已暂隐".into()
+                            t!("slot.crowded").into()
                         } else {
-                            let mut t = format!("已托管（{:.0}px）", it.w);
-                            if it.capped { t += " · 已限宽"; }
-                            if it.overlap { t += " · 检测到与其他插槽窗口重叠"; }
+                            let mut t = t!("slot.on", format!("{:.0}", it.w));
+                            if it.capped { t += t!("slot.capped"); }
+                            if it.overlap { t += t!("slot.overlap"); }
                             t
                         }
                     } else {
-                        format!("等待窗口出现（{}）", p.slot_class)
+                        t!("slot.wait", p.slot_class)
                     };
-                    if !p.err.is_empty() { text = format!("{text} · 启动脚本：{}", p.err); }
+                    if !p.err.is_empty() { text += &t!("slot.run.err", p.err); }
                     text
                 } else if !p.err.is_empty() {
                     p.err.clone()
@@ -1756,7 +1757,7 @@ impl App {
             r.end();
         }
         if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
-            r.note("多个声明式插槽共用同一个托盘子窗口占位，仅首个单独指定位置的插槽生效。");
+            r.note(t!("slot.shared"));
         }
         if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
         if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }

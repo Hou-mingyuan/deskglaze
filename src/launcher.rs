@@ -1223,7 +1223,7 @@ impl App {
             rows_n as f32 * cell_h + rows_n.saturating_sub(1) as f32 * gap + 12.0
         };
         let head_h = 48.0;
-        let ch_card = (head_h + content_h + 20.0).clamp(184.0, (area.h - 20.0).max(200.0));
+        let ch_card = (head_h + content_h + 20.0).max(184.0).min((area.h - 20.0).max(120.0));
         let card = R::new(area.x + (area.w - cw_card) / 2.0, area.y + (area.h - ch_card) / 2.0, cw_card, ch_card);
         let fvp = R::new(card.x + 14.0, card.y + head_h + 6.0, card.w - 28.0, (card.h - head_h - 14.0).max(40.0));
         let fmax = (content_h - fvp.h).max(0.0);
@@ -1554,7 +1554,10 @@ impl App {
     }
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
-        (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0))
+        // 指定了位置时面板贴着边放，要让开一直显示的侧边 Dock
+        let c = &self.cfg;
+        let side = if c.apps_pos > 0 && c.dock_on() && c.dock_pos != 0 && !c.autohide { self.dock.reserve(c) } else { 0.0 };
+        (sw - side - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0))
     }
 
     /// 按回车时勾选的那一个：搜索结果里的第一个

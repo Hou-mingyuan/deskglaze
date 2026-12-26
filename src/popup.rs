@@ -744,7 +744,7 @@ impl App {
             let c = &self.cfg;
             let side = |pos: u8| if c.dock_on() && c.dock_pos == pos && !c.autohide { self.dock.reserve(c) } else { 0.0 };
             let (l, r) = (side(1) + gap, sw - side(2) - gap);
-            let t = (if c.bar_autohide { 0.0 } else { c.bar_top() }) + gap;
+            let t = c.top_reserve(self.bar.blocked) + gap;
             let b = sh - self.floor(true) - gap;
             let idx = apps_pos - 1;
             let vx = match idx % 3 { 0 => l, 1 => (l + r - w) / 2.0, _ => r - w };
@@ -2287,6 +2287,8 @@ impl App {
                 if !self.cfg.groups.iter().any(|g| g.name == n) { return; }
                 for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
                     if matches!(p.kind, Kind::Apps) {
+                        // 正给别的分组起名就先取消，否则接着输入会改到看不见的那个
+                        if p.page.take().is_some() { p.query.clear(); p.sel_all = false; }
                         p.folder = Some(n.clone());
                         p.folder_scroll = 0.0;
                         p.folder_max = 0.0;
