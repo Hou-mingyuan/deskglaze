@@ -887,7 +887,7 @@ pub fn clip_all() -> String {
 }
 
 /// 展开 %APPDATA% 这类环境变量
-fn env_path(s: &str) -> String {
+pub(crate) fn env_path(s: &str) -> String {
     if !s.contains('%') || s.contains("://") { return s.into(); }
     let mut b = [0u16; 2048];
     let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;

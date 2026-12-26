@@ -114,6 +114,7 @@ pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
 /// 角标的动画换了一帧
 pub const NOTE_BADGE: usize = 27;
+pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
@@ -163,6 +164,7 @@ pub enum Ev {
     Wall,
     Power,
     FullScreen,
+    TaskbarState,
 }
 
 thread_local! {
@@ -246,12 +248,14 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
+            if wp.0 as u32 == ABN_STATECHANGE { emit(Ev::TaskbarState) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
         WM_SETTINGCHANGE => {
             if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
+            if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
             if view::follows() { emit(Ev::Text) }
         }
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }

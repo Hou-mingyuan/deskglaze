@@ -110,6 +110,8 @@ pub struct Icons {
     warming: std::cell::Cell<bool>,
     /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
+    apps_tile: std::cell::Cell<bool>,
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
@@ -139,7 +141,7 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default() }
+        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -151,6 +153,7 @@ impl Icons {
         let tile = crate::tile::ON.load(SeqCst);
         let cached = Cache::load(tile);
         if warm && cached.as_ref().is_some_and(|c| !c.1.old) { return; }
+        self.apps_tile.set(tile);
         APPS_NEW.store(cached.is_none(), SeqCst);
         if let Some((v, c)) = cached { *APPS.lock().unwrap() = v; *self.cache.borrow_mut() = Some(c); }
         self.warming.set(warm);
@@ -199,7 +202,7 @@ impl Icons {
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
         let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
-        if !items.is_empty() && (new || gain) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
+        if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().clear();
@@ -294,6 +297,7 @@ pub struct App {
     pub cfg: Config,
     pub ctl: HWND,
     pub scale: f32,
+    pub hz: u32,
     pub screen: RECT,
     /// 当前这块屏的标识和句柄；其余的屏在 rest，at 是临时换进来的那块（见 view.rs）
     pub id: String,
@@ -327,6 +331,7 @@ pub struct App {
     pub full: bool,
     pub full_win: isize,
     pending: bool,
+    pub cfg_unsaved: bool,
     look: (isize, usize, String),
     pub closed_at: Option<(u32, Instant)>,
     /// 当前面板是从 Dock 哪一项打开的；这次按下时收起了哪一项的面板
@@ -499,15 +504,15 @@ impl App {
         let mut g = Gfx::new()?;
         look(&mut g, &cfg, ctl);
         let all = view::displays();
-        let view::Info { id, mon, rect: screen, scale, .. } = all[view::pick_home(&all, &cfg.home)].clone();
+        let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
-            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
+            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
-            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
+            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         a.wall();
@@ -611,6 +616,7 @@ impl App {
         match target {
             ":apps" => self.open_by_code(3),
             ":settings" => self.open_by_code(4),
+            t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
             ":autohide" => self.flip("autohide"),
@@ -634,7 +640,7 @@ impl App {
         if self.all_full() { return self.untimer(T_PLUG); }
         let bar = self.shows_plugs();
         self.plugins.theme(self.g.dark);
-        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
+        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar, self.cfg.tray_host);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
         // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
@@ -642,7 +648,7 @@ impl App {
         if i || c[2] || page.is_some() { self.island_update(); }
         if b || c[0] { self.draw_bars(); }
         if d || c[1] { self.dirty_docks(); }
-        match self.plugins.wait(bar, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
+        match self.plugins.wait(bar, self.cfg.tray_host, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
     }
 
     /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
@@ -652,11 +658,15 @@ impl App {
         s
     }
 
-    /// 启用的插件变了：按需开关媒体监听、灵动岛
+    /// 启用的插件变了：按需开关媒体监听、托盘插槽、灵动岛
     pub fn plug_sync(&mut self) {
         if self.away() { return self.home(|a| a.plug_sync()); }
         let (on, lyrics, online) = self.plugins.media_needs();
         media::want(on, lyrics, online, self.ctl);
+        let slots = self.plugins.slots();
+        let has_slots = !slots.is_empty();
+        tray::set_slots(slots);
+        if has_slots { self.draw_bar(); }
         self.plug_tick();
         self.island_sync();
         self.anim();
@@ -770,15 +780,16 @@ impl App {
             crate::desk::before_change();
             self.timer(T_DESK, 3000);
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
+            self.timer(T_RESERVE, 1200);
         }
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie, n.wobble);
-        n.save();
+        self.cfg_unsaved = !n.save();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
-        if n.desk_here != old.desk_here { self.wins = self.scan(); }
+        self.prepare_layout(old);
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -821,25 +832,32 @@ impl App {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_room() && c.dock_pos == p { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.stack(c.dock_room() && c.dock_pos == 0, true))]
+        // 收起后给屏幕边缘留的一条缝，默认不留
+        let thin = if c.bar_on() && c.bar_autohide && c.bar_sliver { 2 } else { 0 };
+        let (top, low) = if c.low() { (0, thin) } else { (thin, 0) };
+        [side(1), px(c.top_reserve(self.bar.blocked)).max(top), side(2), px(self.stack(c.dock_room() && c.dock_pos == 0, true)).max(low)]
     }
     /// 占位、定位、重绘全部
-    pub fn arrange(&mut self) {
+    pub fn arrange(&mut self) { self.arrange_views(crate::desk::Change::Layout); }
+    fn arrange_views(&mut self, change: crate::desk::Change) {
         let mut room = vec![];
         self.each(|a| room.push(a.edges()));
-        // 可用区域要变了，Explorer 会跟着重排桌面图标
-        if room != self.room {
-            if !self.room.is_empty() { crate::desk::before_change(); self.timer(T_DESK, 3000); }
-            self.room = room;
+        if change.needs_snapshot(&self.room, &room) {
+            crate::desk::before_change();
+            self.timer(T_DESK, 3000);
         }
+        self.room = room;
         self.each(|a| a.arrange_one());
     }
     fn arrange_one(&mut self) {
         let [l, t, r, b] = self.edges();
         let dock = self.cfg.dock_room();
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
-        let both = self.cfg.low() && dock && self.cfg.dock_pos == 0;
-        if self.cfg.bar_on() && !both && !self.cfg.bar_autohide { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
+        let bottom_bar = self.cfg.low() && b > 0 && !(dock && self.cfg.dock_pos == 0);
+        if t > 0 || bottom_bar {
+            self.top.side(if bottom_bar { ABE_BOTTOM } else { ABE_TOP });
+            self.top.reserve(self.screen, if bottom_bar { b } else { t });
+        } else { self.top.release(); }
         if dock {
             let (e, n) = match self.cfg.dock_pos { 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
             self.bot.side(e);
@@ -858,6 +876,8 @@ impl App {
             self.top.release();
             self.bot.release();
             self.arrange_one();
+        } else if e[3] == 0 && r.bottom < s.bottom && self.cfg.hide_taskbar {
+            taskbar::free_bottom(s, r);
         }
     }
 
@@ -1043,20 +1063,40 @@ impl App {
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
         });
-        if on { self.timer(T_FIT, 350); self.each(|a| a.fit()); } else { self.untimer(T_FIT); }
+        if on { self.timer(T_FIT, 350); self.fit_views(); } else { self.untimer(T_FIT); }
+    }
+    /// 各屏分别判断最大化状态，只有实际占位变化时才通知 Explorer 重新布局。
+    fn fit_views(&mut self) {
+        let mut changed = false;
+        self.each(|a| {
+            let before = a.cfg.top_reserve(a.bar.blocked);
+            a.fit();
+            changed |= before != a.cfg.top_reserve(a.bar.blocked);
+        });
+        if changed { self.arrange_views(crate::desk::Change::AutoHide); }
     }
     /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
     pub fn bar_busy(&self) -> bool {
         !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
     }
-    fn view_bar_opts(&self, id: &str) -> crate::config::Opts {
-        let mut c = self.cfg.o;
-        c.no_bar = !self.cfg.on_screen(id).0;
-        c
+    /// 切换模式或重新启用顶栏时，首次布局就要用当前窗口判断占位，避免误触发桌面整理。
+    fn prepare_layout(&mut self, old: &Config) {
+        let mut scanned = self.cfg.desk_here != old.desk_here;
+        if scanned { self.wins = self.scan(); }
+        self.each(|a| {
+            if !a.cfg.dynamic_top() || old.view_bar_opts(&a.id).dynamic_top() { return; }
+            // 新窗口可能还在等待延迟刷新。各屏共用一次即时扫描。
+            if !scanned { a.wins = a.scan(); scanned = true; }
+            a.bar.blocked = a.full || a.maxed();
+        });
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
     pub fn fit(&mut self) {
-        if self.full { return; }
+        if self.full {
+            // 无边框全屏窗口不一定在窗口清单里，仍需让 fit_views 释放顶部占位。
+            if self.cfg.dynamic_top() { self.bar.blocked = true; }
+            return;
+        }
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         if self.cfg.bar_max != 0 {
             let r = rect(self.fg);
@@ -1137,6 +1177,7 @@ impl App {
                 a.bar.hover = None;
                 a.bar.surf.show(false);
                 a.bar.sensor.show(false);
+                if !a.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
             }
             a.dock.surf.show(!full && a.cfg.dock_on());
             if !full { a.bar.dirty = true; a.draw_bar(); a.dock.dirty = true; }
@@ -1185,7 +1226,7 @@ impl App {
     pub fn animating(&self) -> bool {
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
-                let c = self.view_bar_opts(&v.id);
+                let c = self.cfg.view_bar_opts(&v.id);
                 let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
@@ -1218,7 +1259,7 @@ impl App {
             let run_bar = match i {
                 Some(i) => {
                     let v = &self.rest[i];
-                    let c = self.view_bar_opts(&v.id);
+                    let c = self.cfg.view_bar_opts(&v.id);
                     let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                     v.bar.dirty || v.bar.moving(&c, busy)
                 }
@@ -1277,22 +1318,23 @@ impl App {
             Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) => *h,
             _ => 0,
         };
-        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         if self.sub.is_some() && h != 0 {
             if self.is_sub_child(h) { return self.in_sub_child(h, |a| a.route(e)); }
             if self.is_sub(h) { return self.in_sub(|a| a.route(e)); }
             match &e {
-                // 菜单开着时，键盘归菜单；点面板别处只收起菜单
-                Ev::Key(_, k) if self.is_pop(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
-                Ev::Char(..) if self.is_pop(h) => return,
-                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h); if self.eat { return; } }
+                // 菜单开着时，键盘归菜单；点面板或设置窗口别处只收起菜单
+                Ev::Key(_, k) if self.is_pop(h) || self.is_prefs(h) => { let k = *k; return self.in_sub(|a| a.pop_key(k)); }
+                Ev::Char(..) if self.is_pop(h) || self.is_prefs(h) => return,
+                Ev::Down(..) | Ev::Dbl(..) => { self.cancel_menu_sub(); self.sub = None; self.eat = self.is_pop(h) || self.is_prefs(h); if self.eat { return; } }
                 Ev::Wheel(..) => { self.cancel_menu_sub(); self.sub = None; }
+                Ev::Blur(_) if self.is_prefs(h) => { self.cancel_menu_sub(); self.sub = None; }
                 _ => {}
             }
         } else if self.sub.is_none() && h != 0 && self.is_pop_child(h) {
             return self.in_pop_child(h, |a| a.route(e));
         }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
+        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
         self.route(e)
     }
 
@@ -1307,7 +1349,12 @@ impl App {
                 if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
             }
             Ev::Dirty => self.dirty(),
-            Ev::Press(h) => if self.genie_ok() && !self.no_fx.contains(&h) { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Press(h, s)); },
+            Ev::Press(h) => {
+                if self.genie_ok() && !self.no_fx.contains(&h) && fx::allow_press(h, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }) {
+                    let s = self.spot_out(h);
+                    let _ = fx::send(fx::Cmd::Press(h, s));
+                }
+            }
             Ev::Shrunk(h) => if self.genie_ok() { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Shrink(h, s)); } else { fx::leave(h); },
             Ev::Peek(h) => if self.cfg.autohide {
                 self.each(|a| if a.dock.items.iter().any(|i| i.wins.contains(&h)) { a.dock.peek = true; a.dock.dirty = true; });
@@ -1337,6 +1384,7 @@ impl App {
                 self.dirty();
             }
             Ev::FullScreen => self.dirty(),
+            Ev::TaskbarState => self.timer(T_RESERVE, 500),
             Ev::Timer(T_BUSY) => self.busy_draw(),
             // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问
             Ev::Timer(T_TIPS) => if self.shows("ime") && !self.all_full() && self.fg != 0 {
@@ -1390,7 +1438,7 @@ impl App {
                     }
                 }
             }
-            Ev::Timer(T_FIT) => self.each(|a| a.fit()),
+            Ev::Timer(T_FIT) => self.fit_views(),
             Ev::Timer(T_SPRING) => self.spring_go(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
@@ -1420,7 +1468,7 @@ impl App {
             Ev::Timer(T_STAY) => self.stay_check(),
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
-            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); self.each(|a| a.check_reserve()); }
+            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
             Ev::Timer(T_TRIM) => {
                 // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
                 self.untimer(T_TRIM);
@@ -1511,7 +1559,7 @@ impl App {
                 if self.is_pop(h) { self.pop_key(k) }
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
-            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.commit(),
+            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.finish_prefs(),
             Ev::Blur(h) => if self.is_pop(h) {
                 if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
@@ -1520,6 +1568,9 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.layer_mouse(h, "cancel", 0) { return; }
+                if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
+                    return self.finish_prefs();
+                }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
                 else if self.is_pop(h) && self.apps_drag_cancel(false) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
@@ -1564,9 +1615,12 @@ impl App {
         let lens = crate::lens::on();
         let stale = self.stale(&all);
         if k != self.scale {
+            let same = (&i.id, s) == (&self.id, self.screen);
+            // 设置窗口要关掉：没写完的先存下
+            if !same { self.finish_prefs(); }
             let was = std::mem::replace(&mut self.scale, k);
             // 只是缩放变了：设置窗口留着，左上角不动。多半正是在里面调的
-            if (&i.id, s) == (&self.id, self.screen) {
+            if same {
                 let to = |a: At| if let At::Free(x, y) = a { At::Free(x * was / k, y * was / k) } else { a };
                 if let Some(p) = &mut self.prefs { (p.at, p.back) = (to(p.at), to(p.back)); }
                 self.prefs_rebuild();
@@ -1592,7 +1646,7 @@ impl App {
                 self.dock.sensor = d.sensor;
             }
         }
-        (self.screen, self.id, self.mon) = (s, i.id, i.mon);
+        (self.screen, self.id, self.mon, self.hz) = (s, i.id, i.mon, i.hz);
         // 旧屏的占位和窗口一起释放，再按现在接着的屏重建
         if stale || lens { self.rebuild_rest(&all); }
         self.mask();
@@ -1696,6 +1750,7 @@ impl App {
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
+            NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
             NOTE_PICS => self.draw_prefs(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件
@@ -1714,7 +1769,18 @@ impl App {
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
-                if self.plugins.drain(self.ctl) {
+                let changed = self.plugins.drain(self.ctl);
+                let had_sets = !self.plugins.sets_out.is_empty();
+                let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
+                if dirty {
+                    // 布局、主题等清单属性变了才需要完整应用，普通字段只通知脚本并保存。
+                    if self.plugins.set(&self.cfg.sets) { self.apply(&self.cfg.clone()); }
+                    else { self.cfg_unsaved = !self.cfg.save(); }
+                } else if had_sets && self.cfg_unsaved {
+                    // 上次落盘失败时保留保存义务，同值重试或存储恢复后可补写磁盘。
+                    self.cfg_unsaved = !self.cfg.save();
+                }
+                if changed || dirty {
                     self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); } else if matches!(&a.pop, Some(Popup { kind: Kind::Control, drag: None, .. })) { a.draw_pop(); });
                     self.draw_bars();
                     self.island_update();
@@ -1745,7 +1811,7 @@ impl App {
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.any_full() && !sys::saver()
     }
-    fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
+    pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         // 未走神奇动画时，最小化前同步留一帧最新预览，避免异步抓帧与最小化竞态
@@ -1823,6 +1889,10 @@ impl App {
     pub fn open_sub(&mut self, m: Vec<Mi>, x: i32, y: i32) {
         let Some(p) = &self.pop else { return };
         let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
+        self.open_sub_at(m, at);
+    }
+    /// 在指定位置打开子菜单（右键菜单或下拉菜单），宿主窗口不关闭
+    pub fn open_sub_at(&mut self, m: Vec<Mi>, at: At) {
         self.pop_fx();
         let Ok(s) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return };
         self.sub = Some(Popup::new(Kind::Menu(m), s, at));
