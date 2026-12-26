@@ -118,7 +118,7 @@ impl Bar {
         let to = self.hide_to(c, busy);
         let t = 0.07 / c.speed;
         let n = self.hide + (to - self.hide) * (1.0 - (-dt / t).exp());
-        self.hide = if (n - to).abs() < 0.004 { to } else { n };
+        self.hide = if !c.slide_fx || (n - to).abs() < 0.004 { to } else { n };
         self.dirty = false;
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }

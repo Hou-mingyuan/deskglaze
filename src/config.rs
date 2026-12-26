@@ -127,6 +127,7 @@ opts! {
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true, badges = false,
+        slide_fx = true, dock_float = false, text_follow = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -136,7 +137,7 @@ opts! {
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
-        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0;
+        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
@@ -206,6 +207,8 @@ impl Opts {
     /// 正在处理的这块屏上有没有顶栏 / Dock
     pub fn bar_on(&self) -> bool { self.bar && !self.no_bar }
     pub fn dock_on(&self) -> bool { self.dock && !self.no_dock }
+    /// Dock 要向系统预留位置；自动隐藏和悬浮时不留，窗口最大化能占满屏幕
+    pub fn dock_room(&self) -> bool { self.dock_on() && !self.autohide && !self.dock_float }
     /// 顶栏占用的总高度
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
@@ -974,6 +977,20 @@ mod tests {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+    #[test]
+    fn dock_room() {
+        let mut c = Config::default();
+        assert!(c.dock_room() && c.slide_fx && !c.text_follow && c.ui_scale == 1.0);
+        c.dock_float = true;
+        assert!(!c.dock_room() && c.dock_on());
+        // 自动隐藏优先，本来就不占位置
+        (c.autohide, c.dock_float) = (true, false);
+        assert!(!c.dock_room());
+        (c.slide_fx, c.dock_float, c.text_follow, c.ui_scale) = (false, true, true, 1.25);
+        let d = Config::parse(&c.text());
+        assert!(!d.slide_fx && d.dock_float && d.text_follow && d.ui_scale == 1.25);
+        assert_eq!(Config::parse("ui_scale=9").ui_scale, 1.5);
+    }
     #[test]
     fn pin_groups_round_trip() {
         let old = "pin=甲|C:\\a.exe\npin=乙|C:\\b.exe|-x|C:\\i.png\n";

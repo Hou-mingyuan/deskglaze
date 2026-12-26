@@ -338,7 +338,7 @@ impl Dock {
         self.last = Instant::now();
         let go = |v: f32, to: f32, t: f32| { let n = v + (to - v) * (1.0 - (-dt / t).exp()); if (n - to).abs() < 0.004 { to } else { n } };
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
-        self.hide = go(self.hide, self.hide_to(c), 0.07 / c.speed);
+        self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
         self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
         self.dirty = true;
     }

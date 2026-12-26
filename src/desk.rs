@@ -69,7 +69,7 @@ fn lost(before: &Icons, now: &Icons, all: &[(RECT, RECT)], cell: Pos) -> Icons {
 
 fn screens() -> Vec<(RECT, RECT)> { crate::view::displays().iter().map(|i| (i.rect, crate::view::work_of(i.mon).unwrap_or(i.rect))).collect() }
 fn layout() -> String {
-    let mut v: Vec<String> = crate::view::displays().iter().map(|i| format!("{},{},{},{},{}", i.rect.left, i.rect.top, i.rect.right, i.rect.bottom, i.scale)).collect();
+    let mut v: Vec<String> = crate::view::displays().iter().map(|i| format!("{},{},{},{},{}", i.rect.left, i.rect.top, i.rect.right, i.rect.bottom, i.dpi)).collect();
     v.sort();
     v.join(";")
 }

@@ -851,6 +851,10 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            r.head(t!("set.ui"));
+            r.slide(t!("set.ui.scale"), "ui_scale", pc);
+            r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
+            r.note(t!("set.ui.note"));
             return;
         }
         if r.sec == 3 {
@@ -1006,7 +1010,7 @@ impl App {
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.note(t!("set.dock.hide.note"));
-            }
+            } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
             r.flip(t!("set.previews"), "previews");
             if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
             r.flip(t!("set.labels"), "labels");
@@ -1291,6 +1295,7 @@ impl App {
 
     fn sec_anim(&self, r: &mut Rows) {
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
+        r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
@@ -1301,7 +1306,15 @@ impl App {
         let key = self.cfg.apps_key();
         r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
         if !self.hot_bad.is_empty() { r.note(&t!("set.hotkey.bad", self.hot_bad.join(t!("set.sep")))); }
-        if key == "win" { r.note(t!("set.hotkey.win.note")); }
+        if key != "win" { return; }
+        r.note(t!("set.hotkey.win.note"));
+        // 管理员窗口在前台时要靠助手
+        if !crate::admin::useful() { return; }
+        if !self.cfg.admin { r.note(t!("set.hotkey.win.admin")); } else if crate::admin::stale() {
+            r.note(t!("set.hotkey.win.old"));
+            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+        }
     }
 
     fn tab_keys(&self, r: &mut Rows) {

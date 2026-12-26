@@ -474,6 +474,7 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     (g.edge, g.shadow) = (c.edge, c.shadow);
     g.set_font(c.font);
     fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
+    view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
     g.enable_glass(c.needs_glass());
@@ -582,7 +583,8 @@ impl App {
             win |= ok && key.is_some_and(|k| k.1 == crate::winkey::TAP.0 as u32);
         }
         // 离屏自检不碰键盘
-        crate::winkey::set(win && !cfg!(feature = "shot"));
+        crate::winkey::set(win && !cfg!(feature = "shot"), false);
+        admin::keys(win);
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
     /// 插件不在顶栏显示时锚在屏幕中间上方
@@ -743,7 +745,7 @@ impl App {
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
         let glass = (self.g.has_glass(), crate::lens::on());
-        let tone = crate::tile::LOOK.load(SeqCst);
+        let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
         look(&mut self.g, &self.cfg, self.ctl);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
@@ -772,8 +774,8 @@ impl App {
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie, n.wobble);
         n.save();
-        // 换主位要重建界面，放到这次操作之后
-        if n.home != old.home { self.timer(T_DISPLAY, 10); }
+        // 换主位、改界面缩放要重建界面，放到这次操作之后
+        if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
         if n.desk_here != old.desk_here { self.wins = self.scan(); }
         self.sync_dock();
         self.plug_sync();
@@ -803,7 +805,11 @@ impl App {
     /// 屏幕底边被占用的高度（顶栏在底部时也算）；hide 为真时自动隐藏的 Dock 不算
     pub fn floor(&self, hide: bool) -> f32 {
         let c = &self.cfg;
-        let dock = c.dock_on() && c.dock_pos == 0 && !(hide && c.autohide);
+        self.stack(c.dock_on() && c.dock_pos == 0 && !(hide && c.autohide), hide)
+    }
+    /// 屏幕底边的顶栏和 Dock 叠起来多高；dock 表示要不要算上 Dock
+    fn stack(&self, dock: bool, hide: bool) -> f32 {
+        let c = &self.cfg;
         // 自动隐藏的顶栏不占地方；上面还有一直显示的 Dock 时，Dock 的位置没变，仍要一起算
         let bar = if hide && c.bar_autohide && !dock { 0.0 } else { c.bar_bot() };
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
@@ -812,8 +818,8 @@ impl App {
     fn edges(&self) -> [i32; 4] {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
-        let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.floor(true))]
+        let side = |p: u8| if c.dock_room() && c.dock_pos == p { px(self.dock.reserve(c)) } else { 0 };
+        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.stack(c.dock_room() && c.dock_pos == 0, true))]
     }
     /// 占位、定位、重绘全部
     pub fn arrange(&mut self) {
@@ -828,7 +834,7 @@ impl App {
     }
     fn arrange_one(&mut self) {
         let [l, t, r, b] = self.edges();
-        let dock = self.cfg.dock_on() && !self.cfg.autohide;
+        let dock = self.cfg.dock_room();
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
         let both = self.cfg.low() && dock && self.cfg.dock_pos == 0;
         if self.cfg.bar_on() && !both && !self.cfg.bar_autohide { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
@@ -1452,6 +1458,7 @@ impl App {
             Ev::Hotkey(i) => self.hotkey(i),
             Ev::Note(n) => self.note(n),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
+            Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, self.ctl);
                 self.plugins.theme(self.g.dark);
@@ -1551,8 +1558,13 @@ impl App {
         let lens = crate::lens::on();
         let stale = self.stale(&all);
         if k != self.scale {
-            self.scale = k;
-            self.prefs = None;
+            let was = std::mem::replace(&mut self.scale, k);
+            // 只是缩放变了：设置窗口留着，左上角不动。多半正是在里面调的
+            if (&i.id, s) == (&self.id, self.screen) {
+                let to = |a: At| if let At::Free(x, y) = a { At::Free(x * was / k, y * was / k) } else { a };
+                if let Some(p) = &mut self.prefs { (p.at, p.back) = (to(p.at), to(p.back)); }
+                self.prefs_rebuild();
+            } else { self.prefs = None; }
             if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
                 self.bar.surf = b.surf;
                 self.bar.sensor = b.sensor;
@@ -1587,6 +1599,7 @@ impl App {
         self.island_sync();
         self.isle_top();
         self.timer(T_RESERVE, 1500);
+        self.draw_prefs();
         self.dirty();
     }
 
@@ -1711,6 +1724,7 @@ impl App {
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
+            NOTE_HELPER => admin::keys_again(),
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
