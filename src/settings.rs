@@ -2087,7 +2087,7 @@ impl App {
             Act::ModGrip(_) if moved => self.mod_apply(),
             Act::PlugSlide(k) => self.plug_slid(&k),
             Act::Slide(_) | Act::PlugGrip(_) => { let c = self.cfg.clone(); self.apply(&c); }
-            Act::WinSize(_) => { self.cfg_unsaved = !self.cfg.save(); }
+            Act::WinSize(_) => { self.save_cfg(); }
             _ => {}
         }
     }
@@ -2097,12 +2097,22 @@ impl App {
         self.plugins.load(&self.cfg, false);
     }
     /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
-    pub fn open_plugin_settings(&mut self, id: &str) {
-        if self.away() { return self.home(|a| a.open_plugin_settings(id)); }
-        if id.is_empty() { return self.open_prefs(); }
-        // 所有插件均禁用启动时清单尚未加载，刷新后再查。
-        self.load_prefs_plugins();
-        let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else { return self.open_prefs() };
+    pub fn open_plugin_settings(&mut self, id: &str) { self.open_plugin_settings_in(id, false); }
+    pub fn open_plugin_settings_from_script(&mut self, id: &str) { self.open_plugin_settings_in(id, true); }
+    fn open_plugin_settings_in(&mut self, id: &str, from_script: bool) {
+        if self.away() { return self.home(|a| a.open_plugin_settings_in(id, from_script)); }
+        if from_script && self.prefs.as_ref().is_some_and(Popup::prefs_busy) { return; }
+        if id.is_empty() { if !from_script { self.open_prefs(); } return; }
+        // 全部禁用时可能还没读清单。先确认插件存在，免得无效跳转也提交草稿。
+        let loaded = self.plugins.list.iter().any(|x| x.id == id);
+        if !loaded && !id.contains(['/', '\\', ':']) && id != "." && id != ".." && plugin::user_dir().join(id).join("plugin.ini").is_file() {
+            if from_script { self.plugins.load(&self.cfg, false); } else { self.load_prefs_plugins(); }
+        }
+        let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else {
+            if !from_script { self.open_prefs(); }
+            return;
+        };
+        if loaded && !from_script { self.finish_prefs(); }
         self.glide.wheel.set(None);
         self.open_prefs();
         if nic { sys::nics_async(self.ctl); }

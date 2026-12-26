@@ -283,6 +283,7 @@ fn shutdown_clean(keep_shots: bool) {
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     fade::stop();
+    if let Some(a) = &a { if a.cfg_unsaved { let _ = a.cfg.save(); } }
     drop(a);
     lens::set(false, HWND::default());
     fx::stop();
