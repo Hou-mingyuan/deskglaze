@@ -623,7 +623,7 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
 pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool }
-const MAGIC: &[u8; 4] = b"DGA4";
+const MAGIC: &[u8; 4] = b"DGA5";
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 

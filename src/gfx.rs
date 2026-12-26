@@ -1127,9 +1127,23 @@ pub unsafe fn dib_any(hb: HBITMAP, max: i32) -> Option<(i32, i32, Vec<u8>)> {
     (n > 0).then_some((w, h, v))
 }
 
-/// Shell 图标位图（已预乘）转为正方形像素
+/// 预乘 alpha（BGRA）
+fn premultiply(v: &mut [u8]) {
+    for p in v.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
+    }
+}
+fn premultiply_if_straight(v: &mut [u8]) {
+    if v.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+        premultiply(v);
+    }
+}
+
+/// Shell 图标位图（部分来源为非预乘 BGRA，按需预乘）转为正方形像素
 pub fn hbitmap_pixels(hb: HBITMAP) -> Option<(u32, Vec<u8>)> {
-    let (w, h, v) = unsafe { dib_bits(hb) }?;
+    let (w, h, mut v) = unsafe { dib_bits(hb) }?;
+    premultiply_if_straight(&mut v);
     Some(square(w, h, v))
 }
 
@@ -1161,10 +1175,7 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
                     if on { p[3] = 255 } else { p.fill(0) }
                 }
             } else {
-                for p in v.chunks_exact_mut(4) {
-                    let a = p[3] as u32;
-                    for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
-                }
+                premultiply(&mut v);
             }
             Some(square(w, h, v))
         })();
@@ -1289,5 +1300,20 @@ mod tests {
         assert!(g.fg2().a >= 0.64 - 1e-6);
         g.dark = true;
         assert!(g.panel().1 >= 0.26 - 1e-6);
+    }
+
+    #[test]
+    fn premultiply_alpha() {
+        // 非预乘像素（B=255 > A=64）：应被预乘
+        let mut straight = [255, 128, 64, 64, 10, 20, 30, 255, 0, 0, 0, 0];
+        premultiply_if_straight(&mut straight);
+        assert!(straight.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        assert_eq!(&straight[..4], &[64, 32, 16, 64]);
+        assert_eq!(&straight[4..], &[10, 20, 30, 255, 0, 0, 0, 0]);
+        // 已预乘像素：不应二次预乘
+        let mut pm = [64, 32, 16, 128, 255, 255, 255, 255];
+        let orig = pm;
+        premultiply_if_straight(&mut pm);
+        assert_eq!(pm, orig);
     }
 }

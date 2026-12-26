@@ -108,6 +108,8 @@ pub struct Icons {
     warming: std::cell::Cell<bool>,
     /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
+    apps_tile: std::cell::Cell<bool>,
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
@@ -137,7 +139,7 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default() }
+        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -149,6 +151,7 @@ impl Icons {
         let tile = crate::tile::ON.load(SeqCst);
         let cached = Cache::load(tile);
         if warm && cached.as_ref().is_some_and(|c| !c.1.old) { return; }
+        self.apps_tile.set(tile);
         APPS_NEW.store(cached.is_none(), SeqCst);
         if let Some((v, c)) = cached { *APPS.lock().unwrap() = v; *self.cache.borrow_mut() = Some(c); }
         self.warming.set(warm);
@@ -197,7 +200,7 @@ impl Icons {
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
         let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
-        if !items.is_empty() && (new || gain) { Cache::save(crate::tile::ON.load(SeqCst), items, old, fresh); }
+        if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().clear();
