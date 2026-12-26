@@ -175,6 +175,10 @@ pub struct SlotState { pub total_w: f32, pub items: Vec<SlotItem>, pub overlap: 
 static SLOTS: Mutex<Vec<SlotSpec>> = Mutex::new(Vec::new());
 static SLOT_HOST: Mutex<Option<SlotHost>> = Mutex::new(None);
 static SLOT_BAR: AtomicIsize = AtomicIsize::new(0);
+/// 正敞开整段区域等软件来找空位（slot_seek），这时代理窗口压在顶栏下面，不挡点击
+static SLOT_OPEN: AtomicBool = AtomicBool::new(false);
+/// 自己找位置的软件看到任务栏动了会先藏起来，重新量过才出现；这段时间里保持原样
+const SEEK_WAIT: std::time::Duration = std::time::Duration::from_millis(4000);
 static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState { total_w: 0.0, items: Vec::new(), overlap: false, host_on: false, shown: false });
 
 fn clear_slot_state() {
@@ -247,6 +251,10 @@ pub fn raise_bar(bar: HWND) {
     let vis = has_slots && SLOT_HOST.lock().unwrap().is_some_and(|h| h.visible);
     if !vis { return; }
     unsafe {
+        if SLOT_OPEN.load(Ordering::Relaxed) {
+            if is_above(o, bar) { let _ = SetWindowPos(o, Some(bar), 0, 0, 0, 0, KEEP | SWP_ASYNCWINDOWPOS); }
+            return;
+        }
         if is_above(o, bar) { return; }
         let after = GetWindow(bar, GW_HWNDPREV).ok().filter(|p| !p.0.is_null() && *p != o).unwrap_or(HWND_TOPMOST);
         let _ = SetWindowPos(o, Some(after), 0, 0, 0, 0, KEEP | SWP_ASYNCWINDOWPOS);
@@ -259,6 +267,10 @@ struct SlotRt {
     rebar: Option<HWND>,
     task_sw: Option<HWND>,
     task_list: Option<HWND>,
+    /// 给 slot_seek 用的 1 像素按钮：有的软件要在任务栏里找到按钮，才认为它准备好了
+    button: Option<HWND>,
+    /// 上次看到 slot_seek 的窗口
+    sought: Option<Instant>,
     timer_on: bool,
     fast_timer: bool,
     visible: bool,
@@ -268,6 +280,16 @@ struct SlotRt {
     last_pos: Option<(i32, i32, i32, i32)>,
     last_overlap: bool,
     reloc_until: Option<Instant>,
+}
+impl SlotRt {
+    /// 我们自己建的子窗口
+    fn own(&self) -> [isize; 5] { [self.tray_wnd, self.rebar, self.task_sw, self.task_list, self.button].map(|w| w.map_or(0, |x| x.0 as isize)) }
+}
+/// slot_seek 的可见区域。这类软件只在露出来的部分里找空位，两边还要留白：
+/// 没出现时整段敞开，出现后在它两边各留 pad，否则它复查时会认为放不下
+fn seek_rgn(shown: &[RECT], anchor: i32, h: i32, pad: i32) -> Vec<RECT> {
+    if shown.is_empty() { return vec![RECT { left: 0, top: 0, right: anchor, bottom: h }]; }
+    shown.iter().map(|r| RECT { left: (r.left - pad).max(0), top: 0, right: (r.right + pad).min(anchor), bottom: h }).collect()
 }
 thread_local! {
     static SLOT_RT: RefCell<SlotRt> = RefCell::new(SlotRt::default());
@@ -496,7 +518,7 @@ unsafe fn has_foreign_child(parent: HWND, skip: &[isize]) -> bool {
 
 struct EnumCtx<'a> {
     specs: &'a [SlotSpec],
-    skip: [isize; 4],
+    skip: [isize; 5],
     origin: POINT,
     out: Vec<(usize, RECT)>,
 }
@@ -596,12 +618,7 @@ unsafe fn restore_foreign_children(h: HWND, rt: &SlotRt, skip: &[isize]) {
 
 unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     let mut rt = SLOT_RT.with(|c| *c.borrow());
-    let skip = [
-        rt.tray_wnd.map_or(0, |x| x.0 as isize),
-        rt.rebar.map_or(0, |x| x.0 as isize),
-        rt.task_sw.map_or(0, |x| x.0 as isize),
-        rt.task_list.map_or(0, |x| x.0 as isize),
-    ];
+    let skip = rt.own();
     if rt.timer_on {
         let _ = KillTimer(Some(h), SLOT_TIMER);
         rt.timer_on = false;
@@ -612,6 +629,9 @@ unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     retire_dummy(&mut rt.task_sw, &skip, closing);
     retire_dummy(&mut rt.rebar, &skip, closing);
     retire_dummy(&mut rt.tray_wnd, &skip, closing);
+    retire_dummy(&mut rt.button, &skip, closing);
+    rt.sought = None;
+    SLOT_OPEN.store(false, Ordering::Relaxed);
     if !closing {
         if rt.visible {
             let _ = ShowWindow(h, SW_HIDE);
@@ -638,7 +658,7 @@ unsafe fn clear_slots_rt(h: HWND, closing: bool) {
     SLOT_RT.with(|c| *c.borrow_mut() = rt);
 }
 
-unsafe fn ensure_bounds(h: HWND, rt: &mut SlotRt, anchor: i32, bar_h: i32, classic: bool) {
+unsafe fn ensure_bounds(h: HWND, rt: &mut SlotRt, anchor: i32, bar_h: i32, classic: bool, seek: bool) {
     static REG_TRAY: std::sync::Once = std::sync::Once::new();
     static REG_CLASSIC: std::sync::Once = std::sync::Once::new();
     let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
@@ -657,6 +677,18 @@ unsafe fn ensure_bounds(h: HWND, rt: &mut SlotRt, anchor: i32, bar_h: i32, class
             let _ = ShowWindow(tw, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(tw, None, anchor, 0, 1, bar_h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    if seek {
+        if rt.button.is_none() {
+            // 和 TrayNotifyWnd 重叠，永远在可见区域外面
+            rt.button = CreateWindowExW(ex_s, w!("Button"), PCWSTR::null(), st, anchor, 0, 1, bar_h, Some(h), None, Some(hi), None).ok();
+        } else if size_changed {
+            if let Some(b) = rt.button { let _ = SetWindowPos(b, None, anchor, 0, 1, bar_h, SWP_NOZORDER | SWP_NOACTIVATE); }
+        }
+    } else if rt.button.is_some() {
+        let skip = rt.own();
+        retire_dummy(&mut rt.button, &skip, false);
     }
 
     if classic {
@@ -679,12 +711,7 @@ unsafe fn ensure_bounds(h: HWND, rt: &mut SlotRt, anchor: i32, bar_h: i32, class
             }
         }
     } else if rt.rebar.is_some() || rt.task_sw.is_some() || rt.task_list.is_some() {
-        let skip = [
-            rt.tray_wnd.map_or(0, |x| x.0 as isize),
-            rt.rebar.map_or(0, |x| x.0 as isize),
-            rt.task_sw.map_or(0, |x| x.0 as isize),
-            rt.task_list.map_or(0, |x| x.0 as isize),
-        ];
+        let skip = rt.own();
         retire_dummy(&mut rt.task_list, &skip, false);
         retire_dummy(&mut rt.task_sw, &skip, false);
         retire_dummy(&mut rt.rebar, &skip, false);
@@ -742,17 +769,25 @@ unsafe fn sync_slots(h: HWND) {
     let classic = specs.iter().any(|s| s.classic != Some(false));
     let mut cur_r = RECT::default();
     let _ = GetWindowRect(h, &mut cur_r);
-    let skip = [
-        rt.tray_wnd.map_or(0, |x| x.0 as isize),
-        rt.rebar.map_or(0, |x| x.0 as isize),
-        rt.task_sw.map_or(0, |x| x.0 as isize),
-        rt.task_list.map_or(0, |x| x.0 as isize),
-    ];
+    let skip = rt.own();
     let mut ctx = EnumCtx { specs: &specs, skip, origin: POINT { x: cur_r.left, y: cur_r.top }, out: vec![] };
     let _ = EnumChildWindows(Some(h), Some(enum_slot_child), LPARAM(&mut ctx as *mut _ as isize));
 
+    let seek = specs.iter().any(|s| s.seek);
+    let seen = ctx.out.iter().any(|&(i, _)| specs[i].seek);
+    if seen { rt.sought = Some(Instant::now()); }
+    if seek && !seen && rt.sought.is_some_and(|t| t.elapsed() < SEEK_WAIT) {
+        SLOT_RT.with(|c| *c.borrow_mut() = rt);
+        return;
+    }
+    // 别的插槽正显示着就不能压到顶栏下面，等它们不在了再敞开
+    let open = seek && ctx.out.is_empty();
+
     let was_relocating = rt.reloc_until.is_some_and(|t| Instant::now() < t);
-    let plan = plan_slots(&specs, host, rt.anchor, &ctx.out, was_relocating);
+    let mut plan = plan_slots(&specs, host, rt.anchor, &ctx.out, was_relocating);
+    if open || (seen && !plan.rgn_rects.is_empty()) {
+        plan.rgn_rects = seek_rgn(&plan.rgn_rects, plan.anchor, plan.h_h, (6.0 * host.scale).ceil() as i32);
+    }
     if plan.relocating {
         if !was_relocating {
             rt.reloc_until = Some(Instant::now() + Duration::from_millis(1200));
@@ -775,7 +810,7 @@ unsafe fn sync_slots(h: HWND) {
         if resized { let _ = InvalidateRect(Some(h), None, false); }
         rt.last_pos = Some(pos);
     }
-    ensure_bounds(h, &mut rt, plan.anchor, plan.h_h, classic);
+    ensure_bounds(h, &mut rt, plan.anchor, plan.h_h, classic, seek);
     let rgn_changed = SLOT_RGN.with(|r| {
         let mut cur = r.borrow_mut();
         if *cur == plan.rgn_rects { false } else { *cur = plan.rgn_rects; true }
@@ -783,15 +818,16 @@ unsafe fn sync_slots(h: HWND) {
     if rgn_changed {
         SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
     }
+    let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
+    if SLOT_OPEN.swap(open, Ordering::Relaxed) != open && rt.visible && !bar.0.is_null() { raise_bar(bar); }
     if !rt.visible {
         if !rgn_changed {
             SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
         }
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         if DIRECT.load(Ordering::SeqCst) == 0 {
-            let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
             let after = unsafe {
-                if !bar.0.is_null() { GetWindow(bar, GW_HWNDPREV).ok().filter(|p| !p.0.is_null() && *p != h).unwrap_or(HWND_TOPMOST) } else { HWND_TOPMOST }
+                if open && !bar.0.is_null() { bar } else if !bar.0.is_null() { GetWindow(bar, GW_HWNDPREV).ok().filter(|p| !p.0.is_null() && *p != h).unwrap_or(HWND_TOPMOST) } else { HWND_TOPMOST }
             };
             let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, KEEP);
         }
@@ -1978,7 +2014,7 @@ mod tests {
         assert!(active_icon(&Icon { hidden: true, blink: Some((Instant::now(), 1)), ..base }, true));
     }
     fn spec(id: &str, max_w: f32) -> SlotSpec {
-        SlotSpec { id: id.into(), class: id.into(), title: String::new(), classic: None, max_w }
+        SlotSpec { id: id.into(), class: id.into(), title: String::new(), classic: None, max_w, seek: false }
     }
     #[test]
     fn slot_layout_single() {
@@ -1992,6 +2028,25 @@ mod tests {
         // 托盘增减导致 slot_right 左移时，anchor 保持稳定不抖动
         let p2 = plan_slots(&specs, SlotHost { slot_right: 1552, ..host }, p.anchor, &[(0, r)], false);
         assert_eq!((p2.anchor, p2.h_left), (960, 1552 - 956));
+    }
+    /// 软件按「两边留白 gap、放在最左或最右的空位」来找位置，敞开和收窄之后算出来的位置要一样
+    #[test]
+    fn seek_settles() {
+        for (scale, anchor, w) in [(1.0f32, 960, 220), (1.25, 911, 300), (2.0, 1800, 480)] {
+            let (gap, pad) = ((4.0 * scale) as i32, (6.0 * scale).ceil() as i32);
+            let place = |r: RECT, right: bool| {
+                let (l, e) = (r.left + gap, (r.right - gap).min(anchor - gap));
+                (e - l >= w).then(|| { let x = if right { e - w } else { l }; RECT { left: x, top: 2, right: x + w, bottom: 28 } })
+            };
+            for right in [false, true] {
+                let mut child = place(seek_rgn(&[], anchor, 30, pad)[0], right).unwrap();
+                for _ in 0..5 {
+                    let next = place(seek_rgn(&[child], anchor, 30, pad)[0], right).unwrap();
+                    assert_eq!(next, child, "{scale} {right}");
+                    child = next;
+                }
+            }
+        }
     }
     #[test]
     fn slot_layout_multi_disjoint() {

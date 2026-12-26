@@ -57,6 +57,7 @@ DeskGlaze 主程序本身**不包含任何特定软件的硬编码逻辑**，插
 | `slot_title` | 否 | 空 | 最多 256 字符（去除控制字符） | 目标子窗口标题，**忽略 ASCII 大小写精确匹配**。留空表示仅按 `slot_class` 匹配。 |
 | `slot_classic` | 否 | `auto` | `auto` / `1` / `true` / `0` / `false` | 控制是否在代理 `Shell_TrayWnd` 内创建经典边界层级（`ReBarWindow32 -> MSTaskSwWClass -> MSTaskListWClass`）。只要**任意一个**已启用插槽未显式设为 `0` / `false`，经典层级就会开启（详见第 4 节）。 |
 | `slot_max` | 否 | `600` | 有限浮点数，夹紧至 `40`–`1200` | 单个插槽在顶栏预留的最大逻辑宽度（DPI 缩放前像素）。超出时**顶栏占位与裁剪区域 `SetWindowRgn` 会同步限宽**，防止溢出覆盖其他模块。 |
+| `slot_seek` | 否 | `0` | `1` / `true` / `0` / `false` | 目标软件会**自己在任务栏里找空位**时开启（如 MangoDisk）。插件显示「未找到」、而软件日志提示找不到任务栏控件或没有空间时，可以试试。 |
 | `run` | 否 | 空 | 可执行命令（支持 `{dir}` 与 `{@键}`） | 可选的**一次性**启动命令：仅在插槽配置无误（无 `slot_err`）且插件启用时，于 DeskGlaze 启动、重新载入、启用插件或修改该插件 `set=` 设置项后执行一次（强制 `every=0`）；在 `plugins` 未放入顶栏、未开启 `tray_host` 或全部屏幕全屏时会延后触发。注意 `{@键}` 代入仅过滤引号与控制字符，不会转义 shell 元字符，请勿将不可信输入直接拼进命令行。 |
 | `timeout` / `memory` | 否 | `10` / `128` | `1`–`60` 秒 / `16`–`512` MB | 仅在配合 `run=` 时生效（若脚本调用 PowerShell `Add-Type` 等，建议 `memory=384`、`timeout=30`）。 |
 
@@ -146,6 +147,23 @@ slot_title={@ttl}
 slot_classic={@classic}
 slot_max={@maxw}
 ```
+
+### 自己找空位的软件（以 MangoDisk 为例）
+
+```ini
+name=MangoDisk 状态
+desc=把 MangoDisk 的任务栏监控显示在顶栏
+place=bar
+slot=tray_child
+slot_class=MangoDiskTaskbarStatus
+slot_seek=1
+```
+
+`slot_seek=1` 时：
+- 代理窗口里多一个看不见的 1 像素按钮，供这类软件确认任务栏已经就绪。
+- 目标窗口出现之前，整段宿主区域都敞开，但压在顶栏下面，不影响点击。同时有别的插槽正在显示时不会敞开。
+- 出现之后只保留它所在的区域，左右各多留 6 逻辑像素。软件因任务栏移动而暂时藏起来时，最多保持原样 4 秒。
+- 底色和文字颜色由软件自己绘制，DeskGlaze 不会改动。
 
 ### 示例 C：多插槽同时启用
 

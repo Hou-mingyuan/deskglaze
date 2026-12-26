@@ -78,7 +78,7 @@ pub struct SlotSpec {
     /// None = auto（默认开启经典边界以支持多插槽共存与托盘侧停靠）；Some(false) = 原生模式
     pub classic: Option<bool>,
     /// 单个插槽在顶栏预留的最大逻辑宽度（像素）
-    pub max_w: f32,
+    pub max_w: f32, /** 软件自己找空位，见 tray::seek_rgn */ pub seek: bool,
 }
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
@@ -326,6 +326,8 @@ pub struct Plugin {
     pub slot_title: String,
     pub slot_classic: Option<bool>,
     pub slot_max: f32,
+    /// 软件会自己在任务栏里找空位
+    pub slot_seek: bool,
     pub anim: bool,
     pub cover: bool,
     online: bool,
@@ -456,6 +458,7 @@ impl Plugin {
                 "slot_class" => p.slot_class = v.chars().filter(|c| !c.is_control()).take(256).collect(),
                 "slot_title" => p.slot_title = v.chars().filter(|c| !c.is_control()).take(256).collect(),
                 "slot_classic" => p.slot_classic = match v { "1" | "true" => Some(true), "0" | "false" => Some(false), _ => None },
+                "slot_seek" => p.slot_seek = matches!(v, "1" | "true"),
                 "slot_max" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { p.slot_max = x.clamp(40.0, 1200.0); } },
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
@@ -521,7 +524,7 @@ impl Plugin {
     /// 是否为有效的可托管插槽声明
     pub fn slot_spec(&self) -> Option<SlotSpec> {
         (self.on && self.slot == SlotKind::TrayChild && !self.slot_class.is_empty()).then(|| SlotSpec {
-            id: self.id.clone(), class: self.slot_class.clone(), title: self.slot_title.clone(), classic: self.slot_classic, max_w: self.slot_max,
+            id: self.id.clone(), class: self.slot_class.clone(), title: self.slot_title.clone(), classic: self.slot_classic, max_w: self.slot_max, seek: self.slot_seek,
         })
     }
     /// 声明式插槽是否配置了有效的一次性启动命令
@@ -1633,8 +1636,8 @@ mod tests {
     }
     #[test]
     fn slot_manifest() {
-        let mut p = Plugin::parse_in("zh", "a", "C:\\p".into(), "name=M\nslot=tray_child\nslot_class=FooMonitor\nslot_title=Foo\nslot_classic=0\nslot_max=9999\nevery=1".into(), &[]);
-        assert!(p.is_slot() && p.err.is_empty() && p.slot_classic == Some(false) && p.slot_max == 1200.0);
+        let mut p = Plugin::parse_in("zh", "a", "C:\\p".into(), "name=M\nslot=tray_child\nslot_class=FooMonitor\nslot_title=Foo\nslot_classic=0\nslot_seek=1\nslot_max=9999\nevery=1".into(), &[]);
+        assert!(p.is_slot() && p.err.is_empty() && p.slot_classic == Some(false) && p.slot_seek && p.slot_max == 1200.0);
         assert!(p.slot_spec().is_none());
         p.on = true;
         p.reset();
