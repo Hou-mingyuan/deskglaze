@@ -1156,10 +1156,20 @@ impl App {
                 let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
-        self.beating || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
+        crate::fade::busy() || self.fades().any(|p| p.fading()) || self.beating || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
     }
 
+    /// 开着的各个面板
+    fn fades(&self) -> impl Iterator<Item = &Popup> { [&self.pop, &self.sub, &self.prefs, &self.toast].into_iter().chain(self.rest.iter().flat_map(|v| [&v.pop, &v.sub])).flatten() }
+    /// 面板的打开、关闭动画按现在的设置来；打开或关闭面板之前调用
+    pub fn pop_fx(&self) {
+        let mut on = windows::core::BOOL(1);
+        if self.cfg.panel_fx { unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); } }
+        crate::fade::set(if self.cfg.panel_fx && on.as_bool() && !sys::saver() { self.cfg.speed } else { 0.0 });
+    }
     pub fn tick(&mut self) {
+        crate::fade::tick();
+        for p in [&mut self.pop, &mut self.sub, &mut self.prefs, &mut self.toast].into_iter().chain(self.rest.iter_mut().flat_map(|v| [&mut v.pop, &mut v.sub])).flatten() { p.fade_step(); }
         if self.island.as_ref().is_some_and(|i| i.moving()) { self.island_tick(); }
         if self.beating { self.beat_tick(); }
         self.on_pop(|a| { a.lift_tick(); a.apps_drag_tick(); });
@@ -1753,6 +1763,7 @@ impl App {
     pub fn open_sub(&mut self, m: Vec<Mi>, x: i32, y: i32) {
         let Some(p) = &self.pop else { return };
         let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
+        self.pop_fx();
         let Ok(s) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return };
         self.sub = Some(Popup::new(Kind::Menu(m), s, at));
         std::mem::swap(&mut self.pop, &mut self.sub);

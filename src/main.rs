@@ -14,6 +14,7 @@ mod config;
 mod desk;
 mod dock;
 mod drop;
+mod fade;
 mod feedback;
 mod fx;
 mod gfx;
@@ -260,6 +261,7 @@ fn shutdown_clean(keep_shots: bool) {
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    fade::stop();
     drop(a);
     lens::set(false, HWND::default());
     fx::stop();

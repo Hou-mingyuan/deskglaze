@@ -181,7 +181,8 @@ pub struct Popup {
     /// 菜单级联展开的二级子菜单及其在父菜单中对应的行矩形
     pub child: Option<Box<Popup>>,
     pub child_at: Option<R>,
-    thumbs: Vec<isize>,
+    thumbs: Vec<crate::fade::Thumb>,
+    pub fade: crate::fade::Fade,
     pub sel: usize,
     /// 以下只有设置窗口使用：插件子页面、正在输入的键、最小化、最大化、拖动起点、最大化前的位置
     pub page: Option<String>,
@@ -202,11 +203,29 @@ pub struct Popup {
     from: isize,
 }
 impl Drop for Popup {
-    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); } for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
+    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); }
+        if !self.min { crate::fade::bury(&mut self.surf, &self.thumbs, std::mem::replace(&mut self.fade, crate::fade::Fade::new())); }
+    }
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+    }
+    /// 打开、关闭动画还没走完（含级联子菜单）
+    pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
+    pub fn fade_step(&mut self) {
+        if let Some(c) = &mut self.child { c.fade_step(); }
+        if !self.fade.moving() { return; }
+        self.fade.step();
+        let (a, dx, dy) = self.fade.pose(self.surf.scale);
+        self.surf.pose(a, dx, dy);
+        for t in &self.thumbs { t.fade(a); }
+        if self.fade.gone() { self.surf.show(false); }
+    }
+    /// 设置窗口最小化：淡出后才真的藏起来
+    pub fn minimize(&mut self) {
+        self.min = true;
+        if crate::fade::on() { self.fade.leave(); } else { self.surf.show(false); }
     }
     /// 检查窗口句柄是否属于当前菜单或其任意深度的级联子菜单
     pub fn has_hwnd(&self, h: isize) -> bool {
@@ -448,6 +467,7 @@ impl App {
 
     pub fn open(&mut self, kind: Kind, at: At) {
         self.pop_from.clear();
+        self.pop_fx();
         if matches!(kind, Kind::Settings) { return self.open_prefs(); }
         if !matches!(kind, Kind::Toast(_)) { self.close_others(); }
         // 从一个面板直接换到另一个时，沿用前一个记下的
@@ -489,6 +509,7 @@ impl App {
         self.untimer(T_TRAY_MENU);
         self.untimer(T_APPS_TIP);
         self.cancel_menu_sub();
+        self.pop_fx();
         let Some(p) = self.pop.take() else { return };
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
@@ -703,6 +724,20 @@ impl App {
         };
         let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
         let was = (p.surf.w, p.surf.h);
+        // 从打开它的地方滑出来；铺满屏幕的只淡入
+        let (ux, uy) = match p.at {
+            _ if full => (0.0, 0.0),
+            _ if spot => (0.0, -1.0),
+            At::Below(_) | At::BelowRight(_) | At::Mid(_) => (0.0, if self.cfg.low() { 1.0 } else { -1.0 }),
+            At::Beside(_, _, right) => (if right { 1.0 } else { -1.0 }, 0.0),
+            At::Corner(1) => (0.0, -1.0),
+            At::Corner(2) => (-1.0, 0.0),
+            At::Corner(_) => (1.0, 0.0),
+            At::Point(..) | At::Side(..) => (0.0, -0.5),
+            At::Above(..) | At::Free(..) | At::Center => (0.0, 1.0),
+        };
+        p.fade.from = (ux * crate::fade::SLIDE, uy * crate::fade::SLIDE);
+        p.surf.fx.set(p.fade.pose(s));
         p.surf.place(self.screen.left + (x * s).round() as i32, self.screen.top + (y * s).round() as i32, (fw * s).round() as i32, (fh * s).round() as i32);
         // 大小变了是一张新的空画布，必须整个画
         let part = self.glide.part.get().filter(|_| matches!(p.kind, Kind::Settings) && was == (p.surf.w, p.surf.h));
@@ -725,7 +760,7 @@ impl App {
         self.g.look.set(255);
         p.hits = hits;
         if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
-        for t in p.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } }
+        p.thumbs.clear();
         for (src, r, iconic) in thumbs {
             unsafe {
                 let Ok(t) = DwmRegisterThumbnail(p.surf.hwnd, tasks::hw(src)) else { continue };
@@ -734,7 +769,7 @@ impl App {
                     let k = (r.w / sz.cx as f32).min(r.h / sz.cy as f32);
                     let (tw, th) = (sz.cx as f32 * k, sz.cy as f32 * k);
                     let (tx, ty) = (r.x + (r.w - tw) / 2.0, r.y + (r.h - th) / 2.0);
-                    if DwmUpdateThumbnailProperties(t, &DWM_THUMBNAIL_PROPERTIES {
+                    let at = DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                         rcDestination: RECT {
                             left: (tx * s).round() as i32,
@@ -742,9 +777,10 @@ impl App {
                             right: ((tx + tw) * s).round() as i32,
                             bottom: ((ty + th) * s).round() as i32,
                         },
-                        opacity: 255, fVisible: true.into(), ..Default::default()
-                    }).is_ok() {
-                        p.thumbs.push(t);
+                        opacity: (p.surf.fx.get().0 * 255.0) as u8, fVisible: true.into(), ..Default::default()
+                    };
+                    if DwmUpdateThumbnailProperties(t, &at).is_ok() {
+                        p.thumbs.push(crate::fade::Thumb::new(t, tasks::hw(src), at));
                         continue;
                     }
                 }
@@ -2160,6 +2196,7 @@ impl App {
             let py = (p.surf.y - self.screen.top) as f32 / s + row.y;
             (pl, pr, py)
         }) else { return false };
+        self.pop_fx();
         let Ok(surf) = Surface::new(&self.g, SURF_CLASS, false, self.scale) else { return false };
         let first_sel = if select_first { items.iter().position(|i| i.kind == 0 && i.on).map_or(0, |i| i + 1) } else { 0 };
         let mut child = Popup::new(Kind::Menu(items), surf, At::Side(pl, pr, py));

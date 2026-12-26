@@ -1237,6 +1237,7 @@ impl App {
     }
 
     fn sec_anim(&self, r: &mut Rows) {
+        r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
@@ -1726,11 +1727,12 @@ impl App {
     pub fn open_prefs(&mut self) {
         // 设置窗口只在主位的屏上
         if self.away() { return self.home(|a| a.open_prefs()); }
+        self.pop_fx();
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
         }
-        if let Some(p) = &mut self.prefs { p.min = false; }
+        if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             p.surf.raise();
@@ -1754,19 +1756,21 @@ impl App {
     /// Dock 上的设置图标：前台时最小化，否则打开
     pub fn prefs_click(&mut self) {
         if self.away() { return self.home(|a| a.prefs_click()); }
+        self.pop_fx();
         let front = unsafe { GetForegroundWindow() };
         match &mut self.prefs {
-            Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => { p.min = true; p.surf.show(false); self.dock.dirty = true; }
+            Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => { p.minimize(); self.dock.dirty = true; }
             _ => self.open_prefs(),
         }
     }
     fn win(&mut self, k: u8) {
         self.commit();
+        self.pop_fx();
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
         match k {
             0 => { self.pop = None; self.sync_dock(); }
-            1 => { p.min = true; p.surf.show(false); self.dock.dirty = true; }
+            1 => { p.minimize(); self.dock.dirty = true; }
             _ => {
                 p.zoom ^= true;
                 if p.zoom { p.back = p.at; p.at = At::Free(at.0, at.1); } else { p.at = p.back; }

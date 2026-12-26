@@ -787,6 +787,53 @@ pub fn run() {
                 say(format!("拖着悬停，最小化状态: 提前离开 {left:?} 不到时间 {early:?} 停够 {one:?} 接着停 {two:?}"));
                 for h in v { let _ = DestroyWindow(h); }
             },
+            // 面板的打开、关闭动画，真实上屏几秒：fade:1,3,4 是 open_by_code 的编号。
+            // 每帧截屏，与「完全显示」「没有面板」两张比较，得出显现了百分之几；再不截屏走一遍，统计每帧耗时
+            "fade" => for k in v.split(',').filter_map(|k| k.parse::<usize>().ok()) {
+                with(|a| a.cfg.panel_fx = true);
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                let shut = || with(|a| { a.close_pop(); a.pop_fx(); a.prefs = None; });
+                let mut at = (0, 0, 1, 1);
+                with(|a| a.open_by_code(k));
+                pump(900);
+                with(|a| if let Some(p) = a.pop.as_ref().or(a.prefs.as_ref()) { at = (p.surf.x, p.surf.y, p.surf.w.min(700), p.surf.h.min(500)); });
+                let full = gfx::Surface::peek_at(at);
+                shut();
+                pump(500);
+                let bare = gfx::Surface::peek_at(at);
+                let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).step_by(7).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>().max(1);
+                let all = diff(&full, &bare);
+                let film = |ms: u128| {
+                    let (t, mut v) = (Instant::now(), vec![]);
+                    while t.elapsed().as_millis() < ms {
+                        with(|a| if a.animating() { a.tick(); });
+                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        let p = gfx::Surface::peek_at(at);
+                        v.push(format!("{}:{}", t.elapsed().as_millis(), diff(&p, &bare) * 100 / all));
+                    }
+                    v.join(" ")
+                };
+                with(|a| a.open_by_code(k));
+                let up = film(450);
+                shut();
+                let down = film(300);
+                say(format!("动画 {k} 打开 毫秒:显现% {up}"));
+                say(format!("动画 {k} 关闭 毫秒:显现% {down}；残影没收干净={}", fade::busy()));
+                let mut cost = vec![];
+                for open in [true, false] {
+                    if open { with(|a| a.open_by_code(k)); } else { shut(); }
+                    for _ in 0..16 {
+                        let t = Instant::now();
+                        with(|a| if a.animating() { a.tick(); });
+                        cost.push(t.elapsed().as_secs_f32() * 1000.0);
+                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                    }
+                }
+                cost.sort_by(f32::total_cmp);
+                say(format!("动画 {k} 每帧 中位 {:.2} ms 最慢 {:.2} ms", cost[cost.len() / 2], cost[cost.len() - 1]));
+                pump(300);
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            },
             // 开始菜单压住时，鼠标在 Dock 上也要收起；关掉后回来
             "duck" => {
                 with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 1; a.dock.mouse = Some((a.dock.center(0), a.dock.top())); a.dock.dirty = true; });
