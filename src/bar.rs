@@ -349,7 +349,9 @@ impl App {
         if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
-            let sw = (a.right - a.left).max(1);
+            // 顶栏在上方时，右上角留给最大化窗口的最小化、关闭按钮：移过去点它们时顶栏不能冒出来挡住
+            let end = if self.cfg.low() { a.right } else { a.right.min(self.screen.right - (150.0 * self.scale) as i32) };
+            let sw = (end - a.left).max(1);
             let sy = if self.cfg.low() { self.screen.bottom - 3 } else { self.screen.top };
             if !self.bar.sensor.shown.get() || (self.bar.sensor.x, self.bar.sensor.y, self.bar.sensor.w, self.bar.sensor.h) != (a.left, sy, sw, 3) {
                 self.bar.sensor.place(a.left, sy, sw, 3);
