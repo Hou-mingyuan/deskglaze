@@ -1248,8 +1248,6 @@ impl App {
             if n != self.bar.hover || unmuted {
                 let changed = n != self.bar.hover;
                 self.bar.hover = n.clone();
-                // 菜单已展开时，滑过相邻标题直接切换
-                let menuish = matches!(n, Some(Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_)));
                 let task = matches!(n, Some(Hit::Task(_) | Hit::Win(_)));
                 let has_win = n.as_ref().and_then(|h| self.bar_item(h)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
                 let muted = self.dock.hover_mute.is_some();
@@ -1261,8 +1259,14 @@ impl App {
                 } else if !dock_armed {
                     self.untimer(T_HOVER);
                 }
-                if changed && menuish && matches!(&self.pop, Some(Popup { kind: Kind::Menu(_), at: At::Below(_), .. })) { self.bar_click(0, x, y); }
-                if changed { self.draw_bar(); }
+                // 菜单阴影覆盖顶栏边缘时会收到离开再移入；只有换到别的标题才切换。
+                if changed {
+                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_))),
+                            Some(Popup { kind: Kind::Menu(_), at: At::Below(anchor), .. })) = (&n, &self.pop) {
+                        if self.bar.rect(hit).x != *anchor { self.bar_click(0, x, y); }
+                    }
+                    self.draw_bar();
+                }
             }
             return;
         }
