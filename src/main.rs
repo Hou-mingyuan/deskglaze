@@ -159,6 +159,7 @@ pub enum Ev {
     Wall,
     Power,
     FullScreen,
+    TaskbarState,
 }
 
 thread_local! {
@@ -242,12 +243,14 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
+            if wp.0 as u32 == ABN_STATECHANGE { emit(Ev::TaskbarState) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
         WM_SETTINGCHANGE => {
             if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
+            if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
         }
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）

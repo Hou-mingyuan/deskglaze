@@ -766,6 +766,7 @@ impl App {
             crate::desk::before_change();
             self.timer(T_DESK, 3000);
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
+            self.timer(T_RESERVE, 1200);
         }
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
@@ -850,6 +851,8 @@ impl App {
             self.top.release();
             self.bot.release();
             self.arrange_one();
+        } else if e[3] == 0 && r.bottom < s.bottom && self.cfg.hide_taskbar {
+            taskbar::free_bottom(s, r);
         }
     }
 
@@ -1326,6 +1329,7 @@ impl App {
                 self.dirty();
             }
             Ev::FullScreen => self.dirty(),
+            Ev::TaskbarState => self.timer(T_RESERVE, 500),
             Ev::Timer(T_BUSY) => self.busy_draw(),
             // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问
             Ev::Timer(T_TIPS) => if self.shows("ime") && !self.all_full() && self.fg != 0 {
@@ -1408,7 +1412,7 @@ impl App {
             }
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
-            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); self.each(|a| a.check_reserve()); }
+            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
             Ev::Timer(T_TRIM) => {
                 // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
                 self.untimer(T_TRIM);

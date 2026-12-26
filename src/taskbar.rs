@@ -104,17 +104,58 @@ pub fn hide() {
     if st & AUTOHIDE == 0 {
         abm(ABM_SETSTATE, main, st | AUTOHIDE);
     }
+    HIDDEN.set(true);
+    hide_windows(main);
+}
+
+fn hide_windows(main: HWND) {
     for b in bars() {
         veil(b);
-        unsafe { let _ = ShowWindowAsync(b, SW_HIDE); }
+        if unsafe { IsWindowVisible(b) }.as_bool() { unsafe { let _ = ShowWindowAsync(b, SW_HIDE); } }
     }
-    HIDDEN.set(true);
     watch(main);
 }
 
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().iter().any(|b| unsafe { IsWindowVisible(*b) }.as_bool()) {
-        hide();
+    if !HIDDEN.get() { return; }
+    if let Some(main) = explorer_tray() { hide_windows(main); }
+}
+
+// 部分双屏系统会撤销 ABM_SETSTATE。只释放与隐藏任务栏完全吻合的一条，不覆盖其他 AppBar。
+const WORK: PCWSTR = w!("DeskGlaze.WorkArea");
+fn bottom_strip(screen: RECT, work: RECT, bar: RECT) -> bool {
+    work.bottom < screen.bottom && bar == RECT { top: work.bottom, ..screen }
+}
+
+fn set_work(mut work: RECT) -> bool {
+    // 不写用户配置，不广播给 Explorer，否则它会立即把占位改回去。
+    unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default()) }.is_ok()
+}
+
+pub(crate) fn free_bottom(screen: RECT, work: RECT) {
+    if !HIDDEN.get() { return; }
+    for b in bars() {
+        let mut rect = RECT::default();
+        unsafe {
+            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut rect).is_err() || !bottom_strip(screen, work, rect) { continue; }
+            // 标记留在 Explorer 窗口上，守护进程也能还原。
+            if SetPropW(b, WORK, Some(HANDLE(1 as _))).is_ok() && !set_work(RECT { bottom: screen.bottom, ..work }) {
+                let _ = RemovePropW(b, WORK);
+            }
+        }
+        break;
+    }
+}
+
+fn restore_work(b: HWND) {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        if RemovePropW(b, WORK).is_err() { return; }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut rect = RECT::default();
+        if GetWindowRect(b, &mut rect).is_err() || !GetMonitorInfoW(MonitorFromWindow(b, MONITOR_DEFAULTTONULL), &mut info).as_bool() { return; }
+        let original = RECT { bottom: rect.top, ..info.rcWork };
+        if info.rcWork.bottom == info.rcMonitor.bottom && bottom_strip(info.rcMonitor, original, rect) { set_work(original); }
     }
 }
 
@@ -128,7 +169,7 @@ pub fn restore(force: bool) {
     if h != 0 {
         unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
     }
-    for b in bars() { unveil(b); }
+    for b in bars() { restore_work(b); unveil(b); }
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
@@ -281,6 +322,17 @@ impl AppBar {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn only_hidden_taskbar_strip() {
+        for screen in [RECT { left: -1920, top: 0, right: 0, bottom: 1080 }, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }] {
+            let work = RECT { top: 30, bottom: screen.bottom - 48, ..screen };
+            let bar = RECT { top: work.bottom, ..screen };
+            assert!(bottom_strip(screen, work, bar));
+            assert!(!bottom_strip(screen, RECT { bottom: work.bottom - 20, ..work }, bar));
+            assert!(!bottom_strip(screen, screen, bar));
+            assert!(!bottom_strip(screen, work, RECT { left: bar.left + 1, ..bar }));
+        }
+    }
     #[test]
     fn revives_once() {
         assert!(!stuck(2, 5) && stuck(3, 0) && stuck(0, 6));
