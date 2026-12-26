@@ -813,7 +813,10 @@ impl App {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { px(self.dock.reserve(c)) } else { 0 };
-        [side(1), if c.bar_autohide { 0 } else { px(c.bar_top()) }, side(2), px(self.floor(true))]
+        let hidden_bar = c.bar_on() && c.bar_autohide;
+        let top = if hidden_bar && !c.low() { 2 } else { px(c.bar_top()) };
+        let bottom = px(self.floor(true)).max(if hidden_bar && c.low() { 2 } else { 0 });
+        [side(1), top, side(2), bottom]
     }
     /// 占位、定位、重绘全部
     pub fn arrange(&mut self) {
@@ -831,7 +834,7 @@ impl App {
         let dock = self.cfg.dock_on() && !self.cfg.autohide;
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
         let both = self.cfg.low() && dock && self.cfg.dock_pos == 0;
-        if self.cfg.bar_on() && !both && !self.cfg.bar_autohide { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
+        if self.cfg.bar_on() && !both { self.top.side(if self.cfg.low() { ABE_BOTTOM } else { ABE_TOP }); self.top.reserve(self.screen, if self.cfg.low() { b } else { t }); } else { self.top.release(); }
         if dock {
             let (e, n) = match self.cfg.dock_pos { 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
             self.bot.side(e);
