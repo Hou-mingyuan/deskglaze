@@ -76,6 +76,8 @@ enum Hurry { No, /** 加快收尾 */ Soon, /** 立即结束 */ Now }
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 /// 透明期间打在窗口上的标记
 const MARK: PCWSTR = w!("DeskGlaze.Fade");
+/// 仅由临时预备路径关闭系统过渡时打的标记，方便退出或看门狗兜底恢复
+const QUIET: PCWSTR = w!("DeskGlaze.Quiet");
 
 /// 交给动画线程；线程不可用时返回原命令，由调用者直接执行
 pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
@@ -102,6 +104,7 @@ pub fn rescue() {
     unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
         if !GetPropW(h, MARK).0.is_null() { fade(h, false); }
         if calmed(h) { calm(h, false); }
+        else if !GetPropW(h, QUIET).0.is_null() { quiet(h, false); }
         true.into()
     }
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
@@ -247,9 +250,16 @@ fn veil_note(h: HWND) -> String {
 /// 关掉 / 恢复系统给这个窗口的过渡动画，免得两种动画重叠
 fn quiet(h: HWND, on: bool) -> bool {
     // 预先关掉的一直关着，由 calm() 统一恢复
-    if !on && calmed(h) { return true; }
+    if !on {
+        unsafe { let _ = RemovePropW(h, QUIET); }
+        if calmed(h) { return true; }
+    }
     let v = BOOL::from(on);
-    unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) }.is_ok()
+    let ok = unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) }.is_ok();
+    if on && ok && !calmed(h) {
+        unsafe { let _ = SetPropW(h, QUIET, Some(HANDLE(1 as _))); }
+    }
+    ok
 }
 /// 离开作用域时必定恢复
 struct Quiet(HWND);
@@ -455,15 +465,25 @@ fn shield_down(id: isize, sync: bool) {
     }
 }
 fn shield_tick() -> bool {
-    let expired = {
-        let st = SHIELD.lock().unwrap();
+    let hide = {
+        let mut st = SHIELD.lock().unwrap();
         match st.until {
-            Some(u) if Instant::now() >= u => true,
+            Some(u) if Instant::now() >= u => {
+                st.gen = st.gen.wrapping_add(1);
+                if let Some((_, hbmp, _)) = st.pending.take() {
+                    unsafe { let _ = DeleteObject(HGDIOBJ(hbmp as _)); }
+                }
+                st.target = 0;
+                st.until = None;
+                st.visible.then_some((st.hwnd, st.shown_gen))
+            }
             Some(_) => return true,
             None => return false,
         }
     };
-    if expired { shield_down(0, false); }
+    if let Some((sh, shown_gen)) = hide {
+        send_shield(sh, WM_SHIELD_HIDE, false, 100, shown_gen as usize, 1);
+    }
     false
 }
 struct ShieldGuard(isize, bool);
@@ -776,8 +796,10 @@ pub fn eye(ui: HWND) {
                 for (id, _, _, faded) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
-                let old: Vec<(isize, Instant, bool)> = v.iter().filter(|x| x.1.elapsed() > HOLD).copied().collect();
-                v.retain(|x| x.1.elapsed() <= HOLD);
+                let now = Instant::now();
+                let (old, rest): (Vec<(isize, Instant, bool)>, Vec<(isize, Instant, bool)>) =
+                    v.drain(..).partition(|x| now.saturating_duration_since(x.1) > HOLD);
+                *v = rest;
                 let mut keep = Vec::new();
                 drop(v);
                 for (h, t, faded) in old {
