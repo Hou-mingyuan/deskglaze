@@ -132,14 +132,36 @@ fn set_work(mut work: RECT) -> bool {
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default()) }.is_ok()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct WorkArea { screen: RECT, work: RECT, bar: RECT }
+
+fn work_area(b: HWND) -> Option<WorkArea> {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut bar = RECT::default();
+    unsafe {
+        GetWindowRect(b, &mut bar).ok()?;
+        if !GetMonitorInfoW(MonitorFromWindow(b, MONITOR_DEFAULTTONULL), &mut info).as_bool() { return None; }
+    }
+    Some(WorkArea { screen: info.rcMonitor, work: info.rcWork, bar })
+}
+
+// SPI_SETWORKAREA 写入整个矩形。写前重读，其他 AppBar 已改变任一边就留待下次核对。
+fn change_bottom(expected: WorkArea, current: Option<WorkArea>, bottom: i32, write: impl FnOnce(RECT) -> bool) -> bool {
+    current == Some(expected) && write(RECT { bottom, ..expected.work })
+}
+
 pub(crate) fn free_bottom(screen: RECT, work: RECT) {
     if !HIDDEN.get() { return; }
     for b in bars() {
-        let mut rect = RECT::default();
+        let mut bar = RECT::default();
         unsafe {
-            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut rect).is_err() || !bottom_strip(screen, work, rect) { continue; }
-            // 标记留在 Explorer 窗口上，守护进程也能还原。
-            if SetPropW(b, WORK, Some(HANDLE(1 as _))).is_ok() && !set_work(RECT { bottom: screen.bottom, ..work }) {
+            if IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut bar).is_err() || !bottom_strip(screen, work, bar) { continue; }
+            // 本次未写入时，只撤销本次新建的标记，不能丢掉之前的恢复责任。
+            let marked = !GetPropW(b, WORK).0.is_null();
+            if !marked && SetPropW(b, WORK, Some(HANDLE(1 as _))).is_err() { return; }
+            let expected = WorkArea { screen, work, bar };
+            if (IsWindowVisible(b).as_bool() || !change_bottom(expected, work_area(b), screen.bottom, set_work)) && !marked {
                 let _ = RemovePropW(b, WORK);
             }
         }
@@ -147,16 +169,15 @@ pub(crate) fn free_bottom(screen: RECT, work: RECT) {
     }
 }
 
-fn restore_work(b: HWND) {
-    use windows::Win32::Graphics::Gdi::*;
-    unsafe {
-        if RemovePropW(b, WORK).is_err() { return; }
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let mut rect = RECT::default();
-        if GetWindowRect(b, &mut rect).is_err() || !GetMonitorInfoW(MonitorFromWindow(b, MONITOR_DEFAULTTONULL), &mut info).as_bool() { return; }
-        let original = RECT { bottom: rect.top, ..info.rcWork };
-        if info.rcWork.bottom == info.rcMonitor.bottom && bottom_strip(info.rcMonitor, original, rect) { set_work(original); }
-    }
+fn restore_work(b: HWND, mut read: impl FnMut(HWND) -> Option<WorkArea>, write: impl FnOnce(RECT) -> bool) -> bool {
+    if unsafe { GetPropW(b, WORK) }.0.is_null() { return true; }
+    let Some(area) = read(b) else { return false };
+    let WorkArea { screen, work, bar } = area;
+    let original = RECT { bottom: bar.top, ..work };
+    if work.bottom == screen.bottom && bottom_strip(screen, original, bar)
+        && !change_bottom(area, read(b), bar.top, write) { return false; }
+    // 已写回或 Explorer 已重新布局，不再需要恢复这条边。
+    unsafe { RemovePropW(b, WORK) }.is_ok()
 }
 
 /// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作，且只显示出来：
@@ -169,7 +190,11 @@ pub fn restore(force: bool) {
     if h != 0 {
         unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(h as _)); }
     }
-    for b in bars() { restore_work(b); unveil(b); }
+    let mut restored = true;
+    for b in bars() {
+        restored &= restore_work(b, work_area, set_work);
+        unveil(b);
+    }
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
@@ -182,7 +207,8 @@ pub fn restore(force: bool) {
             let _ = ShowWindowAsync(b, SW_SHOWNA);
         }
     }
-    let _ = std::fs::remove_file(state_file());
+    // 任一屏失败都保留状态文件，让守护进程重试；不影响其他屏和任务栏本身的恢复。
+    if restored { let _ = std::fs::remove_file(state_file()); }
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
@@ -332,6 +358,39 @@ mod tests {
             assert!(!bottom_strip(screen, screen, bar));
             assert!(!bottom_strip(screen, work, RECT { left: bar.left + 1, ..bar }));
         }
+    }
+    #[test]
+    fn work_area_changes_cancel_write() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let work = RECT { top: 30, bottom: 1032, ..screen };
+        let area = WorkArea { screen, work, bar: RECT { top: work.bottom, ..screen } };
+        let changed = WorkArea { work: RECT { left: -1900, ..work }, ..area };
+        for current in [None, Some(changed)] {
+            assert!(!change_bottom(area, current, screen.bottom, |_| panic!("不能覆盖新占位")));
+        }
+        assert!(change_bottom(changed, Some(changed), screen.bottom, |r| r == RECT { left: -1900, top: 30, ..screen }));
+    }
+    #[test]
+    fn restore_retries_until_work_is_restored() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { top: 1392, ..screen } };
+        let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        let marked = || !unsafe { GetPropW(h, WORK) }.0.is_null();
+        assert!(!restore_work(h, |_| None, |_| panic!()));
+        assert!(marked());
+        let mut reads = [Some(area), None].into_iter();
+        assert!(!restore_work(h, |_| reads.next().unwrap(), |_| panic!()));
+        assert!(marked());
+        assert!(!restore_work(h, |_| Some(area), |_| false));
+        assert!(marked());
+        assert!(restore_work(h, |_| Some(area), |r| r == RECT { bottom: 1392, ..area.work }));
+        assert!(!marked());
+        unsafe { SetPropW(h, WORK, Some(HANDLE(1 as _))).unwrap(); }
+        let reserved = WorkArea { work: RECT { bottom: 1380, ..area.work }, ..area };
+        assert!(restore_work(h, |_| Some(reserved), |_| panic!()));
+        assert!(!marked());
+        unsafe { DestroyWindow(h).unwrap(); }
     }
     #[test]
     fn revives_once() {
