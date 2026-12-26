@@ -219,6 +219,10 @@ impl Opts {
     /// 屏幕顶边 / 底边被顶栏占用的高度
     pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
     pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
+    /// 最大化时才收起的顶栏，平时给桌面图标留位。临时唤出不挤压最大化窗口。
+    pub fn top_reserve(&self, blocked: bool) -> f32 {
+        if !self.bar_autohide || (self.bar_hide_when == 1 && !blocked) { self.bar_top() } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -942,6 +946,35 @@ mod tests {
         assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
         assert_eq!(fmt_time("M月d日 tth:mm", &t), "12月5日 上午12:07");
         assert_eq!(fmt_time("ddd {lunar}  HH:mm", &t), "周六 十月廿七  00:07");
+    }
+
+    #[test]
+    fn top_reserve_follows_maximized_windows() {
+        // 旧配置没有隐藏时机，默认在窗口最大化时收起。顶栏透明也要避开图标。
+        let mut c = Config::parse("bar_autohide=1\nbar_alpha=0\nbar_h=30");
+        assert_eq!(c.top_reserve(false), 30.0);
+        assert_eq!(c.top_reserve(true), 0.0);
+        c.bar_gap = 2.0;
+        assert_eq!(c.top_reserve(false), 34.0);
+        c.no_bar = true;
+        assert_eq!(c.top_reserve(false), 0.0);
+        c.no_bar = false;
+        c.bar_pos = 1;
+        assert_eq!(c.top_reserve(false), 0.0);
+    }
+
+    #[test]
+    fn other_top_bar_modes_keep_their_reservation() {
+        let mut c = Config::default();
+        for blocked in [false, true] {
+            c.bar_autohide = false;
+            assert_eq!(c.top_reserve(blocked), c.bar_total());
+            c.bar_autohide = true;
+            for mode in [0, 2] {
+                c.bar_hide_when = mode;
+                assert_eq!(c.top_reserve(blocked), 0.0);
+            }
+        }
     }
 
     #[test]
