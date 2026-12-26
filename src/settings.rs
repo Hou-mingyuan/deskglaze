@@ -1175,15 +1175,16 @@ impl App {
         self.cfg.place_at(m, z, n);
         if old != self.cfg.zones { self.draw_bars(); }
     }
+    fn mod_apply(&mut self) {
+        let c = self.cfg.clone();
+        self.apply(&c);
+        // 时间、插件刚放上顶栏时要重新安排刷新
+        self.timer(T_CLOCK, 10);
+    }
     /// 松手。没拖动过就是点了一下：出菜单选位置
     pub fn mod_drop(&mut self, m: u8, x: i32, y: i32) {
         let Some(p) = &self.pop else { return };
-        if p.base.w > 0.0 {
-            let c = self.cfg.clone();
-            self.apply(&c);
-            // 时间、插件刚放上顶栏时要重新安排刷新
-            return self.timer(T_CLOCK, 10);
-        }
+        if p.base.w > 0.0 { return self.mod_apply(); }
         let at = At::Point((p.surf.x + x - self.screen.left) as f32 / self.scale, (p.surf.y + y - self.screen.top) as f32 / self.scale);
         let z = self.cfg.zone_of(m);
         let v = ZONES.iter().enumerate().map(|(k, t)| mi(tr(t), Act::Place(m, k)).check(k == z)).collect();
@@ -1895,6 +1896,44 @@ impl App {
         }
         self.sync_dock();
     }
+    /// 切页或失焦时结束输入和拖动，普通按压也不能留到下一页。
+    pub fn finish_prefs(&mut self) {
+        self.commit();
+        let Some(p) = self.prefs_mut() else { return };
+        p.prefs_pressed = false;
+        let Some((_, a)) = p.drag.take() else { return };
+        let moved = std::mem::take(&mut p.base).w > 0.0;
+        p.carry = None;
+        unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
+        match a {
+            Act::ModGrip(_) if moved => self.mod_apply(),
+            Act::Slide(_) | Act::PlugSlide(_) | Act::PlugGrip(_) => { let c = self.cfg.clone(); self.apply(&c); }
+            Act::WinSize(_) => self.cfg.save(),
+            _ => {}
+        }
+    }
+    fn load_prefs_plugins(&mut self) {
+        // load 会覆盖插件的设置快照，先让运行中的插件收到 set。
+        self.finish_prefs();
+        self.plugins.load(&self.cfg, false);
+    }
+    /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
+    pub fn open_plugin_settings(&mut self, id: &str) {
+        if self.away() { return self.home(|a| a.open_plugin_settings(id)); }
+        if id.is_empty() { return self.open_prefs(); }
+        // 所有插件均禁用启动时清单尚未加载，刷新后再查。
+        self.load_prefs_plugins();
+        let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else { return self.open_prefs() };
+        self.glide.wheel.set(None);
+        self.open_prefs();
+        if nic { sys::nics_async(self.ctl); }
+        if let Some(p) = self.prefs_mut() {
+            (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
+            p.query.clear();
+            p.unfind();
+        }
+        self.draw_prefs();
+    }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
         let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
         s.normal();
@@ -2007,7 +2046,7 @@ impl App {
             Act::Win(k) => return self.win(k),
             Act::Tab(i) => {
                 let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
-                if i == PLUG { crate::store::warm(); self.plugins.load(&old, false); }
+                if i == PLUG { crate::store::warm(); self.load_prefs_plugins(); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (i, sec, 0.0, None); p.unfind(); }
                 return self.draw_pop();
             }
@@ -2016,7 +2055,7 @@ impl App {
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
                 if id == crate::store::PAGE { crate::store::scan(); self.store_list(false); } else { crate::store::warm(); }
-                self.plugins.load(&old, false);
+                self.load_prefs_plugins();
                 if self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); p.unfind(); }
                 return self.draw_pop();

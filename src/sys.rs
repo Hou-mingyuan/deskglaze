@@ -321,13 +321,34 @@ pub fn watch_net(ui: HWND) {
 pub struct Nic { pub name: String, pub desc: String, pub up: bool }
 /// 最近一次后台列出的网卡，连着的在前
 pub static NICS: std::sync::Mutex<Vec<Nic>> = std::sync::Mutex::new(vec![]);
-/// 在后台列出网卡（可能要等驱动），列好后通知界面
+/// 在后台列出网卡（可能要等驱动），查询期间的请求合并到同一线程再查一次。
 pub fn nics_async(ui: HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Release}};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    // 先登记请求，再看有没有线程能接手。
+    PENDING.store(true, Release);
+    if BUSY.swap(true, AcqRel) { return; }
+    // 把守卫交给闭包，创建线程失败或查询时 panic 都会复位。
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { PENDING.store(false, Release); BUSY.store(false, Release); }
+    }
+    let reset = Reset;
     let ui = ui.0 as isize;
     let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-        let v = nics();
-        *NICS.lock().unwrap() = v;
-        unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NICS), LPARAM(0)); }
+        loop {
+            while PENDING.swap(false, AcqRel) {
+                let v = nics();
+                *NICS.lock().unwrap() = v;
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NICS), LPARAM(0)); }
+            }
+            // 检查完到交还 BUSY 之间也可能来了请求。没人接手就自己接着查。
+            BUSY.swap(false, AcqRel);
+            if !PENDING.load(Acquire) || BUSY.swap(true, AcqRel) { break; }
+        }
+        // 已交还 BUSY，不能再清掉下一次查询的状态。
+        std::mem::forget(reset);
     });
 }
 fn nics() -> Vec<Nic> {

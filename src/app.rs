@@ -292,6 +292,7 @@ pub struct App {
     pub cfg: Config,
     pub ctl: HWND,
     pub scale: f32,
+    pub hz: u32,
     pub screen: RECT,
     /// 当前这块屏的标识和句柄；其余的屏在 rest，at 是临时换进来的那块（见 view.rs）
     pub id: String,
@@ -496,7 +497,7 @@ impl App {
         let mut g = Gfx::new()?;
         look(&mut g, &cfg, ctl);
         let all = view::displays();
-        let view::Info { id, mon, rect: screen, scale, .. } = all[view::pick_home(&all, &cfg.home)].clone();
+        let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
@@ -504,7 +505,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
-            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
+            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         a.wall();
@@ -607,6 +608,7 @@ impl App {
         match target {
             ":apps" => self.open_by_code(3),
             ":settings" => self.open_by_code(4),
+            t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
             ":autohide" => self.flip("autohide"),
@@ -1498,7 +1500,7 @@ impl App {
                 if self.is_pop(h) { self.pop_key(k) }
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
-            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.commit(),
+            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.finish_prefs(),
             Ev::Blur(h) => if self.is_pop(h) {
                 if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
@@ -1574,7 +1576,7 @@ impl App {
                 self.dock.sensor = d.sensor;
             }
         }
-        (self.screen, self.id, self.mon) = (s, i.id, i.mon);
+        (self.screen, self.id, self.mon, self.hz) = (s, i.id, i.mon, i.hz);
         // 旧屏的占位和窗口一起释放，再按现在接着的屏重建
         if stale || lens { self.rebuild_rest(&all); }
         self.mask();

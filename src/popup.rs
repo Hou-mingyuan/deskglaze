@@ -153,6 +153,11 @@ pub fn valid_thumb_size(cx: i32, cy: i32, iconic: bool) -> bool {
     cx > 0 && cy > 0 && (!iconic || cx > 200 || cy > 48)
 }
 
+/// 设置窗口只认在当前页按下的左键，切页或失焦后松手不算点击。
+fn accept_up(kind: &Kind, b: u8, pressed: &mut bool) -> bool {
+    !matches!(kind, Kind::Settings) || b != 0 || std::mem::take(pressed)
+}
+
 pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
@@ -164,6 +169,7 @@ pub struct Popup {
     pub max: f32,
     pub query: String,
     pub month: i32,
+    pub prefs_pressed: bool,
     pub drag: Option<(R, Act)>,
     /// 插件的滑块：现在拖到哪；上次告诉插件的时间和值
     pub slid: Option<f32>, pub sent: Option<(std::time::Instant, String)>,
@@ -217,7 +223,7 @@ impl Drop for Popup {
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     /// 打开、关闭动画还没走完（含级联子菜单）
     pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
@@ -1386,6 +1392,7 @@ impl App {
         if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
             p.mouse = p.surf.to_logical(x, y);
             if b == 0 { p.apps_drag_cancel = false; }
+            if b == 0 && matches!(p.kind, Kind::Settings) { p.prefs_pressed = true; }
             if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
             if matches!(p.kind, Kind::Apps) {
                 clear_tip = true;
@@ -1468,6 +1475,7 @@ impl App {
         if self.is_isle(h) { return self.island_up(b, x, y); }
         let toast = self.is_toast(h);
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
+        if !accept_up(&p.kind, b, &mut p.prefs_pressed) { return; }
         p.mouse = p.surf.to_logical(x, y);
         (p.glance, p.glancing) = (None, 0);
         if let Some(q) = p.pull.take() {
@@ -2590,6 +2598,16 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn prefs_up_needs_a_matching_press() {
+        let mut pressed = false; // 切页或失焦已取消按压
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed));
+        pressed = true;
+        assert!(accept_up(&Kind::Settings, 1, &mut pressed));
+        assert!(accept_up(&Kind::Settings, 0, &mut pressed));
+        assert!(!accept_up(&Kind::Settings, 0, &mut pressed));
+        assert!(accept_up(&Kind::Apps, 0, &mut pressed));
+    }
     #[test]
     fn calendar() {
         assert_eq!(weekday(2026, 12, 23), 3);
