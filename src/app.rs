@@ -1178,6 +1178,8 @@ impl App {
                 a.bar.surf.show(false);
                 a.bar.sensor.show(false);
                 if !a.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+                a.dock.mouse = None;
+                a.dock.sensor.show(false);
             }
             a.dock.surf.show(!full && a.cfg.dock_on());
             if !full { a.bar.dirty = true; a.draw_bar(); a.dock.dirty = true; }
@@ -1599,7 +1601,10 @@ impl App {
         } else if self.bar.mouse && over_bar && self.cfg.bar_autohide && self.bar.hover.is_none() {
             self.timer(T_LEAVE, 220);
         }
-        if self.dock.mouse.is_some() && self.dock.drag.is_none() && !over_dock { self.dock_left(); }
+        if self.dock.mouse.is_some() && self.dock.drag.is_none() {
+            // 底板和屏幕边缘之间的空隙是透明的，鼠标从那里离开时没有消息，要自己接着看
+            if !over_dock { self.dock_left(); } else if self.cfg.autohide { self.timer(T_LEAVE, 220); }
+        }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
         let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
         if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }

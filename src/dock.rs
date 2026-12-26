@@ -463,6 +463,11 @@ fn keep_order(was: &[String], now: &[&str]) -> Vec<String> {
     v.into_iter().map(String::from).collect()
 }
 
+/// 感应条的 (左, 上, 宽, 高)：d 是 Dock 露出时占的区域。两端各让 1 像素，取整后也不会伸到底板外面
+fn sensor_at(d: RECT, pos: u8) -> (i32, i32, i32, i32) {
+    let (w, h) = ((d.right - d.left - 2).max(1), (d.bottom - d.top - 2).max(1));
+    match pos { 0 => (d.left + 1, d.bottom - 3, w, 3), 1 => (d.left, d.top + 1, 3, h), _ => (d.right - 3, d.top + 1, 3, h) }
+}
 /// 等着收起时多久看一次鼠标
 const STAY_MS: u32 = 60;
 /// 等着收起的 Dock 接下来等到什么时候，None 是不用再等。back：鼠标回到图标上了，由它自己撑着；over：还在 Dock 的范围里，重新计时
@@ -608,11 +613,6 @@ impl App {
         let at = |t: i32| match c.dock_pos { 0 => (q.left + a, low - t, pw, t), 1 => (q.left, q.top + a, t, pw), _ => (q.right - t, q.top + a, t, pw) };
         let (x, y, w, h) = at(ph);
         self.dock.surf.place(x, y, w, h);
-        if c.autohide {
-            let (x, y, w, h) = at(3);
-            self.dock.sensor.place(x, y, w, h);
-            self.dock.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
-        } else if self.dock.sensor.shown.get() { self.dock.sensor.show(false); }
         self.dock.dirty = true;
     }
 
@@ -626,6 +626,20 @@ impl App {
             p => { let (l, r) = if p == 1 { (q.left, q.left + t) } else { (q.right - t, q.right) }; RECT { left: l, right: r, top: d.surf.y + a, bottom: d.surf.y + a + n } }
         }
     }
+    /// 屏幕边缘 3 像素的感应条，只在 Dock 收起或正在收起时留着：露出来以后还留着，会和 Dock 抢鼠标，来回弹出、收起。
+    /// 和底板一样长：更长的话，停在底板两端外面会叫出 Dock，却又不算在 Dock 上
+    fn sync_dock_sensor(&mut self) {
+        let c = &self.cfg.o;
+        if self.full || !c.dock_on() || !c.autohide || self.dock.hide_to(c) < 1.0 || self.dock.plate.w <= 0.0 {
+            if self.dock.sensor.shown.get() { self.dock.sensor.show(false); }
+            return;
+        }
+        let q = sensor_at(self.dock_area(), c.dock_pos);
+        let s = &mut self.dock.sensor;
+        if s.shown.get() && (s.x, s.y, s.w, s.h) == q { return; }
+        s.place(q.0, q.1, q.2, q.3);
+        s.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
+    }
     /// Dock 所在边的可用范围：(起点, 长度)
     fn dock_span(&self) -> (f32, f32) {
         let (w, h) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -638,7 +652,7 @@ impl App {
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
         self.dock.spots.clear();
-        if self.full { return; }
+        if self.full { return self.sync_dock_sensor(); }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
             return;
@@ -868,6 +882,7 @@ impl App {
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
+        self.sync_dock_sensor();
     }
     /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管
     pub fn dock_badges(&mut self) {
@@ -1628,6 +1643,13 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn sensor_within_the_plate() {
+        let d = RECT { left: 700, top: 1360, right: 1200, bottom: 1440 };
+        assert_eq!(sensor_at(d, 0), (701, 1437, 498, 3));
+        let d = RECT { left: 0, top: 300, right: 80, bottom: 900 };
+        assert_eq!((sensor_at(d, 1), sensor_at(d, 2)), ((0, 301, 3, 598), (77, 301, 3, 598)));
     }
     #[test]
     fn stays_a_while_after_mouse_leaves() {

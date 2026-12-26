@@ -932,6 +932,20 @@ pub fn run() {
                 emit(Ev::Leave(h)); pump(1200); look("离开 1.2 秒");
                 say(format!("Dock 等待收起: {}", s.join("；")));
             }
+            // 自动隐藏的 Dock 收起、唤出、又收起时，边缘感应条在不在、有没有伸到底板外面
+            "edge" => {
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 0; a.dock.mouse = None; a.dock.dirty = true; });
+                pump(1200);
+                let look = |n: &str| with(|a| {
+                    let (q, d) = (&a.dock.sensor, a.dock_area());
+                    say(format!("{n}: Dock 收起={:.2} 感应条 显示={} {:?} 底板 {:?}", a.dock.hide, q.shown.get(), (q.x, q.y, q.w, q.h), (d.left, d.top, d.right, d.bottom)));
+                });
+                look("收起");
+                let mut h = 0;
+                with(|a| h = a.dock.sensor.hwnd.0 as isize);
+                emit(Ev::Move(h, 60, 1)); pump(300); look("碰到边缘");
+                pump(2000); look("鼠标不在 Dock 上，过了 2 秒");
+            }
             // 顶栏在窗口最大化时加深：前台是桌面，后面没有窗口、有普通窗口、有铺满的窗口
             "desktop" => unsafe {
                 let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
