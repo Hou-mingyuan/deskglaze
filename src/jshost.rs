@@ -10,8 +10,13 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
 
 const MEMORY: usize = 32 << 20;
 const STACK: usize = 256 << 10;
@@ -271,7 +276,7 @@ impl Plug {
         for id in ids { if self.strikes >= STRIKES { break; } self.turn(|c, p| p.fire.clone().restore(c)?.call((id,))); }
     }
     /// 开始排队的联网和命令
-    fn pump(&self, tx: &Sender<Msg>) {
+    fn pump(&self, tx: &Door) {
         let mut s = self.s.borrow_mut();
         while s.busy < JOBS {
             let Some(j) = s.jobs.pop_front() else { break };
@@ -347,7 +352,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     o.set("timer", Function::new(c.clone(), move |c: Ctx<'js>, id: u32, ms: f64, again: bool| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if q.timers.len() >= TIMERS { return Err(oops(&c, &tr("定时器太多", "Too many timers"))); }
-        let d = Duration::from_millis(ms.max(if again { 100.0 } else { 16.0 }).min(86_400_000.0 * 24.0) as u64);
+        let d = Duration::from_millis(ms.max(if again { 100.0 } else { 4.0 }).min(86_400_000.0 * 24.0) as u64);
         q.timers.push(Timer { id, at: Instant::now() + d, every: again.then_some(d) });
         Ok(())
     })?)?;
@@ -454,12 +459,33 @@ return {
 // ---------- 循环 ----------
 
 enum Msg { Line(String), Done(String, u32, u32, Answer), End }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Sender<Msg>, out: Vec<String>, gen: u32 }
+/// 带唤醒事件的发送端：短定时等待高精度定时器时，新消息仍能立刻叫醒
+#[derive(Clone)]
+struct Door { tx: Sender<Msg>, ev: isize }
+impl Door {
+    fn send(&self, m: Msg) -> Result<(), std::sync::mpsc::SendError<Msg>> {
+        self.tx.send(m)?;
+        if self.ev != 0 { unsafe { let _ = SetEvent(HANDLE(self.ev as _)); } }
+        Ok(())
+    }
+}
+struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, ev: isize, hr: isize, out: Vec<String>, gen: u32 }
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            if self.ev != 0 { let _ = CloseHandle(HANDLE(self.ev as _)); }
+            if self.hr != 0 { let _ = CloseHandle(HANDLE(self.hr as _)); }
+        }
+    }
+}
 
 impl Host {
     fn new() -> Option<(Host, Receiver<Msg>)> {
         let (tx, rx) = channel();
-        Some((Host { list: vec![], sort: Context::full(&Runtime::new().ok()?).ok()?, tx, out: vec![], gen: 0 }, rx))
+        let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
+        // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
+        let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
+        Some((Host { list: vec![], sort: Context::full(&Runtime::new().ok()?).ok()?, tx: Door { tx, ev }, ev, hr, out: vec![], gen: 0 }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) { self.list.retain(|p| p.s.borrow().id != id); }
@@ -512,13 +538,40 @@ impl Host {
         self.list.retain(|p| p.strikes < STRIKES);
     }
     fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).min() }
+    fn drain(&mut self, rx: &Receiver<Msg>, first: Msg) -> bool {
+        if !self.take(first) { return false; }
+        for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } }
+        true
+    }
     /// 等一件事并处理，连着来的一起处理；false 是该退出了
     fn step(&mut self, rx: &Receiver<Msg>, most: Duration) -> bool {
+        match rx.try_recv() {
+            Ok(m) => { if !self.drain(rx, m) { return false; } self.settle(); return true; }
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
+        }
         let wait = self.due().map_or(most, |t| t.saturating_duration_since(Instant::now()).min(most));
-        match rx.recv_timeout(wait) {
-            Ok(m) => { if !self.take(m) { return false; } for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } } }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(_) => return false,
+        if !wait.is_zero() {
+            if self.ev != 0 && self.hr != 0 && wait < Duration::from_millis(40) {
+                let due = -((wait.as_nanos() / 100).max(1) as i64);
+                unsafe {
+                    if SetWaitableTimer(HANDLE(self.hr as _), &due, 0, None, None, false).is_ok() {
+                        let hs = [HANDLE(self.ev as _), HANDLE(self.hr as _)];
+                        let _ = WaitForMultipleObjects(&hs, false, 60);
+                    }
+                }
+            } else {
+                match rx.recv_timeout(wait) {
+                    Ok(m) => { if !self.drain(rx, m) { return false; } self.settle(); return true; }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        match rx.try_recv() {
+            Ok(m) => if !self.drain(rx, m) { return false; },
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
         }
         self.settle();
         true
@@ -733,6 +786,15 @@ mod tests {
         for n in 1..=3 { let o = t.wait(); assert!(o.contains(&format!("\"sub\":\"{n}\"")), "{o}"); }
         assert!(s.elapsed() >= Duration::from_millis(290) && t.h.due().is_none());
         assert!(t.load("b", "for (let i = 0; i < 999; i++) setTimeout(() => {}, 1e6)", "").contains("\"error\""));
+    }
+    #[test]
+    fn high_refresh_timer() {
+        let mut t = T::new("hr_timer");
+        t.load("a", "let n = 0; function go() { if (++n >= 12) return desk.sub('ok'); setTimeout(go, 5); } setTimeout(go, 5);", "");
+        let s = Instant::now();
+        assert!(t.wait().contains("\"sub\":\"ok\""));
+        // 12 次 5ms 一次性定时（理论约 60ms）在高精度定时器下应明显快于旧的 16ms 下限（>= 192ms）
+        if t.h.hr != 0 { assert!(s.elapsed() < Duration::from_millis(180), "elapsed={:?}", s.elapsed()); }
     }
     #[test]
     fn search() {

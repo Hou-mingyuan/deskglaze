@@ -15,7 +15,7 @@ use windows::Win32::UI::HiDpi::*;
 
 /// 一块显示器
 #[derive(Clone, Debug, PartialEq)]
-pub struct Info { /** 设备接口路径：插拔、重启后不变，用来记住设置 */ pub id: String, pub mon: isize, pub rect: RECT, pub scale: f32, pub primary: bool }
+pub struct Info { /** 设备接口路径：插拔、重启后不变，用来记住设置 */ pub id: String, pub mon: isize, pub rect: RECT, pub scale: f32, pub hz: u32, pub primary: bool }
 
 /// 所有显示器，主屏在最前，其余从左到右
 pub fn displays() -> Vec<Info> {
@@ -50,8 +50,17 @@ fn info(m: HMONITOR) -> Option<Info> {
         // 1 = EDD_GET_DEVICE_INTERFACE_NAME
         let got = EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), 0, &mut d, 1).as_bool();
         let id = Some(text(&d.DeviceID)).filter(|s| got && !s.is_empty()).unwrap_or_else(|| text(&i.szDevice));
+        #[cfg(feature = "shot")]
+        let hz = 60;
+        #[cfg(not(feature = "shot"))]
+        let hz = {
+            let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(PCWSTR(i.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+                dm.dmDisplayFrequency.clamp(30, 360)
+            } else { 60 }
+        };
         // 1 = MONITORINFOF_PRIMARY
-        Some(Info { id, mon: m.0 as isize, rect: i.monitorInfo.rcMonitor, scale: dx as f32 / 96.0, primary: i.monitorInfo.dwFlags & 1 != 0 })
+        Some(Info { id, mon: m.0 as isize, rect: i.monitorInfo.rcMonitor, scale: dx as f32 / 96.0, hz, primary: i.monitorInfo.dwFlags & 1 != 0 })
     }
 }
 
@@ -130,6 +139,7 @@ pub struct View {
     pub mon: isize,
     pub screen: RECT,
     pub scale: f32,
+    pub hz: u32,
     pub bar: Bar,
     pub dock: Dock,
     pub top: AppBar,
@@ -151,7 +161,7 @@ impl View {
         // 占位窗口从不显示，挪过去只是让系统知道它属于哪块屏
         for h in edge { unsafe { let _ = SetWindowPos(h, None, i.rect.left, i.rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); } }
         Ok(View {
-            id: i.id.clone(), mon: i.mon, screen: i.rect, scale: i.scale, bar, dock, top: AppBar::new(edge[0], ABE_TOP), bot: AppBar::new(edge[1], ABE_BOTTOM), edge,
+            id: i.id.clone(), mon: i.mon, screen: i.rect, scale: i.scale, hz: i.hz, bar, dock, top: AppBar::new(edge[0], ABE_TOP), bot: AppBar::new(edge[1], ABE_BOTTOM), edge,
             full: false, full_win: 0, pop: None, sub: None, pop_from: String::new(), pressed: String::new(), closed_at: None,
         })
     }
@@ -159,7 +169,7 @@ impl View {
         [&self.bar.surf, &self.bar.sensor, &self.dock.surf, &self.dock.sensor].into_iter().any(|s| s.hwnd.0 as isize == h)
             || [&self.pop, &self.sub].into_iter().flatten().any(|p| p.has_hwnd(h))
     }
-    fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale }
+    fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale && self.hz == i.hz }
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -197,6 +207,7 @@ impl App {
         swap(&mut self.mon, &mut v.mon);
         swap(&mut self.screen, &mut v.screen);
         swap(&mut self.scale, &mut v.scale);
+        swap(&mut self.hz, &mut v.hz);
         swap(&mut self.bar, &mut v.bar);
         swap(&mut self.dock, &mut v.dock);
         swap(&mut self.top, &mut v.top);
@@ -332,7 +343,7 @@ impl App {
     pub fn moved(&self, all: &[Info]) -> bool {
         let n = pick_home(all, &self.cfg.home);
         let i = &all[n];
-        i.id != self.id || i.mon != self.mon || i.rect != self.screen || i.scale != self.scale || self.stale(all)
+        i.id != self.id || i.mon != self.mon || i.rect != self.screen || i.scale != self.scale || i.hz != self.hz || self.stale(all)
     }
     /// 主位以外的屏有没有变
     pub fn stale(&self, all: &[Info]) -> bool {
@@ -355,7 +366,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn at(id: &str, x: i32, primary: bool) -> Info { Info { id: id.into(), mon: x as isize + 1, rect: RECT { left: x, top: 0, right: x + 1920, bottom: 1080 }, scale: 1.0, primary } }
+    fn at(id: &str, x: i32, primary: bool) -> Info { Info { id: id.into(), mon: x as isize + 1, rect: RECT { left: x, top: 0, right: x + 1920, bottom: 1080 }, scale: 1.0, hz: 60, primary } }
     #[test]
     fn home_screen() {
         let v = [at("a", 0, true), at("b", -1920, false)];

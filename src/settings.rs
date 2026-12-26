@@ -1895,6 +1895,20 @@ impl App {
         }
         self.sync_dock();
     }
+    /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
+    pub fn open_plugin_settings(&mut self, id: &str) {
+        if self.away() { return self.home(|a| a.open_plugin_settings(id)); }
+        self.open_prefs();
+        if let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) {
+            if nic { sys::nics_async(self.ctl); }
+            if let Some(p) = self.prefs_mut() {
+                (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
+                p.query.clear();
+                p.unfind();
+            }
+            self.draw_prefs();
+        }
+    }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
         let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
         s.normal();
