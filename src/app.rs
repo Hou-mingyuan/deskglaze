@@ -49,6 +49,10 @@ pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
 pub const T_TIPS: usize = 29;
 pub const T_SEEK: usize = 30;
+/// 拖着东西停在图标上
+pub const T_SPRING: usize = 31;
+/// 开始菜单开着时留意它什么时候关
+pub const T_START: usize = 32;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -278,6 +282,10 @@ pub struct App {
     pub listers: Vec<isize>,
     /// 各屏各边上次占用的像素
     room: Vec<[i32; 4]>,
+    /// 从别处拖着东西，正停在哪个应用上
+    pub spring: Option<crate::drop::Spring>,
+    /// 开始菜单最近一次出现
+    start_at: Instant,
     pub st: Status,
     pub icons: Icons,
     tasks: Tasks,
@@ -472,7 +480,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
-            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
+            g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         a.wall();
@@ -1031,6 +1039,17 @@ impl App {
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
 
+    /// 开始菜单、搜索总在 Dock 上面，压住时让自动隐藏的 Dock 先收起，关了再回来。
+    /// 关闭没有可靠的通知，开着时才定时看；刚出现时它可能还没到前台，多等一会儿
+    fn start_check(&mut self) {
+        let r = tasks::start_rect();
+        self.each(|a| {
+            let on = r.is_some_and(|r| a.cfg.dock_on() && a.cfg.autohide && crate::dock::meets(r, a.dock_area()));
+            if on != a.dock.duck { a.dock.duck = on; a.dock.dirty = true; }
+        });
+        if r.is_some() || self.start_at.elapsed().as_millis() < 1000 { self.timer(T_START, 100); } else { self.untimer(T_START); }
+    }
+
     /// 有没有看得见的窗口符合条件。先比位置，绝大多数窗口到这里就排除了；查询是否被隐藏要跨进程，放在最后
     fn any_win(&self, hit: impl Fn(isize, RECT) -> bool) -> bool {
         self.wins.iter().any(|w| {
@@ -1160,7 +1179,7 @@ impl App {
         crate::shot::trace(&e);
         // 先找到事件属于哪块屏；不属于任何界面的（定时器、系统通知）在主位处理
         let to = match &e {
-            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::Drop(h, ..) => self.view_of(*h),
+            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::Drop(h, ..) | Ev::Over(h, ..) | Ev::Out(h) => self.view_of(*h),
             // 用快捷键或命令行打开的面板，出现在鼠标所在的屏
             Ev::Hotkey(_) | Ev::Open(1..=10) => self.mouse_view(),
             _ => None,
@@ -1279,6 +1298,8 @@ impl App {
                 }
             }
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
+            Ev::Timer(T_SPRING) => self.spring_go(),
+            Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
@@ -1408,6 +1429,9 @@ impl App {
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
             Ev::Drop(h, f, x, y) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x, y) } else { self.isle_drop(f) },
+            Ev::Over(h, x, y) => self.drag_over(h, x, y),
+            Ev::Out(h) => self.drag_out(h),
+            Ev::Start => { self.start_at = Instant::now(); self.start_check(); }
         }
     }
 

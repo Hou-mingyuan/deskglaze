@@ -13,6 +13,7 @@ mod center;
 mod config;
 mod desk;
 mod dock;
+mod drop;
 mod feedback;
 mod fx;
 mod gfx;
@@ -125,6 +126,11 @@ pub enum Ev {
     Focus(isize),
     Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
+    /// 从别处拖着东西经过 / 离开（或已放下），见 drop.rs
+    Over(isize, i32, i32),
+    Out(isize),
+    /// 开始菜单、搜索这类系统面板出现了
+    Start,
     Timer(usize),
     Hotkey(usize),
     Shell(u32, isize),
@@ -204,6 +210,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             DragFinish(d);
             emit(Ev::Drop(id, v, p.x, p.y));
         }
+        WM_DESTROY => { let _ = windows::Win32::System::Ole::RevokeDragDrop(h); }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
@@ -264,7 +271,7 @@ fn shutdown_clean(keep_shots: bool) {
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     if ev == EVENT_OBJECT_UNCLOAKED && tasks::class_of(h) == "Windows.UI.Core.CoreWindow" {
-        if matches!(tasks::title_of(h).as_str(), "新通知" | "New notification") { emit(Ev::Toast(h.0 as isize)); }
+        if matches!(tasks::title_of(h).as_str(), "新通知" | "New notification") { emit(Ev::Toast(h.0 as isize)); } else { emit(Ev::Start); }
         return;
     }
     emit(Ev::Dirty);
@@ -346,7 +353,8 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
 }
 
 unsafe fn run() -> windows::core::Result<()> {
-    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    // 接收拖放要用 OLE，单有 COM 不够
+    windows::Win32::System::Ole::OleInitialize(None)?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
     fx::rescue();

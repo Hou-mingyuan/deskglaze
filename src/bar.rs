@@ -79,8 +79,10 @@ pub struct Bar {
 
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
+        let surf = Surface::new(g, SURF_CLASS, false, scale)?;
+        crate::drop::watch(surf.hwnd, false);
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
+            surf, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
