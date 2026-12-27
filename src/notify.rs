@@ -25,6 +25,8 @@ pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
 static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
+/// 本程序自己的、要一直留在通知中心的（有更新等），见 hold
+static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
 /// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
 pub const PLUG: u32 = u32::MAX - 2;
@@ -51,6 +53,20 @@ pub fn local(app: &str, exe: &str, banner: bool) {
     drop(l);
     send(Cmd::Sync);
 }
+/// 留在通知中心的换成这几条：事情办完就不在里面了。没变的保留原来的时间；不另外弹横幅
+pub fn hold(v: Vec<Note>) {
+    let mut h = HELD.lock().unwrap();
+    let new = held(&h, v, now_filetime());
+    if *h == new { return; }
+    let done: Vec<u32> = h.iter().map(|n| n.id).filter(|id| !new.iter().any(|n| n.id == *id)).collect();
+    *h = new;
+    drop(h);
+    forget(|n| done.contains(&n.id));
+    send(Cmd::Sync);
+}
+fn held(old: &[Note], new: Vec<Note>, now: i64) -> Vec<Note> {
+    new.into_iter().map(|n| Note { time: old.iter().find(|o| (o.id, &o.title, &o.body) == (n.id, &n.title, &n.body)).map_or(now, |o| o.time), ..n }).collect()
+}
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
@@ -74,8 +90,53 @@ static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
 
 pub fn allowed() -> bool { ALLOWED.load(std::sync::atomic::Ordering::Relaxed) }
+/// 离屏自检用编造的通知时打开：真实的通知不再读进来，点了、清了也不会动到系统里的
+#[cfg(feature = "shot")]
+pub static FAKE: AtomicBool = AtomicBool::new(false);
+fn faked() -> bool {
+    #[cfg(feature = "shot")]
+    { FAKE.load(Relaxed) }
+    #[cfg(not(feature = "shot"))]
+    { false }
+}
 pub fn send(c: Cmd) {
+    match &c { Cmd::Remove(id) => forget(|n| n.id == *id), Cmd::RemoveMany(v) => forget(|n| v.contains(&n.id)), Cmd::Clear => forget(|_| true), _ => {} }
+    if faked() { if let Cmd::Remove(id) = c { LIST.lock().unwrap().retain(|n| n.id != id); } return; }
     if let Some(t) = TX.get() { let _ = t.lock().unwrap().send(c); }
+}
+
+/// 弹过的（横幅或灵动岛），新的在前：很多应用的通知弹完就被系统收走，留着才能回看。只在内存里，主人点过、清掉的不留
+static SHOWN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+/// 灵动岛里最多回看几条
+pub const RECENT: usize = 5;
+fn forget(f: impl Fn(&Note) -> bool) { SHOWN.lock().unwrap().retain(|n| !f(n)); }
+pub fn forget_all() { forget(|_| true); }
+pub fn remember(n: &Note) {
+    let mut n = n.clone();
+    // 插件的提醒、本程序的提示没有时间
+    if n.time == 0 { n.time = now_filetime(); }
+    let mut v = SHOWN.lock().unwrap();
+    v.retain(|x| x.id != n.id || n.id == PLUG);
+    v.insert(0, n);
+    v.truncate(20);
+}
+/// 最近几条：通知中心里的，加上弹过但已经不在里面的。skip 是不要的（主人静音的应用）
+pub fn recent(skip: impl Fn(&Note) -> bool) -> Vec<Note> {
+    let list = LIST.lock().unwrap().clone();
+    let shown = SHOWN.lock().unwrap().clone();
+    merge(list, shown, skip)
+}
+fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec<Note> {
+    let mut v = list;
+    for n in shown {
+        // 代记的「有新消息」在切到那个应用后就没用了；应用重发的同一条也不列两遍
+        if n.is_local() || v.iter().any(|x| x.id == n.id && n.id != PLUG || (&x.aumid, &x.title, &x.body) == (&n.aumid, &n.title, &n.body)) { continue; }
+        v.push(n);
+    }
+    v.retain(|n| !skip(n));
+    v.sort_by_key(|n| std::cmp::Reverse(n.time));
+    v.truncate(RECENT);
+    v
 }
 
 /// 通知库的索引头（48 字节，只含变更计数，不含通知内容）变了就同步一次。
@@ -222,7 +283,7 @@ pub enum Open {
 static OPENS: Mutex<Vec<(u32, Open)>> = Mutex::new(Vec::new());
 fn open_action(id: u32) -> Option<Open> { OPENS.lock().unwrap().iter().find(|l| l.0 == id).map(|l| l.1.clone()) }
 /// 界面侧立即收掉已点通知，系统侧 `RemoveNotification` 延后到激活完成再发，避免提前触发应用 `Dismissed` 销毁通知对象
-pub fn dismiss_ui(id: u32) { LIST.lock().unwrap().retain(|n| n.id != id); }
+pub fn dismiss_ui(id: u32) { forget(|n| n.id == id); LIST.lock().unwrap().retain(|n| n.id != id); }
 /// 读取通知的点击跳转动作：缓存未命中且是系统通知时，当场只读查一次通知库，避免刚到通知时 WAL 尚未落盘导致漏跳
 pub fn open_action_now(id: u32) -> Option<Open> {
     if let Some(a) = open_action(id) { return Some(a); }
@@ -698,6 +759,9 @@ pub fn start(ui: HWND) {
                     };
                     gone.extend(&ids);
                     LOCAL.lock().unwrap().retain(|(n, _)| !gone.contains(&n.id));
+                    // 主人清掉的更新提醒：记下来，同一个版本不再放回来
+                    let ours: Vec<u32> = { let mut h = HELD.lock().unwrap(); let v = h.iter().map(|n| n.id).filter(|id| gone.contains(id)).collect(); h.retain(|n| !gone.contains(&n.id)); v };
+                    if !ours.is_empty() { crate::update::dismissed(&ours); }
                     // 界面先更新，不等系统
                     LIST.lock().unwrap().retain(|n| !gone.contains(&n.id));
                     tell();
@@ -753,6 +817,7 @@ pub fn start(ui: HWND) {
                     let local_snap: Vec<(Note, bool)> = LOCAL.lock().unwrap().clone();
                     let silent_ids: HashSet<u32> = local_snap.iter().filter(|(_, banner)| !*banner).map(|(n, _)| n.id).collect();
                     all.extend(local_snap.into_iter().map(|(n, _)| n));
+                    all.extend(HELD.lock().unwrap().iter().cloned());
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
@@ -761,17 +826,17 @@ pub fn start(ui: HWND) {
                         // 没有应用标识的是本程序自己的提示，不在系统通知里，留着
                         let mut f = FRESH.lock().unwrap();
                         f.retain(|n| n.aumid.is_empty() || (all.iter().any(|a| a.id == n.id) && !silent_ids.contains(&n.id)));
-                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id)).cloned()); }
+                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id) && !crate::update::own_note(n.id)).cloned()); }
                     }
                     // 内容也要比：下载进度之类的通知会原地更新
                     let same = !first && *LIST.lock().unwrap() == all;
                     seen = all.iter().map(|n| n.id).collect();
-                    *LIST.lock().unwrap() = all;
+                    if !faked() { *LIST.lock().unwrap() = all; }
                     first = false;
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
-                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).chain(HELD.lock().unwrap().iter().cloned()).collect();
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
@@ -782,6 +847,18 @@ pub fn start(ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_notes() {
+        let n = |id: u32, app: &str, title: &str, time: i64| Note { id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
+        let ids = |v: Vec<Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
+        let list = vec![n(9, "a", "9", 90), n(4, "b", "4", 40)];
+        // 弹过又被系统收走的补上，按时间排；还在列表里的、内容相同的不重复
+        assert_eq!(ids(merge(list.clone(), vec![n(9, "a", "9", 90), n(8, "a", "9", 85), n(7, "a", "7", 70)], |_| false)), [9, 7, 4]);
+        // 代记的已经看过了；插件的提醒编号都一样，每条都留
+        assert_eq!(ids(merge(vec![], vec![n(OURS + 1, "wx", "x", 5), n(PLUG, "p", "1", 3), n(PLUG, "p", "2", 4)], |_| false)), [PLUG, PLUG]);
+        assert_eq!(ids(merge(list, vec![], |n| n.aumid == "a")), [4]);
+        assert_eq!(ids(merge((0..9).map(|i| n(i, "a", &i.to_string(), i as i64)).collect(), vec![], |_| false)), [8, 7, 6, 5, 4]);
+    }
 
     #[test]
     fn nested_apps() {
@@ -925,6 +1002,13 @@ mod tests {
         assert_eq!(packed("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Packed::Plain);
     }
 
+    #[test]
+    fn held_notes_keep_their_time() {
+        let n = |id, title: &str, time| Note { id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
+        let v = held(&[n(1, "a", 5), n(2, "b", 6)], vec![n(1, "a", 0), n(2, "c", 0), n(3, "d", 0)], 9);
+        assert_eq!(v, [n(1, "a", 5), n(2, "c", 9), n(3, "d", 9)]);
+        assert!(held(&v, vec![], 9).is_empty());
+    }
     #[test]
     fn target_and_local_cleanup() {
         assert_eq!(target("C:\\App\\a.exe"), "C:\\App\\a.exe");

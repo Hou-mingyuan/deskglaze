@@ -125,6 +125,8 @@ pub struct Gfx {
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
     pub shadow: f32,
+    /// 底板的画法，见 config::FINISHES
+    pub finish: std::cell::Cell<u8>,
     font: u8,
     /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
     fams: (PCWSTR, PCWSTR),
@@ -186,7 +188,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -373,7 +375,7 @@ impl Gfx {
     /// 圆角图片
     pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
     /// 图片铺在 r，只露出圆角框 q 里的部分
-    fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
+    pub fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
         if self.dry.get() { return; }
         unsafe {
             let z = b.GetSize();
@@ -439,6 +441,18 @@ impl Gfx {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
         unsafe { self.rt.PushLayer(&q, None); std::mem::ManuallyDrop::drop(&mut q.geometricMask); }
     }
+    /// f 里画的东西绕 (x, y) 整体放大 k 倍
+    pub fn zoom(&self, (x, y): (f32, f32), k: f32, f: impl FnOnce()) {
+        if self.dry.get() || (k - 1.0).abs() < 0.0005 { return f(); }
+        let mut o = Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut o);
+            let (dx, dy) = (x - x * k, y - y * k);
+            self.rt.SetTransform(&Matrix3x2 { M11: o.M11 * k, M12: o.M12 * k, M21: o.M21 * k, M22: o.M22 * k, M31: dx * o.M11 + dy * o.M21 + o.M31, M32: dx * o.M12 + dy * o.M22 + o.M32 });
+            f();
+            self.rt.SetTransform(&o);
+        }
+    }
     /// 之后画在 r 里的内容整体半透明，直到 unlayer
     pub fn sheer(&self, r: R, op: f32) {
         let q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
@@ -487,7 +501,7 @@ impl Gfx {
     /// 自检计时用：把攒着的绘制指令马上做完
     #[cfg(feature = "shot")]
     pub fn flush(&self) { unsafe { let _ = self.rt.Flush(None, None); } }
-    fn out(&self, r: R, pad: f32) -> bool {
+    pub fn out(&self, r: R, pad: f32) -> bool {
         self.clips.borrow().last().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
     }
     pub fn clip(&self, r: Option<R>) {
@@ -649,8 +663,91 @@ impl Gfx {
         if let Some((_, b)) = &*c { self.image(b, R::new(x0 / s, y0 / s, pw as f32 / s, ph as f32 / s), 1.0); }
     }
 
-    /// 玻璃板：阴影、底色、描边
+    /// 从左到右的强调色渐变，叠在底色上
+    fn blend(&self, r: R, rad: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        let a = self.accent;
+        // 面板里有强调色的字和按钮，大块的淡一些才看得清
+        let k = if r.w.min(r.h) > 120.0 { 0.45 } else { 1.0 };
+        // 色相转过去一截，单一强调色也能过渡出两种颜色
+        let b = C { r: (a.r + a.b) / 2.0, g: (a.g + a.r) / 2.0 * 0.6, b: (a.b + a.g) / 2.0, a: 1.0 };
+        let s = [(0.0, C { a: 0.50 * k, ..a }), (0.5, C { a: 0.26 * k, ..b }), (1.0, C { a: 0.50 * k, ..b })].map(|(position, color)| D2D1_GRADIENT_STOP { position, color });
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x + r.w, Y: r.y + r.h } };
+        unsafe {
+            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
+            }
+        }
+    }
+    /// 浅色下这几种画法的底板垫一层强调色：图标多半是白底的，放在白板上看不清。面板里字多，不动
+    pub fn wear(&self, r: R, t: C) -> C {
+        use crate::config::*;
+        if self.dark || r.w.min(r.h) > 120.0 || !matches!(self.finish.get(), BOLD | NEON | FLAT | TILES) { return t; }
+        let (a, k) = (self.accent, 0.30);
+        C { r: t.r + (a.r - t.r) * k, g: t.g + (a.g - t.g) * k, b: t.b + (a.b - t.b) * k, a: t.a }
+    }
+    /// 贴边满宽的顶栏没有整圈边框，只在朝里的一侧收个边。a 是底色浓度
+    pub fn trim(&self, r: R, low: bool, a: f32) {
+        use crate::config::*;
+        let k = self.finish.get();
+        if k == BLEND { self.blend(r, 0.0); }
+        let (h, c) = match k {
+            BOLD => (2.0, C { a: 1.0, ..self.fg() }),
+            NEON => (1.6, self.accent),
+            WIRE => (1.2, C { a: 0.7, ..self.fg() }),
+            FLAT => (2.0, self.accent),
+            _ => (0.6, self.line()),
+        };
+        if k == NEON { self.fade(R::new(r.x, if low { r.y } else { r.y + r.h - 9.0 }, r.w, 9.0), C { a: 0.22 * a.max(0.4), ..self.accent }, !low); }
+        self.fill(R::new(r.x, if low { r.y } else { r.y + r.h - h }, r.w, h), 0.0, c);
+    }
+    /// 底板：画法由 finish 决定，0 是一直以来的玻璃板
     pub fn plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
+        use crate::config::*;
+        let t = self.wear(r, self.tint(style, alpha));
+        let halo = |n: usize, step: f32, dy: f32, c: C| for i in 0..n {
+            let (d, k) = (i as f32 * step + 0.6, 1.0 - i as f32 / n as f32);
+            self.stroke(R::new(r.x - d, r.y - d + dy, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, C { a: (c.a * k * k * self.shadow).min(1.0), ..c }, step + 0.15);
+        };
+        match self.finish.get() {
+            BOLD => {
+                let ink = C { a: 1.0, ..self.fg() };
+                // 底色透的时候影子会从里面透出来，干脆不画
+                if t.a > 0.85 && self.shadow > 0.0 { self.fill(R::new(r.x + 3.0, r.y + 3.0, r.w, r.h), rad, if self.dark { self.accent } else { ink }); }
+                self.fill(r, rad, t);
+                self.stroke(r.inset(1.0), (rad - 1.0).max(0.0), ink, 2.0);
+            }
+            NEON => {
+                halo(8, 1.35, 0.0, C { a: 0.34, ..self.accent });
+                self.fill(r, rad, t);
+                self.stroke(r.inset(2.2), (rad - 2.2).max(0.0), C { a: 0.22, ..self.accent }, 2.0);
+                self.stroke(r.inset(0.75), (rad - 0.75).max(0.0), self.accent, 1.5);
+            }
+            BLEND => {
+                halo(8, 1.35, 1.2, rgba(0, 0.075));
+                self.fill(r, rad, t);
+                self.blend(r, rad);
+                self.stroke(r.inset(0.5), (rad - 0.5).max(0.0), rgba(0xFFFFFF, (0.30 * self.edge).min(1.0)), 1.0);
+            }
+            WIRE => {
+                self.fill(r, rad, t);
+                self.stroke(r.inset(0.6), (rad - 0.6).max(0.0), C { a: (0.75 * self.edge).min(1.0), ..self.fg() }, 1.2);
+            }
+            LIFT => {
+                halo(9, 1.3, 2.0, rgba(0, 0.17));
+                self.fill(r, rad, t);
+            }
+            FLAT => {
+                self.fill(r, rad, t);
+                // 圆角的面板接不上直线，改成一圈淡边；竖着的 Dock 由它自己画在朝里的一侧
+                if rad > 0.0 { self.stroke(r.inset(0.5), (rad - 0.5).max(0.0), self.line(), 1.0); }
+                else if r.w >= r.h { self.fill(R::new(r.x, r.y, r.w, 2.0), 0.0, self.accent); }
+            }
+            _ => self.glass_plate(r, rad, (style, alpha)),
+        }
+    }
+    /// 玻璃板：阴影、底色、描边
+    fn glass_plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
         if style == crate::config::CLEAR {
             self.fill(r, rad, self.tint(style, alpha));
             return;
@@ -661,7 +758,7 @@ impl Gfx {
             let k = 1.0 - i as f32 / 8.0;
             self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5);
         }
-        self.fill(r, rad, self.tint(style, alpha));
+        self.fill(r, rad, self.wear(r, self.tint(style, alpha)));
         if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
         self.stroke(r.inset(0.5), rad - 0.5, rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
         self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.45 } else { 0.14 } * self.edge).min(1.0)), 0.8);
@@ -795,6 +892,50 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+/// 本该落在整像素上、只差浮点误差的，对齐过去
+pub fn snap(v: f32) -> f32 { let n = v.round(); if (v - n).abs() < 0.01 { n } else { v } }
+
+pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
+
+pub fn transient(class: &str) -> bool {
+    crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+}
+
+pub(crate) fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn intercepts(area: RECT, r: RECT, ex: u32) -> bool {
+    ex & WS_EX_TRANSPARENT.0 == 0 && overlaps(area, r)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coverage { Clear, Covered, SkipRaise }
+
+/// 无关窗口不占用遮挡判断的预算。窗口链在遍历中可能改变，另设硬上限。
+fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: impl Fn(T) -> Option<RECT>,
+    temporary: impl Fn(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
+    let mut checked = 0;
+    let mut covered = false;
+    for _ in 0..1024 {
+        let window = match windows.next() {
+            Some(Ok(h)) => h,
+            Some(Err(e)) if e.code() != S_OK => return Coverage::SkipRaise,
+            _ => return if covered { Coverage::Covered } else { Coverage::Clear },
+        };
+        let Some(r) = relevant(window) else { continue };
+        // 只有指定的遮挡能触发恢复，但所有相交的临时窗口都要避让。
+        if checked == 48 || temporary(window) { return Coverage::SkipRaise; }
+        covered |= counts(window, r);
+        checked += 1;
+    }
+    Coverage::SkipRaise
+}
+
+/// 只画一块时从哪个像素开始：往前挪到 8 个逻辑像素的整倍数。
+/// 文字落在半个像素上时往哪边取整，与画布的起点有关；起点随便取的话，过渡时文字和图标会上下跳一个像素
+fn grid(v: i32, s: f32) -> i32 { let n = 8.0 * s; if n >= 1.0 && n.fract() == 0.0 { v - v % n as i32 } else { v } }
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -829,11 +970,66 @@ impl Surface {
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
             if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
+    }
+    pub fn bounds(&self) -> RECT {
+        let POINT { x, y } = self.pos();
+        RECT { left: x, top: y, right: x + self.w, bottom: y + self.h }
+    }
+    /// 几何不变时不重画。只有首次显示才会改变 Z 序，调用方据此恢复弹层。
+    pub fn show_sensor(&mut self, g: &Gfx, q: (i32, i32, i32, i32)) -> bool {
+        let shown = self.shown.get();
+        if q.2 <= 0 || q.3 <= 0 {
+            if shown { self.show(false); }
+            return false;
+        }
+        if shown && (self.x, self.y, self.w, self.h) == q { return false; }
+        self.place(q.0, q.1, q.2, q.3);
+        let r = R::new(0.0, 0.0, q.2 as f32 / self.scale, q.3 as f32 / self.scale);
+        self.draw(g, |g| g.fill(r, 0.0, rgba(0, 0.02)));
+        !shown && self.shown.get()
+    }
+    pub(crate) fn coverage(&self, area: RECT, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        if !self.shown.get() { return Coverage::SkipRaise; }
+        if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Coverage::SkipRaise; }
+        let mut cur = self.hwnd;
+        let windows = std::iter::from_fn(|| unsafe {
+            // GetWindow 返回 NULL 时，只有错误码仍为零才是正常到顶。
+            SetLastError(WIN32_ERROR(0));
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(h) if !h.0.is_null() => { cur = h; Some(Ok(h)) }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        });
+        scan_above(windows, |p| unsafe {
+            let mut r = RECT::default();
+            (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
+                && intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
+                && crate::tasks::cloaked(p) == 0).then_some(r)
+        }, |p| transient(&crate::tasks::class_of(p)), counts)
+    }
+    /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
+    pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
+        self.coverage(area, |h, _| !ignore(h)) == Coverage::Covered
+    }
+    /// 目标当前范围上方存在临时系统界面或无法确认安全时，应避让本次提顶。
+    pub fn blocked_by_transient(&self) -> bool {
+        self.coverage(self.bounds(), |_, _| true) == Coverage::SkipRaise
+    }
+    /// 每个恢复目标独立避让系统菜单和输入法，按含动画偏移的实际窗口范围判断。
+    pub fn raise_unless_transient(&self) -> bool {
+        if self.blocked_by_transient() { return false; }
+        self.raise();
+        true
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
@@ -930,10 +1126,10 @@ impl Surface {
         let r = r.unwrap_or_default();
         let v = Vector2 { X: rad * s, Y: rad * s };
         let c = &gl.clip;
-        let _ = c.SetLeft(r.x * s);
-        let _ = c.SetTop(r.y * s);
-        let _ = c.SetRight((r.x + r.w) * s);
-        let _ = c.SetBottom((r.y + r.h) * s);
+        let _ = c.SetLeft(snap(r.x * s));
+        let _ = c.SetTop(snap(r.y * s));
+        let _ = c.SetRight(snap((r.x + r.w) * s));
+        let _ = c.SetBottom(snap((r.y + r.h) * s));
         let _ = c.SetTopLeftRadius(v);
         let _ = c.SetTopRightRadius(v);
         let _ = c.SetBottomLeftRadius(v);
@@ -1079,6 +1275,7 @@ impl Surface {
             let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
             // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
             let px = part.map_or(all, |r| RECT { left: ((r.x * s).floor() as i32).max(0), top: ((r.y * s).floor() as i32).max(0), right: (((r.x + r.w) * s).ceil() as i32).min(self.w), bottom: (((r.y + r.h) * s).ceil() as i32).min(self.h) });
+            let px = RECT { left: grid(px.left, s), top: grid(px.top, s), ..px };
             if px.left >= px.right || px.top >= px.bottom { return; }
             let part = part.map(|_| R::new(px.left as f32 / s, px.top as f32 / s, (px.right - px.left) as f32 / s, (px.bottom - px.top) as f32 / s));
             #[cfg(feature = "shot")] let lap = std::time::Instant::now();
@@ -1162,7 +1359,15 @@ impl Surface {
             let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
             if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
             let _ = ShowWindow(self.hwnd, cmd);
-            if on { self.raise(); }
+            if on {
+                if !self.top.get() {
+                    self.raise();
+                } else if !self.raise_unless_transient() {
+                    if let Some(g) = self.under() {
+                        let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
         }
     }
 
@@ -1357,6 +1562,71 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan<T: Copy>(windows: impl Iterator<Item = T>, relevant: impl Fn(T) -> bool, temporary: impl Fn(T) -> bool) -> Coverage {
+        scan_above(windows.map(Ok), |h| relevant(h).then(RECT::default), temporary, |_, _| true)
+    }
+
+    #[test]
+    fn interrupted_walk_vetoes_even_an_already_covered_target() {
+        let walk = |code| {
+            let end = Err(windows::core::Error::from_hresult(code));
+            scan_above([Ok(1), end].into_iter(), |_| Some(RECT::default()), |_| false, |_, _| true)
+        };
+        assert_eq!(walk(S_OK), Coverage::Covered);
+        assert_eq!(walk(ERROR_INVALID_WINDOW_HANDLE.to_hresult()), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn only_selected_windows_count_but_any_transient_vetoes() {
+        let check = |source, menu| scan_above([Ok(1), Ok(2)].into_iter(), |_| Some(RECT::default()),
+            |h| h == menu, |h, _| h == source);
+        assert_eq!(check(3, 0), Coverage::Clear);
+        assert_eq!(check(1, 0), Coverage::Covered);
+        assert_eq!(check(1, 2), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn remote_overlay_and_adjacent_windows_do_not_block_sensor() {
+        let screen = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let edge = RECT { left: -1200, top: 992, right: -720, bottom: 1000 };
+        assert!(!intercepts(edge, screen, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0));
+        assert!(intercepts(edge, screen, WS_EX_TOPMOST.0));
+        assert!(!intercepts(edge, RECT { bottom: 992, ..screen }, 0));
+        assert!(!intercepts(edge, RECT { left: -720, ..screen }, 0));
+        assert!(intercepts(edge, RECT { bottom: 993, ..screen }, 0));
+    }
+
+    #[test]
+    fn unrelated_windows_do_not_use_the_coverage_budget() {
+        assert_eq!(scan(0..200, |_| false, |_| unreachable!()), Coverage::Clear);
+        assert_eq!(scan(0..200, |i| i == 150, |_| false), Coverage::Covered);
+        // 第 48 个真正相交的窗口是菜单，不能在看到普通遮挡后提前提顶。
+        assert_eq!(scan(0..192, |i| i % 4 == 3, |i| i == 191), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn transient_priority_is_checked_per_target() {
+        let left = RECT { left: -800, top: 0, right: 0, bottom: 6 };
+        let right = RECT { left: 0, top: 0, right: 800, bottom: 6 };
+        let toolbar = RECT { left: -100, top: 0, right: 100, bottom: 40 };
+        let menu = RECT { left: 60, top: 0, right: 350, bottom: 300 };
+        let above = [(toolbar, "RemoteToolbar"), (menu, "#32768")];
+        let check = |area| scan(above.into_iter(), |(r, _)| intercepts(area, r, 0), |(_, class)| transient(class));
+        assert_eq!(check(left), Coverage::Covered);
+        assert_eq!(check(right), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn coverage_walk_is_bounded_even_if_window_order_cycles() {
+        let mut raw = 0;
+        let windows = std::iter::repeat(()).inspect(|_| raw += 1);
+        assert_eq!(scan(windows, |_| false, |_| unreachable!()), Coverage::SkipRaise);
+        assert_eq!(raw, 1024);
+        let checked = std::cell::Cell::new(0);
+        assert_eq!(scan(0..100, |_| true, |_| { checked.set(checked.get() + 1); false }), Coverage::SkipRaise);
+        assert_eq!(checked.get(), 48);
+    }
 
     #[test]
     fn laying() {

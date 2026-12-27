@@ -7,12 +7,15 @@ mod layer;
 mod admin;
 mod app;
 mod autostart;
+mod backup;
 mod bar;
 mod beat;
 mod canvas;
+mod catalog;
 mod center;
 mod config;
 mod desk;
+mod dist;
 mod dock;
 mod drop;
 mod fade;
@@ -25,6 +28,7 @@ mod glance;
 mod gfx;
 mod glide;
 mod helper;
+mod iconset;
 mod hot;
 mod island;
 mod jshost;
@@ -36,20 +40,26 @@ mod lunar;
 mod media;
 mod migrate;
 mod monitor;
+mod ncm;
+mod news;
 mod panel;
+mod people;
 mod notify;
+mod osd;
 mod pinyin;
 mod live;
 mod plog;
 mod plugin;
 mod seek;
 mod popup;
+mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
 mod shot;
 mod sys;
 mod taskbar;
 mod tile;
+mod startpins;
 mod store;
 mod update;
 mod user;
@@ -142,6 +152,8 @@ pub const NOTE_HELPER: usize = 42;
 pub const NOTE_AWAY: usize = 60;
 /// 插件文件变了，见 hot.rs
 pub const NOTE_HOT: usize = 41;
+/// 图标插件的图片解好了，见 iconset.rs
+pub const NOTE_ICONSET: usize = 61;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -360,10 +372,13 @@ fn main() {
         Some("--plugin-host") => { jshost::main(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
+        Some("--start-pins") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } startpins::child(); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
+        // 换回更新前的插件，见 docs/distribution.md
+        Some("--restore-plugin") => { lang::set(config::Config::pick_lang()); catalog::restore(args.get(1).map(String::as_str)); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--admin-update") => { admin::update(); return; }
-        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
+        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => {

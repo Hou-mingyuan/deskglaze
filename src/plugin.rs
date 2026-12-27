@@ -19,14 +19,14 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
-/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件
-const API: &str = "5";
+/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键、选行预览（sel_act、preview_act、esc_act）、只写管道、desk.hints 下拉建议、图层插件之间的 desk.peers 和 desk.send
+const API: &str = "7";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
-pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if ["net", "run", "window", "media", "layer", "layout"].contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
+pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if ["net", "run", "window", "media", "layer", "layout", "ipc"].contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
 /// 权限的白话说法
-pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| match p.as_str() { "net" => t!("perm.net"), "run" => t!("perm.run"), "media" => t!("perm.media"), "layer" => t!("perm.layer"), "layout" => t!("perm.layout"), _ => t!("perm.window") }).collect::<Vec<_>>().join(" · ") }
+pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| match p.as_str() { "net" => t!("perm.net"), "run" => t!("perm.run"), "media" => t!("perm.media"), "layer" => t!("perm.layer"), "layout" => t!("perm.layout"), "ipc" => t!("perm.ipc"), _ => t!("perm.window") }).collect::<Vec<_>>().join(" · ") }
 /// 版本号只留能显示的一小段
 pub fn ver(s: &str) -> String { s.trim().trim_start_matches('v').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).take(16).collect() }
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
@@ -35,7 +35,7 @@ const WAKE_GAP: Duration = Duration::from_secs(5);
 const SAYS: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
+pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8>, /** 大于 0 时在顶栏显示为圆角输入框胶囊样式（逻辑宽度） */ pub box_w: f32 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place { #[default] Bar, Dock, Island }
@@ -193,6 +193,7 @@ pub fn line(s: &str) -> Line {
             "act" => l.act = v.chars().filter(|c| !c.is_control()).take(100).collect(),
             "refresh" => l.refresh = true,
             "value" => l.value = v.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8),
+            "box" => l.box_w = if v.is_empty() { 160.0 } else { v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(60.0, 320.0)) },
             _ => return plain(),
         }
     }
@@ -203,7 +204,7 @@ pub fn opts(mut p: &str) -> Option<Vec<(String, &str)>> {
     let mut o = vec![];
     while !p.trim_start().is_empty() {
         p = p.trim_start();
-        let k: String = p.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let k: String = p.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '_').collect();
         p = &p[k.len()..];
         if k.is_empty() { return None; }
         let mut v = "";
@@ -310,6 +311,8 @@ pub struct Plugin {
     pub replaces: Vec<String>,
     /// 清单里 look_名称= 写的外观
     pub looks: Vec<(String, String)>,
+    /// 要换的应用图标，见 iconset.rs
+    pub art: crate::iconset::Decl,
     /// 往应用面板的搜索里加结果（见 seek.rs），以及只管哪个前缀
     pub search: bool,
     pub search_key: String,
@@ -329,16 +332,22 @@ pub struct Plugin {
     /// 软件会自己在任务栏里找空位
     pub slot_seek: bool,
     pub anim: bool,
+    /// 顶栏上把两个空格隔开的两段叠成两行小字
+    pub stack: bool,
     pub cover: bool,
     online: bool,
     pub run: String,
     /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
     pub panel: String,
+    /// 自定义面板是否居中上方悬浮显示（Spotlight 样式）
+    pub panel_float: bool,
     pub width: f32,
     /// 清单里 ui= 写的面板（含变量）、算好变量的、脚本输出的
     ui_t: Vec<El>,
     live: Vec<El>,
     ui: Vec<El>,
+    /// 脚本每给一次面板就加一
+    pub ui_rev: u32,
     /// 排队等着执行的面板动作：(动作, 输入框文字)
     acts: VecDeque<(String, String)>,
     acting: bool,
@@ -353,6 +362,8 @@ pub struct Plugin {
     bar_icon_from_manifest: bool,
     /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
     pub wide: String,
+    /// 下载、上传最近有多长
+    nets: [Room; 2],
     menu: Vec<Line>,
     next: Option<Instant>,
     /// 含 {left:…} 的原文；没有倒计时就是空的。bar、ui 里放的是算好的
@@ -385,6 +396,8 @@ pub struct Plugin {
     pub err: String,
     /// 看哪块网卡的网速，空是正在上网的那块；没用到 {down} {up} 的插件是 None
     pub nic: Option<String>,
+    /// 文本设置项的动态下拉建议（不持久化）
+    pub field_opts: std::collections::HashMap<String, Vec<(String, String)>>,
 }
 
 impl Plugin {
@@ -418,6 +431,7 @@ impl Plugin {
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
+            if p.art.read(k, v) { continue; }
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
@@ -441,6 +455,7 @@ impl Plugin {
                 _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
                 _ if k.starts_with("opt_") => p.opts.push((k[4..].into(), v.into())),
                 "anim" => p.anim = v == "bars" || v == "1",
+                "stack" => p.stack = v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
@@ -462,7 +477,8 @@ impl Plugin {
                 }
                 "ui" if p.ui_t.len() < crate::panel::MAX => if let Some(e) = crate::panel::el(v) { p.ui_t.push(e); },
                 "panel" => p.panel = v.into(),
-                "width" => p.width = (n as f32).clamp(220.0, 520.0),
+                "panel_float" => p.panel_float = matches!(v, "center" | "spot"),
+                "width" => p.width = (n as f32).clamp(220.0, 760.0),
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
                 "timeout" => p.timeout = n.clamp(1, 60),
                 "memory" => p.memory = n.clamp(16, 512),
@@ -543,7 +559,7 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar bar_icon_from_manifest sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        same!(on bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next field_opts);
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
@@ -567,9 +583,13 @@ impl Plugin {
     }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
+    /// 要叠成两行的上下两段；只有一段时是 None，照常一行
+    pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
-    fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
+    fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }
+    /// 会改外观或图标
+    pub fn dresses(&self) -> bool { !self.looks.is_empty() || !self.art.none() }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
@@ -640,6 +660,7 @@ impl Plugin {
     fn put_ui(&mut self, u: Vec<El>, now: u64) {
         self.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains("{left:"))) { u.clone() } else { vec![] };
         self.ui = u;
+        self.ui_rev = self.ui_rev.wrapping_add(1);
         self.count_ui(now);
     }
     /// 上岛或下岛，返回要不要弹一下；isle 是有没有启用灵动岛
@@ -664,8 +685,15 @@ impl Plugin {
     /// 换上 JS 插件给的界面，返回灵动岛要不要弹
     fn put(&mut self, o: crate::live::Out, isle: bool) -> bool {
         let now = unix();
-        let ok = |t: &str| crate::live::may_open(&self.perms, t);
-        let (menu, ui) = (o.menu.map(|v| v.into_iter().map(|l| if ok(&l.open) { l } else { Line { open: String::new(), ..l } }).collect()), o.ui.map(|v| v.into_iter().map(|e| if ok(&e.open) { e } else { El { open: String::new(), ..e } }).collect()));
+        let ok = |t: &str| self.may_open(t);
+        let (menu, ui) = (
+            o.menu.map(|v| v.into_iter().map(|l| if ok(&l.open) { l } else { Line { open: String::new(), ..l } }).collect()),
+            o.ui.map(|v| v.into_iter().map(|mut e| {
+                if !ok(&e.open) { e.open.clear(); }
+                if !ok(&e.aux_open) { e.aux_open.clear(); }
+                e
+            }).collect()),
+        );
         if let Some(b) = o.bar { let b = if ok(&b.open) { b } else { Line { open: String::new(), ..b } }; self.put_bar(b, now); }
         if let Some(s) = o.sub { self.sub = s; }
         if let Some(m) = menu { self.menu = m; }
@@ -700,6 +728,7 @@ impl Plugin {
         self.bar_icon_from_manifest = false;
         self.sub.clear();
         self.menu.clear();
+        self.field_opts.clear();
         self.err = self.slot_err();
         self.fails = 0;
         self.warm = false;
@@ -714,6 +743,20 @@ struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, ne
 /// 一块网卡上次的采样：(标识, 收到, 发出) 和算出的速度
 struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
+/// 网速留多宽：按最近实际的长短，不按最大的留，免得右边空一大截。变长立刻加宽，半分钟都用不到才收窄
+#[derive(Clone, Default)]
+struct Room { now: usize, next: usize, at: Option<Instant> }
+impl Room {
+    const KINDS: [&str; 5] = ["88K/s", "888K/s", "8.8M/s", "88.8M/s", "888M/s"];
+    fn fit(&mut self, b: f64, t: Instant) -> &'static str {
+        let k = match b { b if b >= 99.95e6 => 4, b if b >= 9.95e6 => 3, b if b >= 999.5e3 => 2, b if b >= 99.5e3 => 1, _ => 0 };
+        if k >= self.now { *self = Room { now: k, next: 0, at: Some(t) }; } else {
+            self.next = self.next.max(k);
+            if self.at.is_none_or(|a| t.duration_since(a) >= Duration::from_secs(30)) { *self = Room { now: self.next, next: 0, at: Some(t) }; }
+        }
+        Self::KINDS[self.now]
+    }
+}
 fn speed(b: f64) -> String {
     // 满 100M 不要小数，免得又变长
     match b { b if b >= 99.95e6 => format!("{:.0}M/s", b / 1e6), b if b >= 999.5e3 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
@@ -778,10 +821,10 @@ impl Sampler {
         })
     }
     /// 把会跳动的数字换成最长的样子；没有这样的数字就是空的
-    fn widest(t: &str, total: impl FnOnce() -> String) -> String {
-        const V: [(&str, &str); 5] = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", "88.8M/s"), ("{up}", "88.8M/s")];
-        if !t.contains("{mem_used}") && !V.iter().any(|v| t.contains(v.0)) { return String::new(); }
-        let o = V.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
+    fn widest(t: &str, net: [&str; 2], total: impl FnOnce() -> String) -> String {
+        let long = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", net[0]), ("{up}", net[1])];
+        if !t.contains("{mem_used}") && !long.iter().any(|v| t.contains(v.0)) { return String::new(); }
+        let o = long.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
         if o.contains("{mem_used}") { o.replace("{mem_used}", &total()) } else { o }
     }
     fn expand(&mut self, t: &str, nic: &str) -> String {
@@ -923,11 +966,13 @@ fn ready(r: HANDLE) -> Vec<u8> {
 }
 
 /// UTF-8 优先，否则按系统控制台代码页（中文系统为 GBK）
-fn decode(b: &[u8]) -> String {
+pub fn decode(b: &[u8]) -> String {
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
     from_cp(b, system_cp())
 }
+/// 压缩包里的文件名：资源管理器压的，中文名可能是 GBK
+pub fn zip_name(b: &[u8]) -> Option<String> { Some(decode(b)) }
 /// 系统控制台代码页，中文系统是 936
 fn system_cp() -> u32 {
     use windows::Win32::Globalization::*;
@@ -963,7 +1008,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1001,7 +1046,7 @@ impl Host {
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
-            layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
+            layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
                 if n.fields != p.fields {
@@ -1009,6 +1054,7 @@ impl Host {
                     self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
                 }
                 n.keep(p);
+                n.field_opts.retain(|k, _| n.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
                 *p = n;
@@ -1052,6 +1098,10 @@ impl Host {
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
         on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new())).flat_map(|p| p.looks.iter().map(|(k, v)| (p.id.clone(), k.clone(), v.clone()))).collect()
+    }
+    /// 启用的图标插件，照启用的先后
+    pub fn arts(&self, on: &[String]) -> Vec<crate::iconset::Spec> {
+        on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new() && !p.art.none())).map(|p| crate::iconset::Spec { id: p.id.clone(), dir: p.dir.clone(), decl: p.art.clone() }).collect()
     }
     /// 登记名称和形状；返回启用着的、要放进控制中心的
     pub fn enlist(&self, on: &[String]) -> Vec<String> {
@@ -1130,7 +1180,7 @@ impl Host {
         let (d, s) = (p.dir.to_string_lossy().to_string(), &mut self.s);
         let nic = p.nic.as_deref().unwrap_or("");
         // 先解析再代入：歌名之类的外部文字不会变成选项
-        p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text, nic), right: s.expand(&e.right, nic), sub: s.expand(&e.sub, nic), value: s.expand(&e.value, nic), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), ..e.clone() }).collect();
+        p.live = p.ui_t.iter().map(|e| El { text: s.expand(&e.text, nic), right: s.expand(&e.right, nic), sub: s.expand(&e.sub, nic), value: s.expand(&e.value, nic), open: e.open.replace("{dir}", &d), args: e.args.replace("{dir}", &d), aux_open: e.aux_open.replace("{dir}", &d), aux_args: e.aux_args.replace("{dir}", &d), ..e.clone() }).collect();
         p.ui_t.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains('{'))).then_some(1000)
     }
     /// 能边拖边告诉插件（JS 插件）；脚本插件每次都要新开进程，只在松手时说
@@ -1147,6 +1197,10 @@ impl Host {
         p.fails = 0;
         if p.acts.len() < 8 { p.acts.push_back((act.into(), text.chars().filter(|c| !c.is_control()).take(200).collect())); }
         p.next_act(ui.0 as isize);
+    }
+    /// 面板里的实时输入框变化（不清空文字）
+    pub fn live_input(&mut self, id: &str, act: &str, text: &str) {
+        if self.live.has(id) { self.live.event(id, "input", &crate::live::object([("act", act), ("text", text)])); }
     }
     /// 执行到期的插件，返回 [顶栏, Dock, 灵动岛] 的内容是否变化
     pub fn tick(&mut self, ui: HWND, saver: bool, bar: bool, tray: bool) -> [bool; 3] {
@@ -1192,8 +1246,12 @@ impl Host {
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
                     b = Line { text: self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
-                    let w = Sampler::widest(&p.text, || self.s.var("mem_total", "").unwrap_or_default());
-                    p.wide = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    let r = if p.text.contains("{down}") || p.text.contains("{up}") { self.s.net(nic) } else { (0.0, 0.0) };
+                    let t = Instant::now();
+                    let net = [p.nets[0].fit(r.0, t), p.nets[1].fit(r.1, t)];
+                    let w = Sampler::widest(&p.text, net, || self.s.var("mem_total", "").unwrap_or_default());
+                    let w = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    if w != p.wide { p.wide = w; changed[p.place as usize] = true; }
                     if !p.value.is_empty() { b.value = self.s.expand(&p.value, nic).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
                     sub = self.s.expand(&p.sub_t, nic);
                 }
@@ -1297,7 +1355,7 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..));
+            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..) | What::Hints(..));
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
@@ -1305,6 +1363,19 @@ impl Host {
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
+                What::Hints(_, k, items) => {
+                    if p.fields.iter().any(|f| f.key == k && f.ctl == Ctl::Text) {
+                        let same = if items.is_empty() {
+                            !p.field_opts.contains_key(&k)
+                        } else {
+                            p.field_opts.get(&k) == Some(&items)
+                        };
+                        if !same {
+                            if items.is_empty() { p.field_opts.remove(&k); } else { p.field_opts.insert(k, items); }
+                            self.hints_dirty = true;
+                        }
+                    }
+                }
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
@@ -1330,8 +1401,28 @@ pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
 mod tests {
     use super::*;
     #[test]
+    fn net_room_follows_recent_speed() {
+        let (mut r, t) = (Room::default(), Instant::now());
+        let s = |n| t + Duration::from_secs(n);
+        assert_eq!((r.fit(2e3, s(0)), r.fit(120e3, s(1)), r.fit(12e6, s(2))), ("88K/s", "888K/s", "88.8M/s"));
+        // 降下来先不收，半分钟内最大的才是新的宽度
+        assert_eq!((r.fit(3e3, s(3)), r.fit(2e6, s(20)), r.fit(3e3, s(31))), ("88.8M/s", "88.8M/s", "88.8M/s"));
+        assert_eq!((r.fit(3e3, s(32)), r.fit(3e3, s(61)), r.fit(3e3, s(62))), ("8.8M/s", "8.8M/s", "88K/s"));
+        // 显示的不会比留的长
+        for b in [0.0, 9e3, 99.4e3, 99.6e3, 999.4e3, 999.6e3, 9.94e6, 9.96e6, 99.94e6, 99.96e6, 999e6] { let w = Room::default().fit(b, t); assert!(speed(b).len() <= w.len(), "{} {w}", speed(b)); }
+    }
+    #[test]
+    fn two_rows() {
+        let src = "text={@show}\nstack={@two}\nset=show | 显示 | choice 都要:↓{down}  ↑{up}; 仅下载:↓{down}\nset=two | 两行 | switch 1";
+        let p = |v: &str| Plugin::parse("a", PathBuf::new(), src.into(), &[("a".into(), "two".into(), v.into())]);
+        assert_eq!(p("1").rows("↓1K/s  ↑2K/s"), Some(("↓1K/s", "↑2K/s")));
+        // 只有一段、没有打开时还是一行
+        for t in ["", "↓1K/s", "a b", "  a"] { assert_eq!(p("1").rows(t), None, "{t}"); }
+        assert_eq!(p("0").rows("↓1K/s  ↑2K/s"), None);
+    }
+    #[test]
     fn numbers_keep_their_width() {
-        let w = |t: &str| Sampler::widest(t, || "31.9".into());
+        let w = |t: &str| Sampler::widest(t, ["88.8M/s"; 2], || "31.9".into());
         assert_eq!(w("↓{down}  ↑{up}"), "↓88.8M/s  ↑88.8M/s");
         assert_eq!(w("CPU {cpu}% {mem_used}/{mem_total}G"), "CPU 100% 31.9/{mem_total}G");
         // 歌名、时间、固定文字不预留
@@ -1584,7 +1675,7 @@ mod tests {
         assert_eq!((h.view("x"), h.view("没有")), (Some(1000), None));
         let p = &h.list[0];
         assert!(p.els()[0].right.parse::<u32>().is_ok(), "{:?}", p.els());
-        assert_eq!((p.els()[1].open.as_str(), p.width), ("C:\\p\\a", 520.0));
+        assert_eq!((p.els()[1].open.as_str(), p.width), ("C:\\p\\a", 760.0));
     }
     #[test]
     fn exec_vars() {
@@ -1779,6 +1870,21 @@ mod tests {
     }
 
     #[test]
+    fn icon_plugins() {
+        let src = "name=图标\napi=6\nset=z | 样式 | text a.zip\nicons={@z}\nicon_app=chrome.exe | c.png\nicon_sys=bell | b.png\n";
+        let p = |id: &str, s: &str, sets: &[(String, String, String)]| Plugin::parse(id, PathBuf::new(), s.into(), sets);
+        let mut h = Host { list: vec![p("i", src, &[]), p("new", "api=99\nicons=a.zip", &[]), p("x", "text=a", &[])], ..Default::default() };
+        let on: Vec<String> = ["x", "new", "i"].map(String::from).to_vec();
+        let v = h.arts(&on);
+        assert_eq!((v.len(), v[0].id.as_str(), v[0].decl.zip.as_str(), v[0].decl.apps.len(), v[0].decl.sys.len()), (1, "i", "a.zip", 1, 1));
+        assert!(h.arts(&[]).is_empty() && h.list[0].plain() && !h.list[2].plain());
+        // 设置里换了另一包，要重新准备
+        assert!(h.set(&[("i".into(), "z".into(), "b.zip".into())]) && h.arts(&on)[0].decl.zip == "b.zip");
+        // 有问题也不在顶栏上占地方
+        h.list[0].err = "坏的".into();
+        assert!(h.list[0].plain());
+    }
+    #[test]
     fn writeback_actions_and_bar_icon() {
         let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";
         let sets = [("a".into(), "label".into(), "B | open=other.exe".into()), ("a".into(), "target".into(), "other.exe".into()), ("a".into(), "ic".into(), "E917".into())];
@@ -1830,5 +1936,22 @@ mod tests {
         let zh = Plugin::parse_in("zh", "a", PathBuf::new(), s2.into(), &[]);
         let en = Plugin::parse_in("en", "a", PathBuf::new(), s2.into(), &[]);
         assert_eq!((zh.fields[0].def.as_str(), en.fields[0].def.as_str()), ("soft", "soft"));
+    }
+
+    #[test]
+    fn field_opts_keep_and_prune() {
+        let s = "js=main.js\nset=cmd | 命令 | text\nset=sw | 开关 | switch 0\n";
+        let mut p = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        p.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
+        let mut n = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        n.keep(&mut p);
+        assert_eq!(n.field_opts.get("cmd").map(Vec::len), Some(1));
+        let mut narrowed = Plugin::parse_in("zh", "a", PathBuf::new(), "js=main.js\nset=sw | 开关 | switch 0\n".into(), &[]);
+        narrowed.keep(&mut n);
+        narrowed.field_opts.retain(|k, _| narrowed.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
+        assert!(narrowed.field_opts.is_empty());
+        n.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
+        n.reset();
+        assert!(n.field_opts.is_empty());
     }
 }

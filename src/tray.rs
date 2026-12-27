@@ -73,6 +73,31 @@ pub struct Icon {
     pub seat: Seat,
     /// 登记的时间；对账时补上的占位图标没有
     pub since: Option<Instant>,
+    pub wont: Wont,
+}
+
+/// 应用平时用哪张图：图标包只替换平时的那张。来消息、换状态时应用会换图，那时照它的显示
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Wont { usual: u64, now: u64, at: Option<Instant> }
+impl Wont {
+    /// 一张图连着显示这么久，就算平时的了（比如登录前后不一样）
+    const LONG: Duration = Duration::from_secs(600);
+    fn long(&self, t: Instant) -> bool { self.at.is_some_and(|a| t.saturating_duration_since(a) >= Self::LONG) }
+    /// 换成了这张图；0 是清空
+    fn see(&mut self, pic: u64, t: Instant) {
+        if pic == self.now && self.at.is_some() { return; }
+        if self.now != 0 && self.long(t) { self.usual = self.now; }
+        if self.usual == 0 { self.usual = pic; }
+        (self.now, self.at) = (pic, Some(t));
+    }
+    pub fn plain(&self, t: Instant) -> bool { self.now != 0 && (self.now == self.usual || self.long(t)) }
+}
+fn print_of(p: &(u32, Vec<u8>)) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if p.1.iter().all(|b| *b == 0) { return 0; }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.hash(&mut h);
+    h.finish().max(1)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -850,7 +875,7 @@ unsafe fn sync_slots(h: HWND) {
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat, since: i.since,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat, since: i.since, wont: i.wont,
     }).collect()
 }
 /// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
@@ -1182,6 +1207,13 @@ pub fn twin(i: &Icon, all: &[Icon]) -> bool { let k = i.key(); all.iter().filter
 pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { format!("{}（{}）", i.name(), i.seat.n) } else { i.name() } }
 
 impl Icon {
+    /// 应用给了一张图
+    pub fn show(&mut self, p: (u32, Vec<u8>)) {
+        if self.px.as_ref() == Some(&p) { return; }
+        self.wont.see(print_of(&p), Instant::now());
+        self.px = Some(p);
+        self.rev = REV.fetch_add(1, Ordering::Relaxed);
+    }
     /// 记住主人的选择用：程序文件名；读不到程序路径时用图标编号
     pub fn key(&self) -> String { match self.exe.rsplit('\\').next() { Some(n) if !n.is_empty() => n.to_lowercase(), _ => format!("#{}", self.uid) } }
     /// 单独指定这一个图标用的键。文件名里不会有冒号，不会和别的程序混淆
@@ -1261,10 +1293,7 @@ fn record(d: &TrayData) -> bool {
                 let px = if n.hicon == 0 { (i.rev != 0).then(|| (16, vec![0; 16 * 16 * 4])) } else { crate::gfx::hicon_pixels(HICON(n.hicon as i32 as isize as _)) };
                 if let Some(p) = px {
                     i.blank = p.1.iter().all(|b| *b == 0);
-                    if i.px.as_ref() != Some(&p) {
-                        i.px = Some(p);
-                        i.rev = REV.fetch_add(1, Ordering::Relaxed);
-                    }
+                    i.show(p);
                 }
             }
             if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
@@ -1673,7 +1702,10 @@ fn adopt(hwnd: isize, pid: u32, exe: &str, p: &Past) {
     let px = past_image(p).and_then(|b| crate::tasks::image_bytes(&b, 32)).or_else(|| crate::tasks::shell_icon(exe, 32));
     let Some(px) = px else { return };
     let uid = p.uid.filter(|_| p.guid.is_none()).unwrap_or(0);
+    let mut wont = Wont::default();
+    wont.see(print_of(&px), Instant::now());
     let x = Icon {
+        wont,
         hwnd, uid, guid: p.guid, tip: p.tip.clone(), promoted: promoted(exe, uid), px: Some(px), rev: REV.fetch_add(1, Ordering::Relaxed),
         exe: exe.to_string(), aumid: crate::tasks::process_aumid(pid).unwrap_or_default(), seat: Seat { pid, start: crate::tasks::start_of(pid), ..Default::default() }, ..Default::default()
     };
@@ -1780,6 +1812,30 @@ mod tests {
         let (t, mut s) = (Instant::now(), None);
         assert!(!blink(&mut s, t) && !blink(&mut s, t + Duration::from_secs(9)) && blink(&mut s, t + Duration::from_secs(10)));
         ICONS.lock().unwrap().retain(|i| i.uid != 77);
+    }
+    #[test]
+    fn usual_picture() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Wont::default();
+        assert!(!w.plain(t));
+        w.see(1, t);
+        assert!(w.plain(t));
+        // 闪头像、闪空白：照应用的显示，换回来又是平时的
+        for (k, p) in [(1, 2), (2, 0), (3, 2), (4, 0)] { w.see(p, at(k)); assert!(!w.plain(at(k)), "{p}"); }
+        w.see(1, at(5));
+        assert!(w.plain(at(5)));
+        // 换了一张一直用着的，成了新的平时；空白再久也不算
+        w.see(3, at(10));
+        assert!(!w.plain(at(609)) && w.plain(at(610)));
+        w.see(0, at(700));
+        assert!(!w.plain(at(9000)));
+        w.see(3, at(9001));
+        assert!(w.plain(at(9001)));
+        w.see(1, at(9002));
+        assert!(!w.plain(at(9002)));
+        assert_eq!(print_of(&(1, vec![0; 4])), 0);
+        assert_ne!(print_of(&(1, vec![1; 4])), print_of(&(1, vec![2; 4])));
     }
     #[test]
     fn asks_one_by_one() {

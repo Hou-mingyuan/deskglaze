@@ -73,10 +73,10 @@ fn ctl_id(i: u8) -> &'static str { CTLS.get(i as usize).map(|c| c.0).or_else(|| 
 fn find(s: &str, base: impl Fn(&str) -> Option<usize>) -> Option<u8> { let s = s.trim(); match s.strip_prefix('@') { Some(id) => own(id), None => base(s).map(|i| i as u8) } }
 
 /// 主题插件能改的外观选项（清单里写 look_名称=值）。只有长相，碰不到系统行为和隐私相关的开关
-const LOOKS: [&str; 52] = [
+const LOOKS: [&str; 53] = [
     "style", "alpha", "blur", "bar_style", "bar_alpha", "panel_style", "panel_alpha", "panel_radius", "apps_style", "apps_alpha", "apps_radius", "apps_icon", "edge", "shadow", "speed",
     "icon", "mag_scale", "magnify", "gap", "radius", "margin", "align", "dock_w", "dock_h", "dot_style", "dot_accent", "icon_look", "tile", "labels", "hover_box", "dim",
-    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "wobble", "apps_view", "apps_fx", "middle",
+    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "wobble", "apps_view", "apps_fx", "middle", "finish",
 ];
 /// 主人自己改过的外观项记在这个设置里：那几项不再听主题的
 const LOOK_OWN: &str = "#look";
@@ -97,6 +97,19 @@ pub const FROST: u8 = 0;
 pub const LIQUID: u8 = 1;
 pub const CLEAR: u8 = 2;
 pub const SOLID: u8 = 3;
+
+/// 底板的画法（finish），与材质无关。编号存在配置和主题里，只能往后加；0 是一直以来的样子
+pub const BOLD: u8 = 1;
+pub const NEON: u8 = 2;
+pub const BLEND: u8 = 3;
+pub const WIRE: u8 = 4;
+pub const LIFT: u8 = 5;
+/// Dock 没有整块底板，每个图标一块
+pub const TILES: u8 = 6;
+/// Dock 的底板只有下半截，图标立在上面
+pub const STAND: u8 = 7;
+pub const FLAT: u8 = 8;
+pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "finish.blend", "finish.wire", "finish.lift", "finish.tiles", "finish.shelf", "finish.flat"];
 
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
@@ -127,7 +140,7 @@ opts! {
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false,
+        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -142,11 +155,11 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4;
+        render = 0, 4; finish = 0, 9;
     }
 }
 
@@ -200,6 +213,8 @@ impl Opts {
             _ => crate::sys::dark(),
         }
     }
+    /// Dock 上默认的运行指示跟着底板的画法走；主人指定过的听主人的
+    pub fn dot(&self) -> u8 { match (self.dot_style, self.finish) { (0, BOLD) => 4, (0, NEON) => 2, (0, FLAT) => 3, (0, _) => 1, (k, _) => k } }
     /// 顶栏实际材质：(风格, 不透明度)
     pub fn bar_look(&self) -> (u8, f32) { if self.bar_style == 0 { (self.style, self.alpha) } else { (self.bar_style - 1, self.bar_alpha) } }
     /// 是否有任何地方用到系统模糊；都不用时不创建合成器，最省内存
@@ -686,7 +701,13 @@ impl Config {
     }
     pub fn group_take(&mut self, name: &str, t: &str) { if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) { g.items.retain(|x| x != t); } }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
-    pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
+    pub fn apps_key(&self) -> &str { self.hotkey_of(":apps") }
+    pub fn hotkey_of(&self, target: &str) -> &str { self.hotkeys.iter().find(|h| h.target == target).map(|h| h.keys.as_str()).unwrap_or("") }
+    pub fn set_hotkey(&mut self, target: &str, keys: &str) {
+        self.hotkeys.retain(|h| h.target != target);
+        let k = keys.trim();
+        if !k.is_empty() { self.hotkeys.push(Hotkey { keys: k.into(), target: target.into(), args: String::new() }); }
+    }
     /// 记下某个托盘图标常驻或收起
     pub fn set_tray_keep(&mut self, k: &str, on: bool) {
         self.trays.retain(|t| t.0 != k);

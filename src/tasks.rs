@@ -356,9 +356,37 @@ pub fn activate(h: isize) {
         // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
         // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
+        let was = GetForegroundWindow();
         if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
-        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+        if SetForegroundWindow(w).as_bool() { return; }
+        if !IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return; }
+        // 还原是异步的，窗口这时可能还最小化着。SwitchToThisWindow 会再还原它一次：第一次回到最大化，
+        // 第二次就把最大化取消了，窗口莫名变小。所以等它露面再切；等的时候主人切到了别处就算了
+        let (was, asked) = (was.0 as isize, windows::Win32::System::SystemInformation::GetTickCount());
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !IsIconic(hw(h)).as_bool() { break; }
+            }
+            if !IsIconic(hw(h)).as_bool() && left_behind(h, was, asked) { front(h); }
+        });
     }
+}
+/// 请求还原之后窗口没到前台，该再切一次。was、asked：请求那一刻的前台窗口和时间。
+/// 前台换成了别的窗口时，看主人动没动过键盘鼠标：动过，多半是自己切走的，不拉回来；
+/// 没动过，是收起、还原途中系统自己挑的下一个窗口，不能让要还原的窗口留在它后面
+pub fn left_behind(h: isize, was: isize, asked: u32) -> bool {
+    let now = unsafe { GetForegroundWindow() };
+    // 它自己弹出的对话框在前面，不算
+    let own = !now.0.is_null() && unsafe { GetAncestor(now, GA_ROOTOWNER) } == hw(h);
+    let (at, _) = crate::sys::last_input();
+    stuck(now.0 as isize, was, h, own, at.wrapping_sub(asked) as i32 > 0)
+}
+fn stuck(now: isize, was: isize, h: isize, own: bool, touched: bool) -> bool { now != h && !own && (now == 0 || now == was || !touched) }
+/// 把已经露面的窗口切到前台，不动它的位置和大小
+pub fn front(h: isize) {
+    let w = hw(h);
+    unsafe { if !IsIconic(w).as_bool() && !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); } }
 }
 
 /// 窗口用来判断所在位置的矩形：最小化时用还原后的普通位置
@@ -402,6 +430,15 @@ fn bring_back(h: HWND) {
     unsafe {
         // 下面几步都要等窗口自己处理，没响应的不碰
         if IsHungAppWindow(h).as_bool() { return; }
+        // 正在还原的窗口有一瞬间已经不算最小化、坐标却还停在屏幕外，大小也还是最小化时的一小条。
+        // 这时照着搬，窗口就被改成那么小。还原后的位置在屏幕里的，过一会儿再看一眼是不是真丢了
+        if !IsIconic(h).as_bool() {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if !lost(h) { return; }
+            }
+        }
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
@@ -832,6 +869,34 @@ fn appsfolder_exe(t: &str) -> Option<String> {
     }
 }
 
+/// 解析应用目标对应的本地文件路径，用于右键「打开文件位置」；UWP 商店应用等无本地路径时返回 None
+pub fn reveal_path(t: &str) -> Option<String> {
+    if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
+        if a.contains('!') { return None; }
+        let p = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(t), None).ok().and_then(|it| {
+                let raw = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0 as _));
+                s
+            })
+        };
+        if let Some(path) = p.map(|s| env_path(&s)).filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
+            return Some(path);
+        }
+        let fallback = env_path(a);
+        if std::path::Path::new(&fallback).exists() {
+            return Some(fallback);
+        }
+        return None;
+    }
+    let path = env_path(t);
+    if !path.is_empty() && std::path::Path::new(&path).exists() {
+        return Some(path);
+    }
+    None
+}
+
 /// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
 pub fn aumid_exe(aumid: &str) -> Option<String> {
     if aumid.is_empty() || aumid.contains('!') { return None; }
@@ -995,6 +1060,31 @@ pub fn launch(target: &str, args: &str) {
     });
 }
 
+/// 托盘图标属于 exe，要打开它的界面时该启动哪个。apps 是开始菜单里各应用的程序路径：
+/// 有它自己就是它；没有时，同一个文件夹里正好只有一个应用，那就是它的主程序；拿不准的仍用它自己
+fn tray_main<'a>(exe: &'a str, apps: &'a [String]) -> &'a str {
+    if apps.iter().any(|a| a.eq_ignore_ascii_case(exe)) { return exe; }
+    let dir = |p: &str| p.rsplit_once('\\').map(|x| x.0.to_lowercase()).unwrap_or_default();
+    let d = dir(exe);
+    let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()).to_lowercase();
+    // 系统文件夹里的程序彼此无关
+    if d.is_empty() || d == win || d.starts_with(&format!("{win}\\")) { return exe; }
+    let mut same = apps.iter().filter(|a| a.to_lowercase().ends_with(".exe") && dir(a) == d);
+    match same.next() { Some(a) if same.all(|b| b.eq_ignore_ascii_case(a)) => a, _ => exe }
+}
+/// 打开托盘图标对应的应用。应用列表平时不在内存里，现查；要问 Shell，放在工作线程
+pub fn open_tray_app(exe: String) {
+    // 和 launch 一样，趁刚收到点击先放行前台权限
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        // 带参数的入口（如「火绒日志」）没有 exe，不算主程序
+        let apps: Vec<String> = all_apps().iter().filter(|a| a.tier == 0 && !a.exe.is_empty()).filter_map(|a| reveal_path(&a.target)).collect();
+        launch(tray_main(&exe, &apps), "");
+        unsafe { CoUninitialize(); }
+    });
+}
+
 pub fn recycle(files: &[String], ui: HWND) {
     let mut from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     from.push(0);
@@ -1075,6 +1165,13 @@ pub fn gone(p: &str) -> bool {
     b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !std::path::Path::new(p).exists()
 }
 pub fn all_apps() -> Vec<crate::launcher::Item> {
+    let mut v: Vec<_> = app_list().into_iter().map(|x| x.0).collect();
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v.dedup_by(|a, b| a.target == b.target);
+    v
+}
+/// (应用, 指向的程序, 参数)
+pub fn app_list() -> Vec<(crate::launcher::Item, String, String)> {
     let mut v = vec![];
     unsafe {
         let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return vec![] };
@@ -1096,10 +1193,17 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
         }
     }
     crate::launcher::demote(&mut v);
-    let mut v: Vec<_> = v.into_iter().map(|x| x.0).collect();
-    v.sort_by_key(|a| a.name.to_lowercase());
-    v.dedup_by(|a, b| a.target == b.target);
     v
+}
+/// 快捷方式的信息；文件不在时为 None
+pub fn link_info(f: &str) -> Option<crate::startpins::Link> {
+    if !std::path::Path::new(f).is_file() { return None; }
+    unsafe {
+        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(f), None).ok()?;
+        let own = |p: PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
+        let prop = |k: &PROPERTYKEY| it.GetString(k).map(own).unwrap_or_default();
+        Some((it.GetDisplayName(SIGDN_NORMALDISPLAY).map(own).ok()?, prop(&PKEY_AppUserModel_ID), prop(&PKEY_Link_TargetParsingPath), prop(&PKEY_Link_Arguments)))
+    }
 }
 
 const SHOT_W: u32 = 448;
@@ -1516,6 +1620,15 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restore_keeps_the_window_you_moved_to() {
+        // 前台没变过，或者空着：再切一次
+        assert!(stuck(1, 1, 7, false, true) && stuck(0, 1, 7, false, true));
+        // 没人动过键鼠，前台却成了别的窗口：是系统挑的，也要切
+        assert!(stuck(2, 1, 7, false, false));
+        // 已经在前台，主人切到了别处，或者前面的是它自己的对话框
+        assert!(!stuck(7, 1, 7, false, false) && !stuck(2, 1, 7, false, true) && !stuck(3, 1, 7, true, false));
+    }
     #[test]
     fn system_entries() {
         for c in [":desktop", ":shot", ":record", ":cast"] { assert_eq!(entry(c).unwrap().1[0], VK_LWIN, "{c}"); }
@@ -2059,5 +2172,30 @@ mod prog_tests {
         let (n, o) = r.unwrap();
         assert_eq!((n, o.len()), (32, px.len()));
         assert!(o.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 2));
+    }
+
+    #[test]
+    fn tray_program_opens_its_main_program() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (tray, main) = ("C:\\Program Files\\Huorong\\Sysdiag\\bin\\HipsTray.exe", "C:\\Program Files\\Huorong\\Sysdiag\\bin\\HipsMain.exe");
+        // 同一个程序有两个入口也算一个
+        assert_eq!(tray_main(tray, &v(&["C:\\a\\b.exe", main, &main.to_uppercase()])), main);
+        // 开始菜单里就是它自己；旁边有好几个应用；一个也没有：都用它自己
+        assert_eq!(tray_main(tray, &v(&[main, tray])), tray);
+        assert_eq!(tray_main(tray, &v(&[main, "C:\\Program Files\\Huorong\\Sysdiag\\bin\\Other.exe"])), tray);
+        assert_eq!(tray_main(tray, &v(&["C:\\a\\b.exe"])), tray);
+        let sys = format!("{}\\System32\\", std::env::var("SystemRoot").unwrap());
+        let (a, b) = (format!("{sys}x.exe"), format!("{sys}notepad.exe"));
+        assert_eq!(tray_main(&a, &[b]), a);
+    }
+
+    #[test]
+    fn reveal_path_resolves_local_and_skips_uwp() {
+        assert_eq!(reveal_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        assert_eq!(reveal_path("shell:AppsFolder\\nonexistent-app-id-12345"), None);
+        let exe = std::env::current_exe().unwrap();
+        let exe_s = exe.to_string_lossy().into_owned();
+        assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
+        assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
     }
 }
