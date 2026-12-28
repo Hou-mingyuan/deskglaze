@@ -61,6 +61,36 @@ jobs:
           name: ${{ matrix.arch }}
           path: DeskGlaze-*.zip
           if-no-files-found: error
+  # 用同一个 Inno Setup 安装包同时携带 x64 与 arm64，按目标机器架构自动安装原生版本
+  installer:
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: zips
+          merge-multiple: true
+      - name: 打包安装包
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          Expand-Archive "zips/DeskGlaze-$env:GITHUB_REF_NAME-x64.zip" -DestinationPath stage/x64
+          Expand-Archive "zips/DeskGlaze-$env:GITHUB_REF_NAME-arm64.zip" -DestinationPath stage/arm64
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$v" "/DAppTag=$env:GITHUB_REF_NAME" "/DX64Dir=$PWD\stage\x64\DeskGlaze" "/DArm64Dir=$PWD\stage\arm64\DeskGlaze" "/O$PWD\out" dist/installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $f = Get-Item "out/DeskGlaze-$env:GITHUB_REF_NAME-setup.exe"
+          if ($f.Length -le 0 -or $f.Length -gt 32MB) { throw "安装包大小异常：$($f.Length)" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer
+          path: out/DeskGlaze-*-setup.exe
+          if-no-files-found: error
   # 旧版本能不能打开商店、能不能更新到这个版本，只有它们自己的代码说了算
   compat:
     needs: build
@@ -84,7 +114,7 @@ jobs:
       - run: curl.exe -sfL --retry 3 -o index.txt https://raw.githubusercontent.com/perfree/deskglaze-plugins/main/index.txt
       - run: node tools/release/compat.mjs --only ${{ matrix.tag }} --index index.txt --dir zips --tag $env:GITHUB_REF_NAME --arch x64,arm64
   release:
-    needs: [build, compat]
+    needs: [build, compat, installer]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -105,8 +135,8 @@ jobs:
           git fetch --force origin "refs/tags/${env:GITHUB_REF_NAME}:refs/tags/${env:GITHUB_REF_NAME}"
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           git tag -l --format='%(contents)' $env:GITHUB_REF_NAME | Set-Content notes.md -Encoding utf8
-          # 在线更新靠这两个文件名找到各自架构的包，不要改
-          gh release create $env:GITHUB_REF_NAME "zips/DeskGlaze-$env:GITHUB_REF_NAME-x64.zip" "zips/DeskGlaze-$env:GITHUB_REF_NAME-arm64.zip" --verify-tag --title "DeskGlaze $env:GITHUB_REF_NAME" --notes-file notes.md
+          # 在线更新靠这两个 zip 文件名找到各自架构的包，不要改；setup.exe 为双架构安装包
+          gh release create $env:GITHUB_REF_NAME "zips/DeskGlaze-$env:GITHUB_REF_NAME-x64.zip" "zips/DeskGlaze-$env:GITHUB_REF_NAME-arm64.zip" "zips/DeskGlaze-$env:GITHUB_REF_NAME-setup.exe" --verify-tag --title "DeskGlaze $env:GITHUB_REF_NAME" --notes-file notes.md
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
   # 没成也不影响已经发布的 GitHub 版本；手动运行 distribute 补上
   distribute:

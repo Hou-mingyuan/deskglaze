@@ -1,149 +1,143 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="DeskGlaze 琉璃桌面" width="100%">
+<p><img src="assets/banner.webp" width="100%" alt="DeskGlaze 琉璃桌面，湖面壁纸上的透明顶栏与悬浮 Dock"></p>
 
-<br>
+**用 Dock 和顶栏定制 Windows 10 / 11 桌面，也可以保留系统任务栏。**
 
-**可自由定制的 Windows 10 / 11 桌面外壳：用 Dock + 顶栏替代系统任务栏，外观随心调，功能可用插件扩展。**
+[**下载 DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) · [English](README.en.md)
 
-*A customizable desktop shell for Windows 10 / 11: a Dock and top bar that replace the taskbar, with adjustable looks and plugin support.*
-
-<br>
-
-[![License](https://img.shields.io/github/license/perfree/deskglaze?style=for-the-badge&color=7a5cff)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/perfree/deskglaze?style=for-the-badge&logo=github&color=e0489b)](https://github.com/perfree/deskglaze/stargazers)
-[![Last commit](https://img.shields.io/github/last-commit/perfree/deskglaze?style=for-the-badge&color=17a854)](https://github.com/perfree/deskglaze/commits/main)
-<br>
-![Windows 10 / 11](https://img.shields.io/badge/Windows_10%20%2F%2011-0078D4?style=for-the-badge)
-![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
-![Win32](https://img.shields.io/badge/纯_Win32-0d6e84?style=for-the-badge)
-
-### 🌏 **简体中文** ｜ [English](README.en.md)
-
-[✨ 功能](#-功能) · [🚀 使用](#-使用) · [🧩 插件](#-插件) · [🎨 自定义](#-自定义) · [🗺️ 计划](#%EF%B8%8F-计划) · [🔨 构建](#-构建)
+[快速上手](#快速上手) · [常用设置](#常用设置) · [插件](#插件) · [更新与备份](#更新与备份) · [源码构建](#从源码构建)
 
 </div>
 
----
+## 界面预览
 
-https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
+右键点击 Dock 或顶栏的空白处，打开「DeskGlaze 设置 → 外观」。卡片会用你的壁纸和 Dock 图标展示效果。**鼠标悬停预览，单击才会应用。**
 
-## 💎 亮点
+### 布局
 
-| | |
-| :---: | --- |
-| 🪶 **轻巧** | Rust + 纯 Win32，单个 exe，不到 4 MB，无需安装 |
-| 🫧 **通透** | 液态玻璃、毛玻璃、透明、纯色，自带 23 套风格、12 种布局 |
-| 🖥️ **多屏** | 每块屏都有自己的顶栏和 Dock，可分别开关；支持 x64 和 ARM64 |
-| 🧩 **可扩展** | 一个 `plugin.ini` 就是一个插件，可以在线安装 |
-| 🛟 **安全** | 不注入、不结束 Explorer，不修改 Shell 注册表（接管通知横幅时会改各应用的横幅开关，退出即还原）；异常结束时自动恢复系统任务栏 |
+macOS 布局把 Dock 放在底部中央，Ubuntu 把它移到左侧，给文档多留一点高度。想看每个窗口的标题，可以选「经典任务栏」。切换布局时会保留固定的应用。
 
-## ✨ 功能
+![浅色模式下，鼠标依次划过 macOS、Windows、Ubuntu 等布局，预览顶栏、任务栏和 Dock 的位置](assets/layout-zh.gif)
 
-- 🚢 **Dock**：放大动画、运行指示、窗口预览（停在预览上可看完整窗口）、任务进度条与角标（可改为显示应用自己的角标图标和动画）、最近文件（跳转列表）、右键菜单（含结束任务）、拖拽排序、把图标拖到另一个上停一下合成分组，点开成扇形、拖入固定、向上拖出移除、拖文件到图标打开、拖着停在图标上切到它的窗口、回收站；自动隐藏可选总是、窗口最大化或全屏时、被窗口挡住时
-- 🎨 **风格**：4 种材质、23 套预设；12 套配色（Nord、Catppuccin、Dracula、Gruvbox、Tokyo Night、Rosé Pine 等），各有深浅两版；浅色 / 深色 / 跟随系统 / 夜间自动；强调色可从壁纸自动取色；图标可变黑白、染色或淡雅；运行指示样式、边框、阴影、字体；三个槽位保存整套方案
-- 💧 **真正的液态玻璃**（可选，默认关闭）：用显卡实时折射窗口后面的画面，边缘弯折并带轻微色散；画面不变时不重绘
-- 🧭 **布局预设**：macOS、Windows 11 / 10、经典任务栏、Ubuntu、GNOME、ChromeOS、elementary、Linux Mint、右侧 Dock、触控、紧凑，一键切换，可退回
-- 🔍 **应用面板**：常用 / 全部 / 字母 / 类型四种分类，还可以自建分组放文件、文件夹和应用，搜索支持全拼、首字母和混合输入（wx、weixin、微信都能搜到微信），网格、列表、全屏、开始菜单、分栏、紧凑列表、聚焦搜索七种样式；图标悬浮动画可选放大、上浮、弹跳或仅高亮；只列应用程序，不混入卸载程序、文档和网址
-- 🪄 **动画**：面板、菜单、设置窗口和横幅打开、关闭时滑动并淡入淡出（默认开启）；窗口打开、关闭、最小化、还原时的神奇效果（默认开启），Dock 在左右两侧时横着收，自动隐藏时会探出来接住，拖动窗口时晃动（默认关闭）
-- 📏 **顶栏**：可放在顶部或作为底部任务栏；开始按钮、任务图标、当前应用菜单、托盘图标、输入法（带各输入法自己的图标）、电池、网络、音量、时钟（点开是带农历和节日的日历，可关）、虚拟桌面；托盘图标可逐个设为常驻或收进「更多」，同一程序开了几份（如两个微信）也能分开设，并可在设置中开启托盘拖动排序与跨栏拖入拖出；左上角可显示当前用户的头像和名称（默认关闭）；任务图标和窗口按钮可拖动排序；可分组成胶囊；可在窗口最大化或全屏时自动隐藏
-- 📊 **资源监视**：处理器（含每个核心）、内存、显卡、网络、磁盘、电池和占用最多的应用；从控制中心或 `sysmon` 插件打开，关闭后不采样
-- 🖥️ **多显示器**：每块屏都有自己的顶栏和 Dock，可分别开关；Dock 默认只列出本屏的窗口；各屏独立处理缩放、壁纸和全屏。在「设置 → 系统 → 显示器」里调整
-- 🗂️ **虚拟桌面**：Dock 和任务图标默认列出所有虚拟桌面的窗口；在「设置 → Dock → 显示内容」（没开 Dock 时在「设置 → 顶栏」）里可以改成只显示当前桌面的（正在闪烁提醒的除外），和系统任务栏一样
-- 🖱️ **触发角**：鼠标停在屏幕四角时打开应用面板、控制中心、通知中心、任务视图、显示桌面、锁屏等（默认关闭）
-- 🎛️ **控制中心**：Wi-Fi、蓝牙、深色模式、亮度、音量与输出设备、媒体控制、电池详情（含蓝牙鼠标、耳机的电量）、资源占用等 30 个模块，显示哪些、顺序如何都可自定义；点 Wi-Fi 图标开关，点旁边选择网络、输入密码，只在面板打开时扫描
-- 🏝️ **灵动岛**：由插件提供（在「设置 → 插件 → 插件商店」里安装），多个活动同时显示：音乐与歌词（音乐条随声音律动，可拖动进度）、倒计时、秒表、下载进度、麦克风与摄像头占用；平常左右两格可选时钟、日期、天气、处理器、内存、电量；顶栏有底色时自动融入；关掉「平常也显示」后只留一条细线，鼠标靠近就展开；没有活动时悬停也能展开，里面有倒计时、剪贴板记录（只在内存里）、文件暂存和最近 5 条通知；音量、充电、低电量、耳机切换、断网、大写锁定、勿扰等提示，每项都有开关
-- 🔔 **通知**：横幅、独立的通知中心（按应用堆叠、展开、清除、单独静音）；微信、飞书这类不发系统通知的应用，图标闪烁时也会提醒有新消息。需要在 Windows「设置 → 隐私 → 通知」中允许；未允许时继续使用系统通知
-- ⬇️ **在线更新**：默认每小时向 GitHub 查一次新版本，同一个版本一天只提醒一次，点了才下载和安装；直连不通时自动改用加速地址，下载后核对 SHA-256，新版本打不开会换回旧版。可在「设置 → 系统 → 更新」里关闭
-- 🌍 **多语言**：简体中文和英文，默认跟随系统，也可在「设置 → 系统 → 语言」里选；翻译在 `lang/` 里，一种语言一个文件，`%APPDATA%\DeskGlaze\lang\` 里的同名文件可以覆盖个别条目
-- ⚙️ **设置窗口**：可拖边调大小、最小化、最大化；左上角可搜索设置（支持拼音，`Ctrl+F`），点结果直接跳过去；插件有各自的设置页
+### 整套风格
 
-## 🚀 使用
+「分离磁贴」给每个图标单独加一块底板，「底座」让整排图标立在玻璃台上。内置 **23 套风格、12 套配色**。从「悬浮岛」开始的 8 套风格会保留当前配色。
 
-| 操作 | 方法 |
+![浅色模式下，鼠标划过分离磁贴、底座、悬浮岛、霓虹等风格，Dock 图标依次弹起](assets/style-zh.gif)
+
+在「外观 → 整套风格」下方的「我的方案」里，可以保存三套设置，包括布局、风格、固定的应用和启用的插件。试新搭配前先存一套，随时可以切回来。
+
+## 快速上手
+
+1. 在 **Windows 11 或 Windows 10 22H2** 上，从 [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) 下载压缩包。大多数电脑选 `x64.zip`，Windows on ARM 设备选 `arm64.zip`。
+2. **完整解压**，保留同目录的 `恢复系统任务栏.cmd`，双击 `deskglaze.exe`。默认会隐藏 Windows 任务栏，显示顶栏和 Dock。
+3. 首次运行时，Windows 可能询问是否安装管理员助手。它让 DeskGlaze 能控制以管理员身份运行的窗口。选「否」仍可正常使用，之后可在「设置 → 系统 → 常规」中开启。
+
+| 想做什么 | 操作 |
 | --- | --- |
-| ▶️ 启动 | 双击 `deskglaze.exe`（系统任务栏会隐藏） |
-| ⏹️ 退出并恢复任务栏 | 顶栏最左侧图标 → 退出并恢复系统任务栏 |
-| 🛟 **应急恢复** | 双击 `恢复系统任务栏.cmd`（与 exe 放在同一文件夹），或运行 `deskglaze.exe --restore` |
-| 🛡️ 控制管理员窗口 | 默认开启，首次启动会弹出一次 UAC；点「否」则自动关闭，之后可在 设置 → 系统 中重新打开 |
-| 🔁 开机自启 | 设置中打开「登录时自动启动」（默认关闭）；用计划任务实现，不必排在其他自启软件后面 |
+| 保留 Windows 任务栏 | 在「外观 → 布局」选「系统任务栏」，Dock 会叠在系统任务栏上方。没有这个预设时，在「系统 → 常规」关闭「隐藏系统任务栏」 |
+| 找到某项设置 | 在设置窗口按 `Ctrl+F`，输入名称或拼音。界面支持简体中文和英文，可在「系统 → 常规」切换 |
+| 登录时启动 | 在「系统 → 常规」开启「登录时自动启动」 |
+| 退出并恢复任务栏 | 右键点击 Dock 或顶栏空白处，选择「退出并恢复系统任务栏」 |
+| **任务栏没有恢复** | 双击 `恢复系统任务栏.cmd`，或在程序目录的 PowerShell 中运行 `.\deskglaze.exe --restore` |
 
-到 [Releases](https://github.com/perfree/deskglaze/releases/latest) 下载 `DeskGlaze-…-x64.zip`（ARM 处理器的电脑选 `arm64`），**整个解压**后运行。程序没有代码签名，首次运行时 Windows 可能会提醒，点「更多信息 → 仍要运行」。也可以[自行构建](#-构建)。
+> 本文和动图对应 `main` 分支。[v0.2.5](https://github.com/perfree/deskglaze/releases/tag/v0.2.5) 有 12 种布局。第 13 种「系统任务栏」布局、窗口切换器和 WebDAV 备份等功能在此后加入。
 
-## 🧩 插件
+## 常用设置
 
-插件可以显示在顶栏、Dock 或灵动岛。最简单的插件只要几行：
+| 入口 | 可以做什么 |
+| --- | --- |
+| Dock | 拖入应用、文件夹或网址快捷方式来固定。拖到另一个图标上停一下可合成分组。悬停查看窗口预览，支持系统媒体控制的应用还能直接暂停、切歌 |
+| Dock → 行为 | 调整放大倍率，设置滚轮切换同一应用的窗口，或让 Dock 在窗口最大化、全屏或遮挡它时收起 |
+| 顶栏 → 模块位置 | 把开始按钮、任务图标、托盘、时钟和插件拖到左、中、右侧，或隐藏不需要的模块 |
+| 应用面板 | 在网格、列表、全屏、开始菜单、分栏、紧凑列表和聚焦搜索之间切换。用 `wx`、`weixin` 或「微信」搜索，也可以把应用、文件和文件夹放进同一分组 |
+| 窗口切换 | 开启实验性的 `Alt+Tab` 卡片切换器，调整卡片大小和行列数。默认关闭，可在全屏应用中交还给 Windows |
+| 外观 → 材质与边缘 | 调整玻璃、透明度、阴影方向和距离。「真正的液态玻璃」默认关闭，实时折射需要 Windows 11、支持的显卡和系统透明效果，Windows 10 使用毛玻璃 |
+| 系统 → 动画 | 调整动画速度，开关窗口最小化和还原时的「神奇效果」、拖动时的晃动效果 |
+| 系统 → 显示器 | 连接多台显示器时，分别开关每块屏的顶栏和 Dock，指定托盘、灵动岛和通知出现在哪一块屏上 |
+
+**只用 Dock** 时，可在「顶栏」关闭「显示顶栏」，再到「Dock → 显示内容」开启「没有顶栏时显示托盘和插件」。同一页也可以让 Dock 只列出当前虚拟桌面的窗口。
+
+**控制中心**可调整 Wi-Fi、蓝牙、亮度、音量和输出设备。点开资源监视可以按 CPU 或内存占用查看应用，确认后结束任务。
+
+**通知中心**按应用整理通知。读取系统通知需要 Windows 的通知访问权限。启用「用 Dock 样式显示通知」后，DeskGlaze 会暂时关闭相应应用的系统横幅，关闭该选项或退出时恢复。
+
+<details>
+<summary>快捷键、触发角和 config.ini 示例</summary>
+
+在「设置 → 快捷键」中，可以让单按 `Win` 打开应用面板，`Win+D` 等组合键仍然可用。也可以双击 `Ctrl`、`Alt` 或 `Shift` 打开指定样式的面板，或把控制中心、任务视图等操作分配给屏幕四角。
+
+在「系统 → 常规 → 编辑配置文件」中添加以下几行，保存后点击「重新载入」。
+
+```ini
+hotkey=ctrl+alt+t|wt.exe
+hotkey=ctrl+alt+f|:apps:6
+hotkey=ctrl+alt+m|:monitor
+```
+
+这三组快捷键分别打开 Windows 终端、聚焦搜索和资源监视。`:apps:6` 只影响这一次打开。其他目标包括 `:settings`、`:control`、`:calendar`、`:notes` 和 `:plugin:插件ID`。
+
+</details>
+
+## 插件
+
+主程序不预装插件。在「设置 → 插件 → 插件商店」搜索天气、歌词、待办、灵动岛等插件。**安装后回到「插件」页手动启用**，也可以在这里配置和更新。会运行脚本的插件具有当前用户的权限，请确认来源可信。
+
+- **灵动岛**可以显示音乐、歌词、计时器和下载进度。开启「同时显示几个活动」后，收起时也能并排查看。
+- **桌面小组件**拖动时会互相吸附。按住 `Alt` 拖动可暂时取消吸附，按住 `Ctrl` 点选多个组件后可右键对齐或等距排列。
+
+<details>
+<summary>写一个显示 CPU 和内存占用的顶栏插件</summary>
+
+新建 `%APPDATA%\DeskGlaze\plugins\my-stats\plugin.ini`，用 UTF-8 保存以下内容，然后在「设置 → 插件」点「重新载入」并启用它。
 
 ```ini
 name=系统监视
 icon=E9D9
-text={cpu}%  {mem}%
+text=CPU {cpu}%  RAM {mem}%
 every=2
 menu=任务管理器 | open=taskmgr.exe
 ```
 
-主程序不带插件。打开「设置 → 插件 → 插件商店」，点一下就能安装和更新：灵动岛、天气、农历日历、待办清单、网速、系统监视、正在播放、顶栏歌词、快捷入口、Dock 时钟等，可以按分类浏览或搜索。装好后默认不启用。显示网速的插件都能在自己的设置页里选看哪块网卡，默认是正在上网的那块。列表实时来自[插件仓库](https://github.com/perfree/deskglaze-plugins)；下载慢时可以换成 jsDelivr、加速站或自己填的加速地址，文件都会核对校验值，不一致就不安装。
+更多例子见[桌面时钟](examples/plugins/desk-clock)、[应用搜索](examples/plugins/js-search)、[和 Dock 图标互动](examples/plugins/dock-paw)、[主题](examples/plugins/theme-paper)和[图标包](examples/plugins/icon-pack)。开发文档包括[插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)、[JS 插件与界面扩展](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md)和[托盘子窗口插槽](docs/slot-plugin-guide.md)。
 
-插件也可以用脚本做自己的面板：输出几行文字描述标题、列表、图表、按钮和输入框，主程序负责排版绘制，外观自动跟随主题。
+</details>
 
-插件还能在有事情进行时出现在灵动岛上，比如番茄钟计时的时候：展开后可以直接点按钮，谁占住胶囊、哪些插件能上岛都由你决定。需要先启用「灵动岛」插件。
+欢迎到[插件仓库](https://github.com/perfree/deskglaze-plugins)分享自己的插件。
 
-想做得更多，可以写 JS 插件：主程序自带引擎，点击立刻有反应，能联网、保存数据，可以放到顶栏任意位置、代替内置模块、进控制中心、往应用搜索里加结果；面板有开关、滑块、分栏和自由绘制的画布。只写几行外观选项就是一个主题，放一个图片压缩包就是一个图标包（见 [icon-pack](examples/plugins/icon-pack/plugin.ini)），停用后恢复原样。改了文件自动重新载入。写法见 [JS 插件、主题和界面扩展](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md)，例子在 [examples/plugins](examples/plugins)。
+## 更新与备份
 
-📖 其他写法见 [插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)。写好的插件欢迎提交到[插件仓库](https://github.com/perfree/deskglaze-plugins)，分享给大家。
+- **更新**　「设置 → 系统 → 更新」会检查主程序和已启用的插件。程序会验证[更新清单和插件目录的签名](docs/distribution.md)，你确认后才下载安装。手动更新时先退出，再解压覆盖原目录。
+- **备份**　「系统 → 常规」可以导出和导入设置，包含插件、插件数据和自定义图标。备份可能含有插件密钥，请妥善保管。导入会替换当前设置。
+- **换电脑**　可手动上传到自己的 WebDAV 网盘或 NAS，再从另一台电脑恢复。云端只保留最近一次上传的备份，两台电脑不会自动同步。
+- **反馈问题**　配置和日志位于 `%APPDATA%\DeskGlaze\`。「系统 → 反馈问题」可以整理版本、系统信息和可选的日志。请在打开的 GitHub 页面检查内容，再提交 [Issue](https://github.com/perfree/deskglaze/issues)。
 
-## 🎨 自定义
+## 从源码构建
 
-顶栏最左侧图标 → 设置，或右键 Dock 空白处。
+DeskGlaze 使用 Rust 和 Win32 开发。在 Windows 上安装 [Rust](https://rustup.rs/) 的 MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。
 
-- **Dock**：底部 / 左侧 / 右侧或隐藏；图标大小、宽度、高度、间距、圆角、边距、对齐、放大倍数、中键动作；应用按钮放最前或最后；没在运行的应用可变淡；点固定的文件夹可展开里面的内容；右键图标可更换图片
-- **图标**：Dock、应用面板、回收站、系统标志、控制中心等都可更换；把与应用同名的图片放进图标文件夹会自动使用；也可以用图标包插件整套更换；可统一成圆角方块
-- **顶栏颜色**：透明时文字按壁纸明暗自动变黑或变白；窗口最大化时可选不变（同 macOS）、加深、跟随窗口颜色、黑色
-- **顶栏**：每个模块可拖到左 / 中 / 右或隐藏，并可拖动调整顺序；高度、宽度、悬浮、圆角、字号、时间格式、时间旁显示农历、文字加粗、托盘图标数量；顶栏和 Dock 上的插件按住拖动就能调整先后，也可以在「设置 → 插件」里拖；滚轮和双击空白处的动作
-- **面板**：控制中心、通知中心、日历、菜单和应用面板的材质、浓度、圆角；应用面板可单独设置布局、大小和图标
-- **通知**：横幅位置、停留时间、勿扰
-- **快捷键**：在 `config.ini` 中添加，如 `hotkey=ctrl+alt+t|wt.exe`；目标还可以写 `:apps`、`:apps:样式`（0 网格、1 列表、2 全屏、3 开始菜单、4 分栏、5 紧凑列表、6 聚焦搜索，只影响这一次打开）、`:control`、`:monitor`、`:settings`、`:autohide`，或用 `:plugin:插件id` 打开某个插件的面板。在「设置 → 快捷键」里选「Win 键」（即 `hotkey=win|:apps`），单按 Win 键就打开应用面板，不再弹出系统开始菜单，Win+D 等组合键不受影响
-
-配置和日志在 `%APPDATA%\DeskGlaze\`。
-
-遇到问题可以在「设置 → 系统 → 反馈问题」里描述，会自动带上版本、系统信息和最近的日志（已去掉用户名等个人信息），并打开填好的 GitHub 页面，由你确认后提交；程序不会自己上传任何内容。
-
-## 🗺️ 计划
-
-- [x] 底部 Dock + 顶栏
-- [x] 插件系统
-- [x] 布局预设：经典任务栏、侧边 Dock 等
-- [x] 多显示器
-- [x] 在线更新
-- [x] ARM64 版本
-- [ ] **更多美化模块**：系统终端、窗口标题栏与关闭按钮等，作为独立的可选模块提供
-
-## 🔨 构建
-
-需要 Windows 11 或 Windows 10 22H2，以及 [Rust](https://rustup.rs/)。
-
-```sh
+```powershell
 git clone https://github.com/perfree/deskglaze.git
 cd deskglaze
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
-生成的程序是 `target\release\deskglaze.exe`。把它和 `dist\恢复系统任务栏.cmd` 放在同一文件夹即可使用。
+将 `target\release\deskglaze.exe` 和 [`dist\恢复系统任务栏.cmd`](dist/恢复系统任务栏.cmd) 放在同一目录。界面翻译位于 [lang](lang)，本地可在 `%APPDATA%\DeskGlaze\lang\` 下用同名文件覆盖部分条目。
 
-## 💖 致谢
+## 贡献者
 
-设计时参考了 MacDock、glassbar、WiMac、AetherShell、ManagedShell、RetroBar 的公开思路，未复制其代码。
+感谢每一位为 DeskGlaze 提交代码、完善文档和反馈问题的朋友。
+
+[![DeskGlaze 贡献者头像](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
+
+[在 GitHub 上查看完整贡献者列表](https://github.com/perfree/deskglaze/graphs/contributors)
+
+## 致谢与许可
+
+设计参考了 MacDock、glassbar、WiMac、AetherShell、ManagedShell 和 RetroBar 的公开思路，未复制其代码。
 
 本项目链接并认可 [LINUX DO](https://linux.do) 社区。
 
-## 📄 许可证
-
 [MIT](LICENSE) © perfree
-
-<div align="center">
-<br>
-
-**喜欢的话，点个 ⭐ 支持一下吧！**
-
-</div>

@@ -100,9 +100,10 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 
 // ---------- 联网和命令 ----------
 
+struct FetchReq { url: String, method: String, headers: Vec<(String, String)>, body: Option<String> }
 enum Work {
     Run { cmd: String, secs: u32 },
-    Fetch { cfg: String, body: Option<String>, head: bool },
+    Fetch { req: FetchReq },
     CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
     Pipe { name: String, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool },
     ListPipes { prefix: String },
@@ -453,42 +454,29 @@ fn url_ok(u: &str) -> bool {
         _ => false,
     }
 }
-/// 请求写成 curl 的配置文件，命令行里没有任何来自脚本的内容；值里的引号、反斜杠转义，换行直接拒绝，多不出别的选项
-fn request(url: &str, method: &str, headers: &[String], body: Option<&str>) -> Result<String, String> {
+/// 校验并整理 JS 请求参数，交给进程内 WinHTTP 直接发，不经过 curl 配置文件和子进程
+fn request(url: &str, method: &str, headers: &[String], body: Option<&str>) -> Result<FetchReq, String> {
     if !url_ok(url) { return Err(tr("只能访问 https 地址和本机的 http 地址", "Only https URLs and http://localhost are allowed")); }
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") { return Err(tr("不支持的请求方法", "Unsupported request method")); }
     if body.is_some_and(|b| b.len() > BODY) { return Err(tr("请求内容超过 256 KB", "Request body is larger than 256 KB")); }
-    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
-    let mut o = format!("silent\nshow-error\nlocation\ngloboff\nmax-redirs = 5\nproto = \"=http,https\"\nproto-redir = \"=https\"\nconnect-timeout = 5\nmax-time = 15\nmax-filesize = {NET}\noutput = \"out\"\nwrite-out = \"%{{http_code}}\"\nurl = {}\n", q(url));
-    o += &if method == "HEAD" { "head\n".to_string() } else { format!("request = \"{method}\"\n") };
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut typed = false;
-    for h in headers.chunks(2) {
-        let [k, v] = h else { break };
-        // 名称只能是字母数字和连字符，所以也不会以 @ 开头（curl 会当成文件去读）
+    for pair in headers.chunks_exact(2) {
+        let (k, v) = (&pair[0], &pair[1]);
         if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || v.chars().any(char::is_control) || v.len() > 8192 { return Err(tr("请求头不合法：", "Invalid header: ") + &cut(k, 40)); }
         typed |= k.eq_ignore_ascii_case("content-type");
-        o += &format!("header = {}\n", q(&if v.trim().is_empty() { format!("{k};") } else { format!("{k}: {v}") }));
+        out.push((k.clone(), v.clone()));
     }
-    if body.is_some() { if !typed { o += "header = \"Content-Type: text/plain;charset=UTF-8\"\n"; } o += "header = \"Expect:\"\ndata-binary = \"@body\"\n"; }
-    Ok(o)
+    if body.is_some() && !typed { out.push(("Content-Type".into(), "text/plain;charset=UTF-8".into())); }
+    Ok(FetchReq { url: url.into(), method: method.into(), headers: out, body: body.map(str::to_string) })
 }
-fn fetch(cfg: &str, body: Option<&str>, head: bool, name: &str) -> Answer {
-    let d = std::env::temp_dir().join(name);
-    let io = |e: std::io::Error| e.to_string();
-    std::fs::create_dir_all(&d).map_err(io)?;
-    let r = (|| {
-        std::fs::write(d.join("cfg"), cfg).map_err(io)?;
-        if let Some(b) = body { std::fs::write(d.join("body"), b).map_err(io)?; }
-        let s = crate::plugin::exec("curl.exe -q -K cfg", &d, 20, 64)?;
-        let code = s.trim().parse().map_err(|_| cut(s.trim(), 200))?;
-        // 没有内容时 curl 不建文件
-        let b = std::fs::read(d.join("out")).unwrap_or_default();
-        if b.len() as u64 > NET { return Err(tr("返回的内容超过 1 MB", "Response is larger than 1 MB")); }
-        Ok((code, if head { String::new() } else { String::from_utf8_lossy(&b).into_owned() }))
-    })();
-    let _ = std::fs::remove_dir_all(&d);
-    r
+fn fetch(r: &FetchReq) -> Answer {
+    let pairs: Vec<(&str, &str)> = r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let body = if r.method == "HEAD" { None } else { r.body.as_deref().map(str::as_bytes) };
+    // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
+    let rep = crate::net::send(&crate::net::Req { method: &r.method, url: &r.url, headers: &pairs, body, max: NET as usize, connect_ms: 5000, secs: 15, redirects: 5 }, &|u| crate::net::is_https(u) && url_ok(u))
+        .map_err(|e| if e == "返回内容过大" { tr("返回的内容超过 1 MB", "Response is larger than 1 MB") } else { e })?;
+    Ok((rep.status, if r.method == "HEAD" { String::new() } else { String::from_utf8_lossy(&rep.body).into_owned() }))
 }
 
 // ---------- 内存 ----------
@@ -526,7 +514,7 @@ unsafe impl Allocator for Capped {
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
 #[derive(Clone, Debug, PartialEq)]
-struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool }
+struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool, /** 在哪块屏，空的是主位 */ screen: String }
 type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
 type DirtyPeers = Rc<RefCell<Vec<String>>>;
 
@@ -537,7 +525,7 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
     for pid in keys {
         if let Some(list) = map.get(pid) {
             for l in list.iter().filter(|l| l.w >= 1.0 && l.h >= 1.0) {
-                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit));
+                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{},\"screen\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit, quote(&l.screen)));
             }
         }
     }
@@ -681,7 +669,7 @@ impl Plug {
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
                     Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
-                    Work::Fetch { cfg, body, head } => fetch(cfg, body.as_deref(), *head, &format!("DeskGlaze-{}-{gen}-{call}", std::process::id())),
+                    Work::Fetch { req } => fetch(req),
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
                     }
@@ -776,6 +764,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                 let num = |s: Option<&str>, lo: f32, hi: f32| s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi));
                 let (nx, ny, nw, nh) = (num(it.next(), -20000.0, 20000.0), num(it.next(), -20000.0, 20000.0), num(it.next(), 0.0, 20000.0), num(it.next(), 0.0, 20000.0));
                 let nhit = it.next().and_then(|t| match t { "1" => Some(true), "0" => Some(false), _ => None });
+                // 前面带个 @ 才是写了
+                let on = it.next().and_then(|t| t.strip_prefix('@')).map(|t| cut(t, 40));
                 let list = map.entry(q.id.clone()).or_default();
                 if let Some(item) = list.iter_mut().find(|l| l.name == short) {
                     let prev = item.clone();
@@ -784,9 +774,10 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                     if let Some(w) = nw { item.w = w; }
                     if let Some(h) = nh { item.h = h; }
                     if let Some(hit) = nhit { item.hit = hit; }
+                    if let Some(on) = on { item.screen = on; }
                     moved = *item != prev;
                 } else if list.len() < 16 {
-                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true) });
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true), screen: on.unwrap_or_default() });
                     moved = true;
                 }
             }
@@ -796,6 +787,16 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
             let mut dirty = q.peers_dirty.borrow_mut();
             if !dirty.iter().any(|x| x == &id) { dirty.push(id); }
         }
+        Ok(())
+    })?)?;
+    let q = s.clone();
+    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64, on: String| -> rquickjs::Result<()> {
+        let mut q = q.borrow_mut();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        if !(id >= 1.0 && id <= u32::MAX as f64) { return Ok(()); }
+        let n = |v: f64| if v.is_finite() { format!("{:.1}", v.clamp(-1000.0, 1000.0)) } else { "null".into() };
+        let on = if on.is_empty() { on } else { format!(",\"screen\":{}", quote(&cut(&on, 40))) };
+        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}{on}", id as u32, n(x), n(y)));
         Ok(())
     })?)?;
     let q = s.clone();
@@ -858,7 +859,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q = s.clone();
     o.set("fetch", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, url: String, method: String, h: Array<'js>, body: Option<String>| -> rquickjs::Result<()> {
         let h: Vec<String> = h.iter::<String>().collect::<rquickjs::Result<_>>()?;
-        add(&q, "net", call, || Ok(Work::Fetch { cfg: request(&url, &method, &h, body.as_deref())?, head: method == "HEAD", body })).map_err(|e| oops(&c, &e))
+        add(&q, "net", call, || Ok(Work::Fetch { req: request(&url, &method, &h, body.as_deref())? })).map_err(|e| oops(&c, &e))
     })?)?;
     let q = s.clone();
     o.set("copyData", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cfg: Object<'js>| -> rquickjs::Result<()> {
@@ -965,9 +966,10 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
+    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
+  dock: { poke: (id, v) => { const no = v == null || v.x == null && v.y == null; n.poke(Number(id), no ? NaN : Number(v.x) || 0, no ? NaN : Number(v.y) || 0, S(v?.screen ?? '')); } },
   peers: (id = '') => parse(n.peers(text(id))),
   send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
   hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
@@ -1309,6 +1311,16 @@ mod tests {
         assert!(t.send(&go("b")).contains("permissions=layer"));
     }
     #[test]
+    fn pokes() {
+        let mut t = T::new("pokes");
+        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); desk.dock.poke(i.id, { screen: 'ab' }); });";
+        let go = |id: &str| format!("{{\"t\":\"event\",\"id\":\"{id}\",\"name\":\"space\",\"data\":{{\"dock\":{{\"items\":[{{\"id\":4}}]}}}}}}");
+        t.load("a", src, "\"layer\"");
+        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null,\"screen\":\"ab\"}");
+        t.load("b", src, "");
+        assert!(t.send(&go("b")).contains("permissions=layer"));
+    }
+    #[test]
     fn errors() {
         let mut t = T::new("errors");
         let o = t.load("a", "desk.on('act', e => {\n  if (e.act === 'p') return Promise.reject(new Error('甲'));\n  if (e.act === 'ok') return Promise.reject(1).catch(() => desk.sub('接住'));\n  nope();\n});\ndesk.on('act', () => desk.bar('后面的照常'));", "");
@@ -1397,7 +1409,7 @@ mod tests {
         for u in ["https://a.com/x?y=1&z={1}[2]", "HTTPS://a.com", "http://localhost:11434/api", "http://127.0.0.1/"] { assert!(url_ok(u), "{u}"); }
         let h = |k: &str, v: &str| request("https://a.com", "GET", &[k.into(), v.into()], None);
         for (k, v) in [("@file", "x"), ("a\nurl", "x"), ("a", "x\r\nurl = y"), ("", "x"), ("a: b", "x")] { assert!(h(k, v).is_err(), "{k:?}"); }
-        assert!(h("X-A", "a\\\"b").unwrap().contains("header = \"X-A: a\\\\\\\"b\"\n"));
+        assert_eq!(h("X-A", "a\\\"b").unwrap().headers, vec![("X-A".to_string(), "a\\\"b".to_string())]);
         assert!(request("https://a.com", "GET\n-o x", &[], None).is_err() && request("https://a.com", "POST", &[], Some(&"x".repeat(BODY + 1))).is_err());
     }
     /// 真的发一次：引号、@、换行都原样到达
@@ -1686,6 +1698,10 @@ mod tests {
         assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
         assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
         assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
+        // 说了在哪块屏，之后只改位置时还记得
+        t.load("s", "desk.on('act', () => { desk.layer('p', { x: 1, w: 9, h: 9, screen: 'ab' }); desk.layer('p', { x: 2 }); });", "\"layer\"");
+        t.load("r", "desk.on('peers', l => { const p = l.find(p => p.id === 's'); if (p) desk.sub('on:' + p.screen + p.x); });", "\"layer\"");
+        assert!(t.act("s", "go").contains(r#""sub":"on:ab2""#));
     }
     #[test]
     fn peer_layers_follow() {

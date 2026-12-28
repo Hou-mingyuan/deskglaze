@@ -116,6 +116,43 @@ fn hide_windows(main: HWND) {
     watch(main);
 }
 
+/// 没被我们隐藏、停在底边的系统任务栏：(显示器, 占了多少物理像素)
+static UNDER: std::sync::Mutex<Vec<(isize, i32)>> = std::sync::Mutex::new(Vec::new());
+pub fn under(mon: isize) -> i32 { UNDER.lock().unwrap().iter().find(|x| x.0 == mon).map_or(0, |x| x.1) }
+/// 任务栏在屏幕底边占多高；停在别的边、缩到屏幕外的都不算
+#[cfg_attr(feature = "shot", allow(dead_code))]
+fn low_strip(s: RECT, r: RECT) -> i32 {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= h || r.top <= (s.top + s.bottom) / 2 || r.bottom < s.bottom - 2 { return 0; }
+    let n = s.bottom - r.top;
+    if n > 8 { n } else { 0 }
+}
+/// 重新量一遍，返回有没有变
+pub fn look_under() -> bool {
+    #[cfg(feature = "shot")]
+    let v: Vec<(isize, i32)> = std::env::var("DESKGLAZE_UNDER").ok().and_then(|n| n.parse().ok()).map(|n| crate::view::displays().iter().map(|i| (i.mon, n)).collect()).unwrap_or_default();
+    #[cfg(not(feature = "shot"))]
+    let v: Vec<(isize, i32)> = if HIDDEN.get() { vec![] } else {
+        use windows::Win32::Graphics::Gdi::*;
+        let v: Vec<_> = bars().into_iter().filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()).filter_map(|h| unsafe {
+            let (mut r, m) = (RECT::default(), MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            (GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(m, &mut i).as_bool()).then(|| (m.0 as isize, low_strip(i.rcMonitor, r))).filter(|x| x.1 > 0)
+        }).collect();
+        // 自动隐藏的任务栏弹出来时也很高，但它不占地方
+        if !v.is_empty() && explorer_tray().is_some_and(|h| abm(ABM_GETSTATE, h, 0) as isize & AUTOHIDE != 0) { vec![] } else { v }
+    };
+    let mut u = UNDER.lock().unwrap();
+    let new = *u != v;
+    *u = v;
+    new
+}
+
+/// h 是不是被我们藏起来的系统任务栏。要在托盘线程里用，所以看窗口上的标记，不看 HIDDEN
+pub fn tucked(h: HWND) -> bool {
+    !h.0.is_null() && bars().contains(&h) && unsafe { !GetPropW(h, VEIL).0.is_null() || !IsWindowVisible(h).as_bool() }
+}
+
 pub fn keep_hidden() {
     if !HIDDEN.get() { return; }
     if let Some(main) = explorer_tray() { hide_windows(main); }
@@ -242,17 +279,21 @@ fn watch(main: HWND) {
     }
 }
 
-/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
-fn alive(pid: u32, class: PCWSTR) -> bool {
+fn window_of(pid: u32, class: PCWSTR) -> Option<HWND> {
     let mut after: Option<HWND> = None;
     for _ in 0..64 {
-        let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { return true };
-        if h.0.is_null() { return true; }
-        if pid_of(h) == pid { return unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0; }
+        let h = unsafe { FindWindowExW(None, after, class, None) }.ok().filter(|h| !h.0.is_null())?;
+        if pid_of(h) == pid { return Some(h); }
         after = Some(h);
     }
-    true
+    None
 }
+/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
+pub(crate) fn alive(pid: u32, class: PCWSTR) -> bool {
+    window_of(pid, class).is_none_or(|h| unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0)
+}
+/// 退出码是不是系统给的异常代码：崩溃了，不是自己退出，也不是被结束
+pub(crate) fn crashed(code: u32) -> bool { code >= 0xC000_0000 }
 
 /// 卡死后由守护进程重新启动的
 pub const AGAIN: &str = "--recovered";
@@ -273,8 +314,15 @@ pub fn watchdog(pid: u32, recovered: bool) {
             // 按次数而不是时长判断，睡眠期间不会误计
             while WaitForSingleObject(h, 10_000) == WAIT_TIMEOUT {
                 tray = if alive(pid, w!("Shell_TrayWnd")) { 0 } else { tray + 1 };
+                let was = ui;
                 ui = if alive(pid, crate::CTL_CLASS) { 0 } else { ui + 1 };
-                if ui == 3 { crate::config::log("界面线程长时间没有回应"); }
+                if was >= 3 && ui == 0 { crate::config::log("界面线程恢复了回应"); }
+                // 趁它还卡着，记下停在哪里
+                if ui == 3 {
+                    crate::config::log("界面线程长时间没有回应");
+                    if let Some(w) = window_of(pid, crate::CTL_CLASS) { crate::hang::note(pid, w, "界面"); }
+                }
+                if tray == 2 { if let Some(w) = window_of(pid, w!("Shell_TrayWnd")) { crate::hang::note(pid, w, "托盘"); } }
                 if stuck(tray, ui) {
                     // 停在断点上的不算卡死
                     let mut debug = windows::core::BOOL(0);
@@ -286,6 +334,12 @@ pub fn watchdog(pid: u32, recovered: bool) {
                     revive &= WaitForSingleObject(h, 5000) == WAIT_OBJECT_0;
                     break;
                 }
+            }
+            // 液态玻璃崩的：下次启动会先关掉它，可以放心再开
+            let mut code = 0;
+            if GetExitCodeProcess(h, &mut code).is_ok() && crashed(code) {
+                crate::config::log(&format!("主进程崩溃，退出码 {code:08X}"));
+                revive |= crate::lens::fell();
             }
             let _ = CloseHandle(h);
         }
@@ -370,6 +424,18 @@ mod tests {
             assert!(!bottom(screen, bar));
             assert!(!bottom(work, RECT { left: bar.left + 1, ..bar }));
         }
+    }
+    #[test]
+    fn dock_sits_on_the_system_taskbar() {
+        let s = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let bar = |l, t, r, b| low_strip(s, RECT { left: l, top: t, right: r, bottom: b });
+        assert_eq!((bar(0, 1392, 2560, 1440), bar(0, 1438, 2560, 1486)), (48, 0));
+        // 停在上、左、右边
+        assert_eq!((bar(0, 0, 2560, 48), bar(0, 0, 62, 1440), bar(2498, 0, 2560, 1440)), (0, 0, 0));
+        let c = crate::config::Opts { bar: false, under: 48.0, ..Default::default() };
+        assert_eq!((c.bar_bot(), c.bar_top()), (48.0, 0.0));
+        // 自己的栏放在底边时照旧按自己的算
+        assert_eq!(crate::config::Opts { bar: true, bar_pos: 1, bar_h: 40.0, bar_gap: 0.0, ..c }.bar_bot(), 40.0);
     }
     #[test]
     fn strip_on_every_edge() {

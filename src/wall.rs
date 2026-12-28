@@ -62,6 +62,8 @@ pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().as_ref()?.get(&CUR.load
 pub fn lum(b: f32, g: f32, r: f32) -> f32 { b * 0.0722 + g * 0.7152 + r * 0.2126 }
 
 impl Wall {
+    /// 一块地方的平均亮度 0..1；四个数是左、上、右、下占整屏的比例
+    pub fn shade(&self, r: [f32; 4]) -> Option<f32> { shade(&self.mini, r) }
     /// 屏幕物理坐标（全桌面）处的颜色，双线性
     pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x, y) = (x - self.org.0 as f32, y - self.org.1 as f32);
@@ -71,6 +73,17 @@ impl Wall {
         let p = |i: i32, j: i32, c: usize| self.px[((j * self.w + i) * 4) as usize + c] as f32;
         std::array::from_fn(|c| (p(i, j, c) * (1.0 - u) + p(i + 1, j, c) * u) * (1.0 - v) + (p(i, j + 1, c) * (1.0 - u) + p(i + 1, j + 1, c) * u) * v)
     }
+}
+
+fn shade((w, h, px): &Pic, r: [f32; 4]) -> Option<f32> {
+    let (w, h) = (*w as usize, *h as usize);
+    if w == 0 || h == 0 || px.len() < w * h * 4 { return None; }
+    // 再小也至少看一个点
+    let span = |a: f32, b: f32, n: usize| { let i = ((a.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1); i..((b.clamp(0.0, 1.0) * n as f32).ceil() as usize).clamp(i + 1, n) };
+    let (xs, ys) = (span(r[0], r[2], w), span(r[1], r[3], h));
+    let n = (xs.len() * ys.len()) as f32;
+    let sum: f32 = ys.flat_map(|y| xs.clone().map(move |x| (y * w + x) * 4)).map(|i| lum(px[i] as f32, px[i + 1] as f32, px[i + 2] as f32) / 255.0).sum();
+    Some(sum / n)
 }
 
 /// 玻璃边缘折射的几何，单位是物理像素；o 是位图左上角在屏幕上的位置
@@ -85,7 +98,7 @@ impl Edge {
         if d <= -0.5 || d >= self.band { return [0; 4]; }
         let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
         let e = 1.0 - (d / self.band).clamp(0.0, 1.0);
-        let m = 34.0 * self.s * e * e;
+        let m = 34.0 * self.s * e * e * crate::lens::power();
         let p = w.at(x as f32 + self.o.0 - nx * dx.signum() * m, y as f32 + self.o.1 - ny * dy.signum() * m);
         let l = lum(p[0], p[1], p[2]);
         let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
@@ -99,7 +112,7 @@ impl Edge {
 #[derive(Default)]
 pub struct Bend {
     /// 除了左右位置和宽度，其余都没变才能接着用
-    key: [u32; 7],
+    key: [u32; 8],
     /// 留着的第一列在屏幕上的横坐标
     from: i32,
     /// 上下两条边，一行一条
@@ -138,7 +151,7 @@ impl Bend {
     /// 让留着的列盖住屏幕上的 [a, b)，只算缺的
     fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: Vec<i32>, (a, b): (i32, i32)) {
         let p = Arc::as_ptr(w) as usize as u64;
-        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32];
+        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32, crate::lens::power().to_bits()];
         let end = self.from + self.rows.first().map_or(0, |v| v.len() as i32 / 4);
         // 换了形状、壁纸，或者离得太远接不上：重来
         let fresh = self.key != key || self.rows.len() != ys.len() || a > end || b < self.from;
@@ -270,31 +283,101 @@ fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
     }
 }
 
-/// 屏幕上一行像素的代表色（按亮度取中位数，避开文字和图标）
-pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
-    if w < 32 { return None; }
+/// 一次取几行
+pub const ROWS: i32 = 3;
+/// 几行像素里仅在可见水平区间 `spans`（各自向内缩进 2px 避开遮挡边沿）内的代表色：
+/// 每行按亮度取中位数避开文字和图标；再取各行里居中的，避开 Edge 地址栏蓝框这类横贯的细边
+fn typical_in(px: &[u8], w: usize, x0: i32, spans: &[(i32, i32)]) -> Option<u32> {
+    if w == 0 { return None; }
+    let end = x0.saturating_add(w as i32);
+    let mid = |mut v: Vec<(u32, u32)>| {
+        if v.is_empty() { return None; }
+        let m = v.len() / 2;
+        Some(*v.select_nth_unstable(m).1)
+    };
+    let rows: Vec<(u32, u32)> = px.chunks_exact(w * 4).filter_map(|row| {
+        let mut v: Vec<(u32, u32)> = Vec::new();
+        for &(l, r) in spans {
+            let a = l.saturating_add(2).max(x0);
+            let b = r.saturating_sub(2).min(end);
+            if b - a < 8 { continue; }
+            let mut x = a;
+            while x < b {
+                let i = ((x - x0) * 4) as usize;
+                let p = &row[i..i + 4];
+                v.push(((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32));
+                x += 7;
+            }
+        }
+        (v.len() >= 4).then(|| mid(v)).flatten()
+    }).collect();
+    mid(rows).map(|c| c.1)
+}
+/// 屏幕上从 y 开始往下几行里，仅限 spans（屏幕物理坐标区间 [l, r)）内的代表色；总露出宽度不足时返回 None
+pub fn row_spans(y: i32, spans: &[(i32, i32)]) -> Option<u32> {
+    let (mut min_l, mut max_r, mut exposed) = (i32::MAX, i32::MIN, 0i32);
+    for &(l, r) in spans {
+        if r > l {
+            min_l = min_l.min(l);
+            max_r = max_r.max(r);
+            exposed = exposed.saturating_add(r - l);
+        }
+    }
+    let w = max_r.saturating_sub(min_l);
+    if exposed < 32 || w < 32 { return None; }
     unsafe {
         let sd = GetDC(None);
         let md = CreateCompatibleDC(Some(sd));
-        let b = CreateCompatibleBitmap(sd, w, 1);
+        let b = CreateCompatibleBitmap(sd, w, ROWS);
         let old = SelectObject(md, b.into());
-        let ok = BitBlt(md, 0, 0, w, 1, Some(sd), x, y, SRCCOPY).is_ok();
+        let ok = BitBlt(md, 0, 0, w, ROWS, Some(sd), min_l, y, SRCCOPY).is_ok();
         SelectObject(md, old);
         // 一行就有整个屏幕那么宽，不能用给图标准备的限制
         let px = crate::gfx::dib_any(b, 16384).filter(|_| ok).map(|d| d.2);
         let _ = DeleteObject(b.into());
         let _ = DeleteDC(md);
         ReleaseDC(None, sd);
-        let px = px?;
-        let mut v: Vec<(u32, u32)> = px.chunks_exact(4).step_by(7).map(|p| ((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)).collect();
-        let m = v.len() / 2;
-        Some(v.select_nth_unstable(m).1.1)
+        typical_in(&px?, w as usize, min_l, spans)
     }
+}
+
+/// 自检用：屏幕上从 y 开始往下几行像素的代表色
+#[cfg(feature = "shot")]
+pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
+    if w < 32 { return None; }
+    row_spans(y, &[(x, x.saturating_add(w))])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn typical(px: &[u8], w: usize) -> Option<u32> { typical_in(px, w, 0, &[(0, w as i32)]) }
+    #[test]
+    fn thin_lines_do_not_tint() {
+        // 一行 100 像素：前 n 个是 a，其余是 b
+        let row = |a: [u8; 4], n: usize, b: [u8; 4]| (0..100).flat_map(move |i| if i < n { a } else { b }).collect::<Vec<u8>>();
+        let (bar, blue, text) = ([0xF7, 0xF7, 0xF7, 255], [0x20, 0x68, 0xE8, 255], [0x20, 0x20, 0x20, 255]);
+        let plain = row(bar, 100, bar);
+        // 蓝边落在哪一行都不影响；文字、图标占不到一半也不影响
+        for i in 0..3 {
+            let mut v = vec![plain.clone(), row(text, 30, bar), plain.clone()];
+            v[i] = row(bar, 10, blue);
+            assert_eq!(typical(&v.concat(), 100), Some(0xF7F7F7), "{i}");
+        }
+        // 本来就是整片蓝色的窗口仍旧跟着变蓝
+        assert_eq!(typical(&row(blue, 100, blue).repeat(3), 100), Some(0xE86820));
+        assert_eq!(typical(&[], 100), None);
+    }
+    #[test]
+    fn shades_by_place() {
+        // 左半黑右半白
+        let p: Pic = (4, 2, (0..8).flat_map(|i| [if i % 4 < 2 { 0u8 } else { 255 }; 4]).collect());
+        let near = |a: Option<f32>, b: f32| (a.unwrap() - b).abs() < 0.01;
+        assert!(near(shade(&p, [0.0, 0.0, 0.5, 1.0]), 0.0) && near(shade(&p, [0.5, 0.0, 1.0, 1.0]), 1.0) && near(shade(&p, [0.0, 0.0, 1.0, 1.0]), 0.5));
+        // 伸到屏幕外、一点点大也不出错
+        assert!(near(shade(&p, [1.2, 1.5, 1.4, 1.9]), 1.0) && near(shade(&p, [0.1, 0.1, 0.1, 0.1]), 0.0));
+        assert!(shade(&(0, 0, vec![]), [0.0, 0.0, 1.0, 1.0]).is_none());
+    }
     #[test]
     fn accent() {
         // 大片灰色里有一块暗橙：取橙色并提亮
@@ -368,5 +451,25 @@ mod tests {
         same(&w2, [1600.3, 190.2, 300.0, 120.0], 10.0, 1.5, (org.0 + 7, org.1 - 3));
         // 很小、很扁、圆角占满：没有中间那段也要对
         for (rw, rh, rad) in [(20.0, 20.0, 10.0), (90.0, 140.0, 70.0), (141.0, 140.0, 99.0), (400.0, 16.0, 8.0), (87.5, 140.0, 42.0), (91.0, 60.0, 0.0)] { same(&w2, [10.6, 5.3, rw, rh], rad, 2.0, org); }
+    }
+    #[test]
+    fn row_color_only_samples_exposed_spans() {
+        // 负坐标副屏：整行 200px，中间 120px 是白色浮窗（遮挡），左右各 40px 是目标窗口深色 #202124
+        let x0 = -1920;
+        let mut px = Vec::with_capacity(200 * 4);
+        for i in 0..200 {
+            if (40..160).contains(&i) {
+                px.extend([0xFFu8, 0xFF, 0xFF, 0xFF]);
+            } else {
+                // BGRX for #202124
+                px.extend([0x24u8, 0x21, 0x20, 0xFF]);
+            }
+        }
+        // 整行采样会被中间大浮窗拉成纯白；按露出区间采样准确拿到目标窗口色
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 200)]), Some(0xFFFFFF));
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 40), (x0 + 160, x0 + 200)]), Some(0x202124));
+        // 露出太窄或为空时返回 None，避免把遮挡物或随机单像素当窗口色
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 10)]), None);
+        assert_eq!(typical_in(&px, 200, x0, &[]), None);
     }
 }

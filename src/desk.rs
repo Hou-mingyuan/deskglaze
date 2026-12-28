@@ -172,17 +172,23 @@ pub fn restore() {
     if cfg!(feature = "shot") { return; }
     let live = MEMO.lock().unwrap().take();
     let Some(mut m) = live.or_else(|| Memo::parse(&std::fs::read_to_string(file()).ok()?)) else { return };
-    if m.screens == layout() {
-        note("还原桌面图标", (|| {
-            let d = Desk::open()?;
-            if d.auto() { return Ok(()); }
-            let now = d.icons()?;
-            // 刚占位就退出：还没来得及记占位后的位置，全部放回
-            if !m.done { m.after = now.clone(); }
-            d.put(&m.undo(&now))
-        })());
+    if m.screens != layout() {
+        let _ = std::fs::remove_file(file());
+        return;
     }
-    let _ = std::fs::remove_file(file());
+    let r = (|| {
+        let d = Desk::open()?;
+        if d.auto() { return Ok(()); }
+        let now = d.icons()?;
+        // 刚占位就退出：还没来得及记占位后的位置，全部放回
+        if !m.done { m.after = now.clone(); }
+        d.put(&m.undo(&now))
+    })();
+    if r.is_ok() {
+        let _ = std::fs::remove_file(file());
+    } else {
+        note("还原桌面图标", r);
+    }
 }
 
 #[cfg(test)]

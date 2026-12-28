@@ -36,7 +36,7 @@ unsafe impl<T> Send for Free<T> {}
 struct Core { dev: Free<ID3D11Device>, wake: isize, gen: usize, ui: isize }
 /// 一块玻璃：窗口位置（屏幕物理像素）、窗口内的圆角矩形、模糊强度
 #[derive(Clone)]
-struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, first_frame: FirstFrame }
+struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, epoch: u64, first_frame: FirstFrame }
 
 /// 只有要求等待首帧的面板才延后切换画刷。尺寸改变时交换链要重新分配。
 #[derive(Clone, Copy, Default)]
@@ -77,16 +77,32 @@ pub fn on() -> bool { CORE.lock().unwrap().is_some() }
 /// 我们自己的面板正在淡入淡出、滑动：这一小会儿屏幕上的变化是自己造成的，不必重新取景。
 /// 取景要系统把整个画面另外合成一遍，动画途中反复取会让系统掉帧；停稳后会补看一次
 static HUSH: Mutex<Option<Instant>> = Mutex::new(None);
+/// 最快的那块屏的刷新率
+pub static HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+/// 两次重画玻璃至少隔多久：比一帧短一点，免得刚好错过
+fn least_gap(hz: u32, saver: bool) -> Duration { Duration::from_micros(900_000 / if saver { 60 } else { hz.clamp(60, 240) } as u64) }
 pub fn hush() { if on() { *HUSH.lock().unwrap() = Some(Instant::now() + Duration::from_millis(90)); } }
 fn hushed() -> bool { HUSH.lock().unwrap().is_some_and(|t| Instant::now() < t) }
+/// 折射强度，百分之几；100 是原来的样子
+static POWER: AtomicU32 = AtomicU32::new(100);
+pub fn power() -> f32 { POWER.load(Relaxed) as f32 / 100.0 }
+pub fn set_power(v: f32) {
+    let v = (v * 100.0).round() as u32;
+    if POWER.swap(v, Relaxed) == v { return; }
+    // 窗口后面的画面没变也要重画一遍
+    SLOTS.lock().unwrap().iter_mut().for_each(|s| s.dirty = true);
+    wake();
+}
 fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } } }
 
 /// 开关；返回是否成功
 pub fn set(want: bool, ui: HWND) -> bool {
     if want == on() { return true; }
     if !want {
-        wake();
-        *CORE.lock().unwrap() = None;
+        // 先清掉再叫醒，而且一直拿着锁：反过来的话线程可能抢先醒来，见还开着又睡下去，
+        // 从此没人叫它，线程和显卡设备就一直留着。拿着锁它也来不及先关掉信号
+        let mut c = CORE.lock().unwrap();
+        if let Some(c) = c.take() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } }
         return true;
     }
     let make = || -> Result<Core> {
@@ -104,7 +120,11 @@ pub fn set(want: bool, ui: HWND) -> bool {
             let ok = std::thread::Builder::new().name("lens".into()).spawn(move || {
                 let dev = dev;
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                if let Err(e) = run(&dev.0, ev, gen) {
+                if !cfg!(feature = "shot") { guard(&mark()); }
+                let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
+                let gone = || unsafe { dev.0.GetDeviceRemovedReason() }.is_err();
+                let nap = |d: Duration| { let t = Instant::now(); while alive() && t.elapsed() < d { std::thread::sleep(Duration::from_millis(50)); } };
+                if let Err(e) = keep(|| run(&dev.0, ev, gen), alive, gone, nap) {
                     log(&format!("液态玻璃停止: {e}"));
                     let mut c = CORE.lock().unwrap();
                     if c.as_ref().is_some_and(|c| c.gen == gen) {
@@ -112,6 +132,7 @@ pub fn set(want: bool, ui: HWND) -> bool {
                         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0)); }
                     }
                 }
+                spared();
                 unsafe { let _ = CloseHandle(HANDLE(ev as _)); }
             }).is_ok();
             if !ok { *CORE.lock().unwrap() = None; }
@@ -119,6 +140,78 @@ pub fn set(want: bool, ui: HWND) -> bool {
         }
         Err(e) => { log(&format!("液态玻璃不可用: {e}")); false }
     }
+}
+
+/// 取景出错后隔多久再试。刚登录、正在切换显示器时系统会临时拒绝，过一会儿就好
+const AGAIN: [Duration; 6] = [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(15)];
+/// 好好跑了这么久才又出错的，算新的一次，重新数
+const STEADY: Duration = Duration::from_secs(60);
+/// 一直取景，出错就过会儿再来。关掉了返回 Ok；显卡设备没了、试够次数还不行返回最后的错误
+fn keep(mut run: impl FnMut() -> Result<()>, alive: impl Fn() -> bool, gone: impl Fn() -> bool, mut nap: impl FnMut(Duration)) -> Result<()> {
+    let mut n = 0;
+    loop {
+        let t = Instant::now();
+        let Err(e) = run() else { return Ok(()) };
+        if !alive() { return Ok(()); }
+        if t.elapsed() > STEADY { n = 0; }
+        let Some(d) = AGAIN.get(n).filter(|_| !gone()) else { return Err(e) };
+        n += 1;
+        // 测试也写同一份日志，别留下假的出错记录
+        if !cfg!(test) { log(&format!("液态玻璃取景出错，{} 毫秒后重试: {e}", d.as_millis())); }
+        nap(*d);
+        if !alive() { return Ok(()); }
+    }
+}
+
+// ---------- 系统组件崩溃 ----------
+// 取景要用系统的放大镜接口，有的电脑上它会在自己内部访问非法地址，把我们一起带走（#116），我们拦不住。
+// 能做的是留个记号：下次启动先关掉液态玻璃，不然每次一启动就崩，连设置都打不开。
+
+fn mark() -> std::path::PathBuf { crate::config::dir().join("lens.crash") }
+/// 记号文件的路径，提前备好：崩溃途中不能再分配内存
+static MARK: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+thread_local! {
+    /// 是不是取景的线程；刚才有没有留过记号
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// 异常一发生就会来这里，这时还不知道有没有人接得住。接住了的由 spared 撤掉记号
+unsafe extern "system" fn fault(p: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows::Win32::Storage::FileSystem::*;
+    let bad = !p.is_null() && !(*p).ExceptionRecord.is_null() && matches!((*(*p).ExceptionRecord).ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR | EXCEPTION_ILLEGAL_INSTRUCTION);
+    if bad && MINE.try_with(|m| m.get()).unwrap_or(false) {
+        if let Some(f) = MARK.get() {
+            if let Ok(h) = CreateFileW(windows::core::PCWSTR(f.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_READ, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) { let _ = CloseHandle(h); }
+            let _ = HIT.try_with(|h| h.set(true));
+        }
+    }
+    // 接着按原来的办法处理
+    0
+}
+/// 看住当前这个线程
+fn guard(f: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let _ = MARK.set(f.as_os_str().encode_wide().chain([0]).collect());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(0, Some(fault)); });
+    MINE.set(true);
+}
+/// 还活着：刚才的异常有人接住了，不算
+fn spared() { if HIT.replace(false) { let _ = std::fs::remove_file(mark()); } }
+
+/// 液态玻璃让程序崩溃过，还没处理
+pub fn fell() -> bool { mark().exists() }
+/// 这次启动时因为崩溃过而关掉了
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn was_off() -> bool { OFF.load(Relaxed) }
+/// 启动时、开玻璃之前：上次是它崩的就关掉。没存下来就留着记号，下次照样先关
+pub fn recover(c: &mut crate::config::Config) -> bool {
+    if cfg!(feature = "shot") || !fell() { return false; }
+    let was = std::mem::replace(&mut c.lens, false);
+    if !was || c.save() { let _ = std::fs::remove_file(mark()); }
+    if was { log("上次液态玻璃取景时系统组件崩溃，已关闭液态玻璃"); }
+    OFF.store(was, Relaxed);
+    was
 }
 
 /// 界面线程持有的一块玻璃
@@ -132,7 +225,7 @@ impl Pane {
         };
         let chain = chain.map_err(|e| log(&format!("液态玻璃画布: {e}"))).ok()?;
         let id = NEXT.fetch_add(1, Relaxed);
-        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, first_frame: FirstFrame::default() });
+        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, epoch: 0, first_frame: FirstFrame::default() });
         Some(Pane { id, chain })
     }
     fn edit(&self, f: impl FnOnce(&mut Slot) -> bool) {
@@ -156,6 +249,15 @@ impl Pane {
         if let Some(s) = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == self.id) {
             (s.first_frame.notify, s.first_frame.once) = (Some(note), once);
         }
+    }
+    /// 复用隐藏缓存窗口时强制重新等待当前位置的首帧取景，避免闪烁旧屏幕背景
+    pub fn reset_first_frame(&self) {
+        self.edit(|s| {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.first_frame.resize();
+            s.shapes.clear();
+            true
+        });
     }
     /// 圆角矩形用窗口内的物理像素表示；blur 0..1。返回是否可以切到折射画刷。
     pub fn shapes(&self, v: Vec<([f32; 4], f32)>, blur: f32) -> bool {
@@ -373,7 +475,11 @@ impl Finder {
 impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
-struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
+struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
+
+fn seen_ready_for_first_frame(pending: bool, slot_epoch: u64, seen_epoch: u64, covers: bool) -> bool {
+    !pending || (seen_epoch == slot_epoch && covers)
+}
 /// 突然取到的黑画面，持续这么久才当真
 const DOUBT: Duration = Duration::from_millis(400);
 /// 画面有一半以上是纯黑。放大镜接口偶尔会把窗口后面的内容取成黑的，直接显示出来就是闪一下
@@ -446,10 +552,11 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+            spared();
             if !alive() { return Ok(()); }
-            // 高刷新率屏幕上也不超过每秒 60 次
-            let gap = drawn.elapsed();
-            if gap < Duration::from_millis(15) { std::thread::sleep(Duration::from_millis(15) - gap); }
+            // 不超过屏幕的刷新率；省电时最多每秒 60 次
+            let (gap, least) = (drawn.elapsed(), least_gap(HZ.load(Relaxed), crate::sys::saver()));
+            if gap < least { std::thread::sleep(least - gap); }
 
             let live: Vec<Slot> = {
                 let mut v = SLOTS.lock().unwrap();
@@ -534,7 +641,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if need.right <= need.left || need.bottom <= need.top { continue; }
                     let touched = !e.diff.is_empty() && touched(&e.diff, e.pitch, q, (e.r.left, e.r.top));
                     hit |= touched;
-                    let old = seen.get_mut(&q.id).filter(|s| within(&need, &s.r));
+                    let old = seen.get_mut(&q.id).filter(|s| s.epoch == q.epoch && within(&need, &s.r));
                     let (r, wait) = match old {
                         Some(s) => {
                             s.due |= touched;
@@ -548,7 +655,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         let v = v.borrow();
                         black(&v.2) && !s.is_some_and(|s| black(&s.px)) || s.is_some_and(|s| s.r == r && striped(&v.2, &s.px, v.0 as usize))
                     });
-                    if ok && bad(seen.get(&q.id)) {
+                    if ok && bad(seen.get(&q.id).filter(|s| s.epoch == q.epoch)) {
                         if doubt.entry(q.id).or_insert_with(Instant::now).elapsed() < DOUBT {
                             // 留着上一帧，马上再取；新面板还没有上一帧，就先不画玻璃
                             if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(16), true); }
@@ -560,7 +667,17 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
                     if same {
                         let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
-                        if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), wait, !ok); }
+                        if let Some(s) = seen.get_mut(&q.id) {
+                            if ok && s.epoch != q.epoch {
+                                s.epoch = q.epoch;
+                                s.at = Instant::now();
+                                s.wait = Duration::ZERO;
+                                s.due = false;
+                                fresh.push(q.id);
+                            } else {
+                                (s.at, s.wait, s.due) = (Instant::now(), wait, !ok);
+                            }
+                        }
                         continue;
                     }
                     // 每块玻璃只存自己附近的一小片，不占整屏的显存
@@ -569,7 +686,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     VIEW.with(|v| std::mem::swap(&mut px, &mut v.borrow_mut().2));
                     ctx.UpdateSubresource(&back.tex, 0, None, px.as_ptr() as _, w * 4, 0);
                     ctx.GenerateMips(&back.srv);
-                    seen.insert(q.id, Seen { back, r, px, at: Instant::now(), wait: Duration::ZERO, due: false });
+                    seen.insert(q.id, Seen { back, r, px, at: Instant::now(), wait: Duration::ZERO, due: false, epoch: q.epoch });
                     fresh.push(q.id);
                 }
             }
@@ -579,7 +696,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 let e = &eyes[m];
                 if e.screen.is_none() && !e.ready { continue; }
                 let (back, ox, oy) = match (seen.get(&q.id), &e.screen) {
-                    (Some(s), _) if !q.first_frame.pending || within(&reach(q, &e.r), &s.r) => (&s.back, s.r.left, s.r.top),
+                    (Some(s), _) if seen_ready_for_first_frame(q.first_frame.pending, q.epoch, s.epoch, within(&reach(q, &e.r), &s.r)) => (&s.back, s.r.left, s.r.top),
                     (None, Some(sc)) if fake => (sc, e.r.left, e.r.top),
                     _ => continue,
                 };
@@ -610,7 +727,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if r[2] <= 1.0 || r[3] <= 1.0 { continue; }
                     let short = r[2].min(r[3]);
                     let band = (short * 0.42).min(26.0 * q.scale).max(2.0);
-                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7, lod: q.blur * 3.6 };
+                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7 * power(), lod: q.blur * 3.6 };
                     ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as _, 0, 0);
                     ctx.RSSetScissorRects(Some(&[RECT { left: r[0] as i32 - 1, top: r[1] as i32 - 1, right: (r[0] + r[2]) as i32 + 2, bottom: (r[1] + r[3]) as i32 + 2 }]));
                     ctx.Draw(3, 0);
@@ -620,7 +737,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 ctx.OMSetRenderTargets(None, None);
                 chain.Present(0, DXGI_PRESENT(0)).ok()?;
                 if q.first_frame.pending {
-                    let note = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == q.id && s.on)
+                    let note = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == q.id && s.on && s.epoch == q.epoch)
                         .and_then(|s| s.first_frame.presented(s.dirty));
                     if let (Some(note), Some(c)) = (note, CORE.lock().unwrap().as_ref().filter(|c| c.gen == gen)) {
                         let _ = PostMessageW(Some(HWND(c.ui as _)), crate::WM_NOTE, WPARAM(note), LPARAM(0));
@@ -656,6 +773,86 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    unsafe extern "system" fn broken(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_USER { std::ptr::read_volatile(std::hint::black_box(16usize) as *const u8); }
+        DefWindowProcW(h, m, w, l)
+    }
+    /// 会崩的那一方，和 #116 一样崩在窗口过程里。只由下面的测试带着环境变量启动
+    #[test]
+    fn falling_child() {
+        let Some(f) = std::env::var_os("DESKGLAZE_TEST_FALL") else { return };
+        use windows::Win32::System::Diagnostics::Debug::*;
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            guard(std::path::Path::new(&f));
+            // 别的线程崩了不关玻璃的事
+            if std::env::var_os("DESKGLAZE_TEST_OTHER").is_some() { MINE.set(false); }
+            let c = windows::core::w!("DeskGlazeFallTest");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(broken), lpszClassName: c, ..Default::default() });
+            let h = CreateWindowExW(Default::default(), c, None, WS_POPUP, 0, 0, 8, 8, None, None, None, None).unwrap();
+            SendMessageW(h, WM_USER, None, None);
+        }
+    }
+    #[test]
+    fn crash_leaves_a_mark() {
+        let f = std::env::temp_dir().join(format!("deskglaze-fall-{}", std::process::id()));
+        for other in [false, true] {
+            let _ = std::fs::remove_file(&f);
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "lens::tests::falling_child"]).env("DESKGLAZE_TEST_FALL", &f);
+            if other { c.env("DESKGLAZE_TEST_OTHER", "1"); }
+            let code = c.output().unwrap().status.code().unwrap() as u32;
+            assert!(crate::taskbar::crashed(code), "{code:x}");
+            assert_eq!(f.exists(), !other);
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+    /// 用自己的配置文件夹，所以要单独一个进程。只由下面的测试带着环境变量启动
+    #[test]
+    fn recover_child() {
+        if std::env::var_os("DESKGLAZE_TEST_RECOVER").is_none() { return; }
+        let mut c = crate::config::Config::load();
+        c.lens = true;
+        assert!(!recover(&mut c) && c.lens, "没崩过就不动");
+        std::fs::write(mark(), "").unwrap();
+        assert!(recover(&mut c) && !c.lens && was_off() && !fell());
+        assert!(!crate::config::Config::load().lens, "要存下来");
+        // 用户又打开了：听用户的
+        c.lens = true;
+        assert!(!recover(&mut c) && c.lens);
+    }
+    #[test]
+    fn turns_off_after_a_crash() {
+        let d = std::env::temp_dir().join(format!("deskglaze-recover-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "lens::tests::recover_child"]).env("DESKGLAZE_TEST_RECOVER", "1").env("APPDATA", &d).output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
+    #[test]
+    fn retries_after_a_passing_error() {
+        let bad = || Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070032u32 as i32)));
+        let go = |fails: usize, live: usize, gone: bool| {
+            let (runs, naps) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
+            let r = keep(|| { runs.set(runs.get() + 1); if runs.get() > fails { Ok(()) } else { bad() } }, || naps.borrow().len() < live, || gone, |d| naps.borrow_mut().push(d));
+            (r.is_ok(), runs.get(), naps.into_inner())
+        };
+        // 临时出错：等一会儿再试就好了
+        assert_eq!(go(2, 99, false), (true, 3, AGAIN[..2].to_vec()));
+        // 一直不行：试够次数才放弃
+        assert_eq!(go(99, 99, false), (false, AGAIN.len() + 1, AGAIN.to_vec()));
+        // 等的时候关掉了：不再试，也不算出错
+        assert_eq!(go(99, 1, false), (true, 1, AGAIN[..1].to_vec()));
+        // 显卡设备没了，再试也没用
+        assert_eq!(go(99, 99, true), (false, 1, vec![]));
+    }
+    #[test]
+    fn keeps_up_with_the_screen() {
+        let ms = |hz, saver| least_gap(hz, saver).as_secs_f32() * 1000.0;
+        // 比一帧略短，才赶得上每一帧
+        for hz in [60, 120, 144, 165, 240] { let one = 1000.0 / hz as f32; assert!(ms(hz, false) < one && ms(hz, false) > one * 0.8, "{hz}"); }
+        assert_eq!((ms(240, true), ms(30, false), ms(500, false)), (15.0, 15.0, 3.75));
+    }
     #[test]
     fn first_frame_waits_for_current_layout_and_notifies_once() {
         let mut frame = FirstFrame::default();
@@ -703,5 +900,12 @@ mod tests {
         // 深色主题不是纯黑；边上露出一点别的内容仍算黑
         assert!(!black(&fill(18, 20_000)));
         assert!(black(&[fill(240, 5_000), fill(0, 15_000)].concat()) && !black(&[fill(240, 15_000), fill(0, 5_000)].concat()));
+    }
+    #[test]
+    fn first_frame_rejects_previous_epoch_seen_cache() {
+        assert!(!seen_ready_for_first_frame(true, 2, 1, true));
+        assert!(!seen_ready_for_first_frame(true, 2, 2, false));
+        assert!(seen_ready_for_first_frame(true, 2, 2, true));
+        assert!(seen_ready_for_first_frame(false, 2, 1, false));
     }
 }

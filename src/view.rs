@@ -46,6 +46,7 @@ pub fn displays() -> Vec<Info> {
     // 正在切换显示器时可能一块都枚举不到
     if v.is_empty() { v.extend(info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })); }
     v.sort_by_key(|i| (!i.primary, i.rect.left, i.rect.top));
+    crate::lens::HZ.store(v.iter().map(|i| i.hz).max().unwrap_or(60), std::sync::atomic::Ordering::Relaxed);
     v
 }
 
@@ -116,6 +117,15 @@ pub fn work_of(m: isize) -> Option<RECT> {
     unsafe { GetMonitorInfoW(HMONITOR(m as _), &mut i) }.as_bool().then_some(i.rcWork)
 }
 
+/// 整块屏，和去掉任务栏、顶栏占位之后的部分
+pub fn area_of(m: isize) -> Option<(RECT, RECT)> {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(HMONITOR(m as _), &mut i) }.as_bool().then_some((i.rcMonitor, i.rcWork))
+}
+pub fn mon_at(x: i32, y: i32) -> isize { unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }.0 as isize }
+
+/// 告诉插件的屏幕编号：重启、插拔后不变，看不出显示器的型号
+pub fn tag(id: &str) -> String { format!("{:016x}", id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))) }
 /// 主位放在哪块屏：设置里指定的，没接上时用系统主屏
 pub fn pick_home(all: &[Info], want: &str) -> usize {
     all.iter().position(|i| !want.is_empty() && i.id == want).or_else(|| all.iter().position(|i| i.primary)).unwrap_or(0)
@@ -251,6 +261,7 @@ impl App {
     pub fn mask(&mut self) {
         let (b, d) = self.cfg.on_screen(&self.id);
         (self.cfg.no_bar, self.cfg.no_dock) = (!b, !d);
+        self.cfg.under = crate::taskbar::under(self.mon) as f32 / self.scale;
         crate::wall::pick(self.mon);
     }
     /// 在某块屏上执行；None 是主位。可以嵌套，结束后回到原来那块
@@ -293,6 +304,8 @@ impl App {
     }
 
     pub fn draw_bars(&mut self) { self.each(|a| a.draw_bar()); }
+    /// 所有顶栏下一帧都重画
+    pub fn dirty_bars(&mut self) { self.each(|a| a.bar.dirty = true); }
     /// 所有 Dock 下一帧都重画
     pub fn dirty_docks(&mut self) { self.dock.dirty = true; for v in &mut self.rest { v.dock.dirty = true; } }
     pub fn any_full(&self) -> bool { self.full || self.rest.iter().any(|v| v.full) }
@@ -319,7 +332,13 @@ impl App {
     }
     /// 这块屏上最近用过、还露着的应用窗口；没有时为 0
     pub fn recent(&self) -> isize {
-        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
+        self.mru.iter().copied().find(|h| {
+            let hw = tasks::hw(*h);
+            self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon)
+                && unsafe { IsWindowVisible(hw).as_bool() && !IsIconic(hw).as_bool() }
+                && tasks::cloaked(hw) == 0
+                && !crate::fx::is_faded(hw)
+        }).unwrap_or(0)
     }
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有
@@ -352,13 +371,23 @@ impl App {
         self.take_front();
         std::thread::sleep(Duration::from_millis(60));
     }
+    /// 我们的面板、开始菜单后面那个窗口，铺满屏幕时才算；0 没有
+    fn behind(&self) -> isize {
+        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
+        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)).filter(|k| fills(tasks::hw(*k))).unwrap_or(0)
+    }
+    /// 这块屏的顶栏、Dock 正露在铺满屏幕的游戏上面（按 Win 键打开了应用面板）。
+    /// 全屏中用快捷键打开面板时它们没露出来，不算；游戏在别的屏上也不算
+    pub fn over_game(&self) -> bool {
+        if self.full { return false; }
+        let k = self.behind();
+        k != 0 && mon_of(k) == self.mon
+    }
     /// 后面是铺满屏幕的游戏时，先把焦点接到自己手里，和点系统任务栏一样。
     /// 要在收起面板之前调用：收起时焦点会还给游戏，很多窗口化全屏的游戏一拿到焦点就置顶，把 Dock 和要打开的应用都压在下面
     pub fn take_front(&self) {
         if cfg!(feature = "shot") { return; }
-        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
-        let Some(k) = self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)) else { return };
-        if !fills(tasks::hw(k)) { return; }
+        if self.behind() == 0 { return; }
         let (d, b) = (&self.dock.surf, &self.bar.surf);
         let Some(s) = [(self.cfg.dock_on(), d), (self.cfg.bar_on(), b)].into_iter().find(|(on, s)| *on && s.shown.get()).map(|x| x.1) else { return };
         unsafe { let _ = SetForegroundWindow(s.hwnd); }
@@ -397,6 +426,12 @@ mod tests {
         let v = [at("a", 0, true), at("b", -1920, false)];
         // 没指定、指定的没接上：都用系统主屏
         assert_eq!((pick_home(&v, ""), pick_home(&v, "b"), pick_home(&v, "c")), (0, 1, 0));
+    }
+    #[test]
+    fn tags() {
+        // 插件会存下来，算法不能变
+        assert_eq!((tag(""), tag("a")), ("cbf29ce484222325".into(), "af63dc4c8601ec8c".into()));
+        assert_ne!(tag("a"), tag("b"));
     }
     #[test]
     fn owner() {

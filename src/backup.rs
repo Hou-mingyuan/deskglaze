@@ -84,11 +84,18 @@ fn put(home: &Path, c: &Config, v: &Files) -> std::io::Result<()> {
     std::fs::rename(tmp, old)
 }
 
-fn told(r: Result<String, String>) -> bool {
+pub fn told(r: Result<String, String>) -> bool {
     let ok = r.is_ok();
     let s = r.unwrap_or_else(|e| { crate::config::log(&format!("备份: {e}")); e });
     *LAST.lock().unwrap() = s;
     ok
+}
+/// 打包好的全部设置
+pub fn bytes(c: Config) -> Result<Vec<u8>, String> { pack(c, &dir()).map_err(|e| e.to_string()) }
+/// 把备份放回来；内容不对时什么都不动
+pub fn put_back(z: &[u8]) -> Result<(), String> {
+    let (c, v) = open(z, &dir()).ok_or(t!("backup.err.file").to_string())?;
+    put(&dir(), &c, &v).map_err(|e| e.to_string())
 }
 /// 在工作线程调用：问保存到哪里再导出。没选位置返回 false
 pub fn save(c: Config) -> bool {

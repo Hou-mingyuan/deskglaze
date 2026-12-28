@@ -39,10 +39,12 @@ pub const NOTE_SEE: u32 = u32::MAX - 1;
 pub const NOTE_HELP: u32 = u32::MAX - 3;
 /// 装着的插件有更新
 pub const NOTE_PLUGS: u32 = u32::MAX - 4;
+/// 液态玻璃崩溃过，已经关掉
+pub const NOTE_LENS: u32 = u32::MAX - 5;
 /// 多久在后台看一次插件目录（秒）
 const PLUGS_EVERY: u64 = 6 * 3600;
 /// 是不是我们自己的横幅
-pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS) }
+pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS | NOTE_LENS) }
 /// 助手的提醒：每天最多一次，同一个助手版本一共提醒几天
 const HELP_DAYS: u32 = 3;
 /// 这个版本自带的其他文件。磁盘上的与它一字不差（主人没改过）才会随更新替换
@@ -316,7 +318,7 @@ fn install(ui: isize, src: usize, own: String) {
 // ---------- 替换 exe ----------
 
 /// 与 exe 同在一个文件夹、只有本模块会用的名字；不碰主人自己留的 *.old.exe
-fn side(exe: &Path, k: &str) -> PathBuf { exe.with_file_name(format!("{}.update-{k}.exe", exe.file_stem().unwrap_or_default().to_string_lossy())) }
+pub(crate) fn side(exe: &Path, k: &str) -> PathBuf { exe.with_file_name(format!("{}.update-{k}.exe", exe.file_stem().unwrap_or_default().to_string_lossy())) }
 /// 看护由 *.update-old.exe 得知原来的名字
 fn origin(me: &Path) -> Option<PathBuf> { Some(me.with_file_name(format!("{}.exe", me.file_name()?.to_str()?.strip_suffix(".update-old.exe")?))) }
 /// 杀毒软件可能正在扫描刚写好的文件，多试几次
@@ -362,7 +364,7 @@ fn extras(dir: &Path, files: &[(String, Vec<u8>)]) {
     }
 }
 /// 清掉上次更新留下的文件；看护还没退出时删不掉，下个小时再来
-fn tidy() {
+pub(crate) fn tidy() {
     let Ok(exe) = std::env::current_exe() else { return };
     for k in ["old", "new"] { let p = side(&exe, k); if p.exists() { let _ = std::fs::remove_file(p); } }
     if tmp_dir().exists() { let _ = std::fs::remove_dir_all(tmp_dir()); }
@@ -402,7 +404,7 @@ fn running() -> Vec<u32> {
     }
     v
 }
-fn image(pid: u32) -> Option<PathBuf> {
+pub(crate) fn image(pid: u32) -> Option<PathBuf> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut b, mut n) = ([0u16; 1024], 1024);
@@ -754,6 +756,7 @@ impl App {
         }
         self.open_prefs();
         if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::Tab(crate::settings::PLUG)); a.setting(Act::PlugKind(store::UP.into())); }); }
+        if id == NOTE_LENS { return self.in_prefs(|a| a.setting(Act::Tab(crate::settings::GLASS))); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }

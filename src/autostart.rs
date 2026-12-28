@@ -43,21 +43,61 @@ pub fn set(on: bool) {
     *SEEN.lock().unwrap() = None;
 }
 
-/// 把旧版本写在 Run 里的自启动换成计划任务。被用户在任务管理器里禁用的不动
+/// 卸载 own 时清掉它的自启动（计划任务 + 注册表 Run，含旧名）。指向另一份程序（比如便携版）的留着。返回有没有清理干净
+pub fn clear(own: &str) -> bool {
+    let _l = LOCK.lock().unwrap();
+    let ours = |e: Option<&str>| ours(e, own, |e| std::path::Path::new(e).exists());
+    for n in [NAME, OLD] { if run_get(n).is_none_or(|v| ours(exe_of(&v))) { run_del(n); } }
+    let r = if task_info().is_some_and(|t| !ours(t.1.as_deref())) { Ok(()) } else { task_del() };
+    if let Err(e) = &r { log(&format!("删除自启动任务失败: {e}")); }
+    *SEEN.lock().unwrap() = None;
+    r.is_ok()
+}
+/// 这一项是 own 的，或者指向的程序已经不在了
+fn ours(e: Option<&str>, own: &str, exists: impl Fn(&str) -> bool) -> bool { e.is_none_or(|e| crate::install::same_path(e, own) || !exists(e)) }
+
+/// 把旧版本写在 Run 里的自启动换成计划任务；安装版启动时顺便把仍指向便携版的自启动切过来。
+/// 被用户在任务管理器或计划任务里禁用的不动
 pub fn migrate() {
     let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         {
             let _l = LOCK.lock().unwrap();
+            let cur = std::env::current_exe().ok();
+            let installed = cur.as_deref().is_some_and(crate::install::is_installed_exe);
+            let cur_s = cur.as_deref().map(|p| p.to_string_lossy().into_owned());
             // 旧名的程序换成当前程序
             if run_on(OLD) {
-                if let Ok(e) = std::env::current_exe() { if enable(&e.to_string_lossy()) { run_del(OLD); } }
+                if let Some(e) = &cur_s { if enable(e) { run_del(OLD); } }
             } else if run_on(NAME) {
-                // 沿用登记的路径：当前运行的可能是另一份（比如开发时编译的）
-                if let Some(e) = run_get(NAME).as_deref().and_then(exe_of).filter(|e| std::path::Path::new(e).exists()) {
-                    match task_add(e) {
+                let old = run_get(NAME).as_deref().and_then(exe_of).map(String::from);
+                // 安装版切到当前安装路径；便携版或开发版沿用原登记路径
+                let target = if installed {
+                    cur_s.clone()
+                } else {
+                    old.clone().filter(|e| std::path::Path::new(e).exists())
+                };
+                if let Some(target) = target {
+                    match task_add(&target) {
                         Ok(()) => { run_del(NAME); log("自启动已改用计划任务"); }
-                        Err(e) => log(&format!("自启动无法改用计划任务，继续用注册表: {e}")),
+                        Err(e) => {
+                            if installed && !old.as_deref().is_some_and(|o| crate::install::same_path(o, &target)) {
+                                if run_set(NAME, &format!("\"{target}\"")) {
+                                    log("自启动已切换到当前安装路径");
+                                }
+                            } else {
+                                log(&format!("自启动无法改用计划任务，继续用注册表: {e}"));
+                            }
+                        }
+                    }
+                }
+            } else if installed {
+                if let (Some(cur), Some(old)) = (&cur_s, task_exe()) {
+                    if !crate::install::same_path(&old, cur) {
+                        match task_add(cur) {
+                            Ok(()) => log("自启动任务已切换到当前安装路径"),
+                            Err(e) => log(&format!("更新自启动任务失败: {e}")),
+                        }
                     }
                 }
             }
@@ -144,6 +184,52 @@ fn task_on() -> bool {
     let f = || unsafe { folder()?.GetTask(&task_name(&sid()?))?.Enabled() };
     f().is_ok_and(|v: windows::Win32::Foundation::VARIANT_BOOL| v.as_bool())
 }
+/// 自启动任务：（登录时会不会启动，指向的程序路径）
+fn task_info() -> Option<(bool, Option<String>)> {
+    unsafe {
+        let task = folder().ok()?.GetTask(&task_name(&sid().ok()?)).ok()?;
+        let xml = task.Xml().ok()?.to_string();
+        Some((task.Enabled().ok()?.as_bool() && logon_trigger_enabled(&xml), command_from_xml(&xml)))
+    }
+}
+/// 已启用且登录触发器未禁用的自启动任务所指向的程序路径
+fn task_exe() -> Option<String> { task_info().filter(|t| t.0)?.1 }
+/// 计划任务里存在且未禁用的登录触发器（XML 默认缺省 Enabled 为 true）
+fn logon_trigger_enabled(xml: &str) -> bool {
+    let mut rest = xml;
+    while let Some((_, tail)) = rest.split_once("<LogonTrigger") {
+        let Some((body, after)) = tail.split_once("</LogonTrigger>") else { break };
+        let disabled = body.split_once("<Enabled>")
+            .and_then(|(_, t)| t.split_once("</Enabled>"))
+            .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("false"));
+        if !disabled { return true; }
+        rest = after;
+    }
+    false
+}
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        if let Some(r) = rest.strip_prefix("amp;") { out.push('&'); rest = r; }
+        else if let Some(r) = rest.strip_prefix("lt;") { out.push('<'); rest = r; }
+        else if let Some(r) = rest.strip_prefix("gt;") { out.push('>'); rest = r; }
+        else if let Some(r) = rest.strip_prefix("quot;") { out.push('"'); rest = r; }
+        else if let Some(r) = rest.strip_prefix("apos;") { out.push('\''); rest = r; }
+        else { out.push('&'); }
+    }
+    out.push_str(rest);
+    out
+}
+/// 从计划任务 XML 里取出 <Command> 指向的程序路径
+fn command_from_xml(xml: &str) -> Option<String> {
+    let (_, tail) = xml.split_once("<Command>")?;
+    let (inner, _) = tail.split_once("</Command>")?;
+    let decoded = xml_unescape(inner);
+    exe_of(&decoded).map(String::from)
+}
 fn task_add(exe: &str) -> windows::core::Result<()> {
     let (sid, no) = (sid()?, VARIANT::default());
     unsafe { folder()?.RegisterTask(&task_name(&sid), &BSTR::from(task_xml(&sid, exe)), TASK_CREATE_OR_UPDATE.0, &no, &no, TASK_LOGON_INTERACTIVE_TOKEN, &no)?; }
@@ -187,6 +273,33 @@ mod tests {
         assert_eq!(exe_of(r"D:\a b\x.exe"), Some(r"D:\a b\x.exe"));
         assert_eq!(exe_of("\"\""), None);
         assert_eq!(exe_of(" "), None);
+    }
+    #[test]
+    fn clears_only_its_own() {
+        let own = r"C:\Users\a\AppData\Local\Programs\DeskGlaze\deskglaze.exe";
+        assert!(ours(Some(&own.to_uppercase()), own, |_| true));
+        assert!(!ours(Some(r"D:\soft\DeskGlaze\deskglaze.exe"), own, |_| true));
+        assert!(ours(Some(r"D:\gone\deskglaze.exe"), own, |_| false));
+        assert!(ours(None, own, |_| true));
+    }
+    #[test]
+    fn command_from_task_xml() {
+        let x = task_xml("S-1-5-21-1", r"C:\A & B\DeskGlaze\deskglaze.exe");
+        assert_eq!(command_from_xml(&x).as_deref(), Some(r"C:\A & B\DeskGlaze\deskglaze.exe"));
+        assert_eq!(
+            command_from_xml(r"<Exec><Command>&quot;D:\a &amp; b\x.exe&quot;</Command></Exec>").as_deref(),
+            Some(r"D:\a & b\x.exe")
+        );
+        assert_eq!(
+            command_from_xml(r"<Exec><Command>D:\a&amp;quot;b\x.exe</Command></Exec>").as_deref(),
+            Some(r"D:\a&quot;b\x.exe")
+        );
+        assert_eq!(command_from_xml("<Exec><Command>  </Command></Exec>"), None);
+        assert_eq!(command_from_xml("<Exec></Exec>"), None);
+        assert!(logon_trigger_enabled(&x));
+        assert!(logon_trigger_enabled("<Triggers><LogonTrigger><UserId>S-1</UserId></LogonTrigger></Triggers>"));
+        assert!(!logon_trigger_enabled("<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>"));
+        assert!(!logon_trigger_enabled("<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>"));
     }
     /// 真的登记再删掉，不碰注册表。会动到真实的自启动任务，已经有了就不测
     #[test]

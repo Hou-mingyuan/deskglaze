@@ -1,4 +1,4 @@
-// 发布之后：把两个安装包镜像到 CNB，签发更新清单。做法和出问题时怎么办见 docs/distribution.md
+// 发布之后：把便携包与安装包镜像到 CNB，签发更新清单。做法和出问题时怎么办见 docs/distribution.md
 // node tools/release/distribute.mjs --tag v0.2.4 [--init] [--dry-run]    发布或补传
 //                                   --renew                             只续签（撤下的版本也一起生效）
 //                                   --mirror-only                       只补 CNB 上缺的
@@ -12,7 +12,7 @@ import { GitHub, Branch } from './lib/github.mjs';
 import { Cnb } from './lib/cnb.mjs';
 import { changed } from './sync.mjs';
 
-const REPO = 'perfree/deskglaze', FILE = 'app-v1.json', CHANNEL = 'channel-v1', ARCH = ['x64', 'arm64'], MAX = 16 << 20;
+const REPO = 'perfree/deskglaze', FILE = 'app-v1.json', CHANNEL = 'channel-v1', ARCH = ['x64', 'arm64'], MAX = 16 << 20, SETUP_MAX = 32 << 20;
 const here = import.meta.dirname, root = path.resolve(here, '../..');
 
 /** release.conf → { app_cnb, store_cnb, app: { 编号: 公钥 }, store } */
@@ -64,6 +64,7 @@ export async function distribute({ tag, renew, mirror, init, dry, gh, cnb, branc
     if (gone.includes(v)) throw new Error(`${v} 已被撤下`);
     const rel = await gh.release(REPO, t);
     if (rel.draft || rel.prerelease || rel.tag_name !== t) throw new Error('不是正式发布');
+    const info = { name: `DeskGlaze ${t}`, body: `${rel.body ?? ''}\n\n官方镜像，与 GitHub 上的完全相同。`, latest: true };
     const assets = {};
     for (const a of ARCH) {
       const name = `DeskGlaze-${t}-${a}.zip`, f = rel.assets.find(x => x.name === name);
@@ -72,7 +73,15 @@ export async function distribute({ tag, renew, mirror, init, dry, gh, cnb, branc
       if (b.length !== f.size || f.digest !== `sha256:${h}`) throw new Error(`${name} 与 GitHub 记的摘要不同`);
       assets[a] = { name, size: b.length, sha256: h };
       if (prev?.doc.tag === t && !same(prev.doc.assets[a], assets[a])) throw new Error(`${name} 换过内容。同一个版本不能换包，请发布新版本`);
-      if (await cnb.put(t, name, b, { info: { name: `DeskGlaze ${t}`, body: `${rel.body ?? ''}\n\n官方镜像，与 GitHub 上的完全相同。`, latest: true } })) log(`${dry ? '会' : '已'}镜像 ${name}`);
+      if (await cnb.put(t, name, b, { info })) log(`${dry ? '会' : '已'}镜像 ${name}`);
+    }
+    // 双架构安装包同步到 CNB（不进更新清单，旧版本回退时没有该文件直接跳过）
+    const setupName = `DeskGlaze-${t}-setup.exe`, sf = rel.assets.find(x => x.name === setupName);
+    if (sf) {
+      if (!(sf.size > 0 && sf.size <= SETUP_MAX)) throw new Error(`${setupName} 大小异常`);
+      const sb = await gh.asset(REPO, t, setupName, SETUP_MAX), sh = sha(sb);
+      if (sb.length !== sf.size || sf.digest !== `sha256:${sh}`) throw new Error(`${setupName} 与 GitHub 记的摘要不同`);
+      if (await cnb.put(t, setupName, sb, { info })) log(`${dry ? '会' : '已'}镜像 ${setupName}`);
     }
     content = { version: v, tag: t, publishedAt: Math.floor(Date.parse(rel.published_at) / 1000), notes: notes(rel.body), body: [...(rel.body ?? '')].slice(0, 20000).join(''), assets, revoked: gone };
     const top = (await gh.latest(REPO)).json?.tag_name;

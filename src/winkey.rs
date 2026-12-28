@@ -1,19 +1,21 @@
-//! 单独按一下 Win 键或双击修饰键（Ctrl/Alt/Shift/Win）当全局快捷键用。
+//! 单独按一下 Win 键、双击修饰键（Ctrl/Alt/Shift/Win）当全局快捷键用，
+//! 以及接管 Alt+Tab / Alt+Shift+Tab 窗口切换（配置里写 alt_tab=1），Alt+Ctrl+Tab 仍交给系统切换器。
 //! 单按 Win 只在「按下 Win、没碰别的键就松开」时介入，Win+D、Win+E 这些组合键原样放行。
-//! 松开时补发一个没有实际含义的键：系统把它当成 Win 组合键，不再弹开始菜单；
-//! 我们又把「Win+这个键」注册成全局快捷键，于是照常收到 WM_HOTKEY，也有权取得前台焦点。
 //! 双击修饰键（double+ctrl / double+alt / double+shift / double+win）绝不拦截或吞掉按键本身，
 //! 仅在两次干净短按间隔不超过 DOUBLE_MS 时向主窗口投递 WM_HOTKEY。
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// 补发的键：0xE8 在 Windows 里未分配；0xE9..=0xEC 属 OEM 保留段，用作双击修饰键触发真实 WM_HOTKEY 以获得前台焦点许可（失败时回退 PostMessageW）
+/// 补发的键：0xE8 在 Windows 里未分配（单按 Win）；0xE9..=0xEC 用作双击修饰键；0xED 用作 Alt+Tab 替代热键，避免冲突
 pub const TAP: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+pub const ALT_TAP: VIRTUAL_KEY = VIRTUAL_KEY(0xED);
 pub fn double_vk(m: u8) -> VIRTUAL_KEY { VIRTUAL_KEY(0xE9 + m as u16) }
 /// 注册时要带的修饰键：双击 Win 的键是在 Win 还按着时补发的，不写上就对不上；其他的都在松开之后才补发
 pub fn double_mod(m: u8) -> HOT_KEY_MODIFIERS { if m == 3 { MOD_WIN } else { HOT_KEY_MODIFIERS(0) } }
@@ -31,11 +33,196 @@ static DOUBLE_IDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static DOUBLE_SIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DOUBLE_VIA_HK: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static DOUBLE_GEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static ALTTAB_ON: AtomicBool = AtomicBool::new(false);
+static SKIP_FULL: AtomicBool = AtomicBool::new(false);
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+static RECENT_CANCELS: std::sync::Mutex<[u64; 16]> = std::sync::Mutex::new([0; 16]);
+static CANCEL_POS: AtomicUsize = AtomicUsize::new(0);
+static RECENT_ENDED: std::sync::Mutex<[u64; 16]> = std::sync::Mutex::new([0; 16]);
+static ENDED_POS: AtomicUsize = AtomicUsize::new(0);
+/// 进程内 Alt+Tab 事件队列（避免外部窗口消息伪造与步进确认原子竞态）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AltTabEv {
+    Step { delta: isize, sid: u64, is_new: bool, at: u64 },
+    Up(u64),
+    Cancel(u64),
+}
+
+impl AltTabEv {
+    fn sid(self) -> u64 {
+        match self {
+            AltTabEv::Step { sid, .. } | AltTabEv::Up(sid) | AltTabEv::Cancel(sid) => sid,
+        }
+    }
+}
+
+struct AltQueue {
+    events: std::collections::VecDeque<AltTabEv>,
+    /// UI 线程当前正在处理的 Step 的入队时间戳（0 表示无正在处理的 Step）
+    active_step_at: u64,
+    /// UI 线程当前正在处理的事件所属会话 ID（0 表示无正在处理的事件）
+    active_sid: u64,
+}
+
+impl AltQueue {
+    const fn new() -> Self {
+        Self { events: std::collections::VecDeque::new(), active_step_at: 0, active_sid: 0 }
+    }
+    fn pending_step_at(&self) -> u64 {
+        if self.active_step_at != 0 {
+            return self.active_step_at;
+        }
+        self.events.iter().find_map(|ev| match *ev {
+            AltTabEv::Step { at, .. } => Some(at),
+            _ => None,
+        }).unwrap_or(0)
+    }
+    fn push(&mut self, ev: AltTabEv) -> bool {
+        if self.events.len() >= 64 { return false; }
+        self.events.push_back(ev);
+        true
+    }
+    fn rollback_back(&mut self, ev: AltTabEv) {
+        if self.events.back() == Some(&ev) {
+            self.events.pop_back();
+        }
+    }
+    fn pop(&mut self) -> Option<AltTabEv> {
+        let ev = self.events.pop_front()?;
+        self.active_sid = ev.sid();
+        self.active_step_at = match ev {
+            AltTabEv::Step { at, .. } => at,
+            _ => 0,
+        };
+        Some(ev)
+    }
+    fn finish(&mut self) {
+        self.active_step_at = 0;
+        self.active_sid = 0;
+    }
+    fn clear(&mut self) {
+        self.events.clear();
+        self.active_step_at = 0;
+        self.active_sid = 0;
+    }
+    fn drain_pending_sids(&mut self) -> Vec<u64> {
+        let mut sids = Vec::new();
+        if self.active_sid != 0 {
+            sids.push(self.active_sid);
+        }
+        for ev in &self.events {
+            let sid = ev.sid();
+            if sid != 0 && !sids.contains(&sid) {
+                sids.push(sid);
+            }
+        }
+        self.events.clear();
+        self.active_step_at = 0;
+        self.active_sid = 0;
+        sids
+    }
+    fn has_up(&self, sid: u64) -> bool {
+        self.events.iter().any(|ev| matches!(*ev, AltTabEv::Up(s) if s == 0 || s == sid))
+    }
+}
+
+static ALT_QUEUE: std::sync::Mutex<AltQueue> = std::sync::Mutex::new(AltQueue::new());
+/// 主线程心跳与队头/处理中 Alt+Tab 步进时间（仅在持有 ALT_QUEUE 锁时更新 PENDING_STEP_AT）
+static UI_ALIVE_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_STEP_AT: AtomicU64 = AtomicU64::new(0);
+const HEARTBEAT_TIMEOUT_MS: u64 = 3500;
+const STEP_ACK_TIMEOUT_MS: u64 = 400;
+
+/// 主线程定期上报存活心跳（如 T_IME 定时器、处理 Alt+Tab 消息时）
+pub fn ui_heartbeat() {
+    UI_ALIVE_MS.store(unsafe { GetTickCount64() }.max(1), SeqCst);
+}
+
+/// 弹出队头一条待处理 Alt+Tab 事件，并保持未确认时间戳同步直到 finish_alttab_event
+pub fn pop_alttab_event() -> Option<AltTabEv> {
+    let mut q = ALT_QUEUE.lock().unwrap();
+    let ev = q.pop();
+    PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    ev
+}
+
+/// 标记当前 Alt+Tab 事件已处理完成，顺延队内下一条 Step 的待确认时间并刷新心跳
+pub fn finish_alttab_event() {
+    {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        q.finish();
+        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    }
+    ui_heartbeat();
+}
+
+/// 检查进程内队列中是否已排入对应会话（或全局 0）的释放事件
+pub fn has_queued_up(sid: u64) -> bool {
+    ALT_QUEUE.lock().unwrap().has_up(sid)
+}
+
+fn clear_alttab_queue() {
+    let mut q = ALT_QUEUE.lock().unwrap();
+    q.clear();
+    PENDING_STEP_AT.store(0, SeqCst);
+}
+
+fn cancel_pending_queue() {
+    let sids = {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        let sids = q.drain_pending_sids();
+        PENDING_STEP_AT.store(0, SeqCst);
+        sids
+    };
+    for sid in sids {
+        record_cancel(sid);
+    }
+}
+
+fn is_ui_unresponsive(now: u64, alive_ms: u64, pending_step_at: u64, hung_api: bool) -> bool {
+    if hung_api { return true; }
+    if pending_step_at != 0 && now.saturating_sub(pending_step_at) >= STEP_ACK_TIMEOUT_MS {
+        return true;
+    }
+    alive_ms != 0 && now.saturating_sub(alive_ms) >= HEARTBEAT_TIMEOUT_MS
+}
+
+fn is_ui_hung_now() -> bool {
+    let t = TARGET.load(SeqCst);
+    if t == 0 { return true; }
+    let target = HWND(t as _);
+    if !unsafe { IsWindow(Some(target)) }.as_bool() { return true; }
+    let hung_api = unsafe { IsHungAppWindow(target) }.as_bool();
+    is_ui_unresponsive(
+        unsafe { GetTickCount64() },
+        UI_ALIVE_MS.load(SeqCst),
+        PENDING_STEP_AT.load(SeqCst),
+        hung_api,
+    )
+}
+
 thread_local! {
     static SOLO: Cell<bool> = const { Cell::new(false) };
     static TAPS: std::cell::RefCell<[TapState; 4]> = const { std::cell::RefCell::new([TapState { down_at: None, up_at: None, dirty: false }; 4]) };
     static SEEN_GEN: Cell<[u32; 4]> = const { Cell::new([0; 4]) };
+    static ALT_SEEN_GEN: Cell<usize> = const { Cell::new(0) };
+    static ALT_SEEN_DOWN: Cell<bool> = const { Cell::new(false) };
+    static ALT_MODE: Cell<AltMode> = const { Cell::new(AltMode::Idle) };
+    static TAB_KEY: Cell<TabKey> = const { Cell::new(TabKey::Idle) };
+    static CUR_SESSION: Cell<u64> = const { Cell::new(0) };
+    static ENDED_SESSION: Cell<u64> = const { Cell::new(0) };
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AltMode { Idle, Custom, System }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabKey { Idle, Owned, Passthrough }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AltDo { Pass, Tap, Swallow, Commit, Cancel }
 
 /// 解析双击修饰键：0=ctrl 1=alt 2=shift 3=win
 pub fn parse_double(s: &str) -> Option<u8> {
@@ -120,6 +307,304 @@ fn pair_of(vk: VIRTUAL_KEY) -> Option<VIRTUAL_KEY> {
     }
 }
 
+/// 追踪钩子是否亲眼看到本轮物理 Alt 从全松变为按下：
+/// - 仅在两侧 Alt 原本全松时收到 Alt Down 才置 true（严格排除长按重复事件误判）；
+/// - 最后一个 Alt 松开、或非 Alt 按键发现 Alt 已松开时清为 false。
+fn step_alt_seen(seen_down: bool, vk: VIRTUAL_KEY, down: bool, alt_down: bool, other_alt_down: bool) -> bool {
+    if vk == VK_LMENU || vk == VK_RMENU {
+        if down {
+            if !alt_down { true } else { seen_down }
+        } else if other_alt_down {
+            seen_down
+        } else {
+            false
+        }
+    } else if !alt_down {
+        false
+    } else {
+        seen_down
+    }
+}
+
+fn session_finished(sid: u64, ended_local: u64, cancelled: bool, ended_ui: bool) -> bool {
+    sid == 0 || sid == ended_local || cancelled || ended_ui
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapDecision {
+    /// 复用当前活跃会话继续步进（is_new = false）
+    Continue(u64),
+    /// 新物理 Tab 按下或 Idle 状态，分配新会话（is_new = true）
+    StartNew,
+    /// 自动重复期间检测到旧会话已由 UI 结束：复位模式但保持 Owned 吞键等待 Tab Up
+    SwallowEnded,
+}
+
+/// 在进入 alt_step 前，若 Custom 模式对应的会话已结束，复位为 Idle 并清理会话号
+fn reset_finished_custom(
+    mode: AltMode,
+    cur_sid: u64,
+    ended_local: u64,
+    cancelled: bool,
+    ended_ui: bool,
+) -> (AltMode, u64, u64) {
+    if mode == AltMode::Custom && session_finished(cur_sid, ended_local, cancelled, ended_ui) {
+        let next_ended = if cur_sid != 0 { cur_sid } else { ended_local };
+        (AltMode::Idle, 0, next_ended)
+    } else {
+        (mode, cur_sid, ended_local)
+    }
+}
+
+/// AltDo::Tap 分支决策：两次跨线程终结检查间旧会话结束时，Owned 自动重复不得新建会话
+fn resolve_tap_decision(
+    prev_mode: AltMode,
+    prev_tab: TabKey,
+    cur_sid: u64,
+    ended_local: u64,
+    cancelled: bool,
+    ended_ui: bool,
+) -> TapDecision {
+    if prev_mode == AltMode::Custom {
+        if !session_finished(cur_sid, ended_local, cancelled, ended_ui) {
+            TapDecision::Continue(cur_sid)
+        } else if prev_tab == TabKey::Owned {
+            TapDecision::SwallowEnded
+        } else {
+            TapDecision::StartNew
+        }
+    } else {
+        TapDecision::StartNew
+    }
+}
+
+fn eq_u16(buf: &[u16], s: &str) -> bool {
+    buf.iter().copied().eq(s.encode_utf16())
+}
+
+/// 判断前台窗口 UTF-16 类名是否属于 Windows 原生 Alt+Tab / 任务切换界面（零堆分配）
+fn is_system_switcher_class_u16(cls: &[u16]) -> bool {
+    eq_u16(cls, "XamlExplorerHostIslandWindow")
+        || eq_u16(cls, "MultitaskingViewFrame")
+        || eq_u16(cls, "TaskSwitcherWnd")
+}
+
+struct FgSnap {
+    hwnd: HWND,
+    buf: [u16; 128],
+    len: usize,
+}
+
+impl FgSnap {
+    fn capture() -> Option<Self> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() { return None; }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+        Some(Self { hwnd, buf, len })
+    }
+    fn class_u16(&self) -> &[u16] { &self.buf[..self.len] }
+    fn is_system_switcher(&self) -> bool {
+        self.len > 0 && is_system_switcher_class_u16(self.class_u16())
+    }
+}
+
+/// 当前前台窗口是否为 Windows 原生切换器界面
+pub fn is_system_switcher_fg() -> bool {
+    FgSnap::capture().is_some_and(|s| s.is_system_switcher())
+}
+
+/// Alt+Tab 状态机：以单个物理 Tab 周期锁定 Owned/Passthrough 保证 Down/Up 对称，并以 AltMode 锁定整轮全屏退让或自研接管。
+fn alt_step(
+    mode: AltMode,
+    tab: TabKey,
+    alt_on: bool,
+    switch_open: bool,
+    skip_full: bool,
+    vk: VIRTUAL_KEY,
+    down: bool,
+    alt_down: bool,
+    other_alt_down: bool,
+    ctrl_or_win: bool,
+    tab_down_now: bool,
+) -> (AltMode, TabKey, AltDo) {
+    if vk == VK_TAB {
+        if down {
+            return match tab {
+                TabKey::Owned => {
+                    if alt_on && alt_down && !ctrl_or_win && mode == AltMode::Custom {
+                        (AltMode::Custom, TabKey::Owned, AltDo::Tap)
+                    } else {
+                        (mode, TabKey::Owned, AltDo::Swallow)
+                    }
+                }
+                TabKey::Passthrough => (mode, TabKey::Passthrough, AltDo::Pass),
+                TabKey::Idle => {
+                    if tab_down_now || !alt_on || !alt_down || mode == AltMode::System {
+                        (mode, TabKey::Passthrough, AltDo::Pass)
+                    } else if ctrl_or_win {
+                        // Alt+Ctrl+Tab / Alt+Win+Tab 整轮交由系统切换器，同时取消已开启的 Custom 会话
+                        (AltMode::System, TabKey::Passthrough, AltDo::Pass)
+                    } else if !switch_open && skip_full {
+                        (AltMode::System, TabKey::Passthrough, AltDo::Pass)
+                    } else {
+                        (AltMode::Custom, TabKey::Owned, AltDo::Tap)
+                    }
+                }
+            };
+        }
+        let next_mode = if !alt_down {
+            AltMode::Idle
+        } else if alt_on && tab == TabKey::Idle && matches!(mode, AltMode::Idle | AltMode::Custom) {
+            // 按住 Alt 期间收到未在本钩子见过 Down 的孤立 Tab Up，说明首次 Tab 被高权限/系统拦截，整轮交还系统
+            AltMode::System
+        } else {
+            mode
+        };
+        return if tab == TabKey::Owned {
+            (next_mode, TabKey::Idle, AltDo::Swallow)
+        } else {
+            (next_mode, TabKey::Idle, AltDo::Pass)
+        };
+    }
+    if vk == VK_LMENU || vk == VK_RMENU {
+        if !down {
+            if other_alt_down {
+                return (mode, tab, AltDo::Pass);
+            }
+            if mode == AltMode::Custom || (mode == AltMode::Idle && alt_on && switch_open) {
+                return (AltMode::Idle, tab, AltDo::Commit);
+            }
+            return (AltMode::Idle, tab, AltDo::Pass);
+        }
+        // 新物理 Alt 从全松变为按下时同步复位遗留模式（System/Custom），同时保留 Tab 归属确保 Down/Up 对称
+        let next_mode = if !alt_down { AltMode::Idle } else { mode };
+        return (next_mode, tab, AltDo::Pass);
+    }
+    if vk == VK_ESCAPE && down && alt_on && alt_down && (mode == AltMode::Custom || (mode == AltMode::Idle && switch_open)) {
+        return (AltMode::Idle, tab, AltDo::Cancel);
+    }
+    if !alt_down {
+        let next_tab = if tab_down_now { tab } else { TabKey::Idle };
+        return (AltMode::Idle, next_tab, AltDo::Pass);
+    }
+    (mode, tab, AltDo::Pass)
+}
+
+fn looks_fullscreen(
+    d3d_fs: bool,
+    is_shell: bool,
+    visible: bool,
+    iconic: bool,
+    zoomed: bool,
+    has_caption: bool,
+    r: RECT,
+    mon: RECT,
+) -> bool {
+    if d3d_fs { return true; }
+    if is_shell || !visible || iconic { return false; }
+    let covers = r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom;
+    covers && (!zoomed || !has_caption)
+}
+
+fn is_fg_fullscreen_for(snap: Option<&FgSnap>) -> bool {
+    if matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_RUNNING_D3D_FULL_SCREEN)) {
+        return true;
+    }
+    let Some(s) = snap else { return false };
+    let fg = s.hwnd;
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)); }
+    let target = TARGET.load(SeqCst);
+    let own_pid = if target != 0 {
+        let mut p = 0u32;
+        unsafe { GetWindowThreadProcessId(HWND(target as _), Some(&mut p)); }
+        p
+    } else {
+        std::process::id()
+    };
+    if own_pid != 0 && fg_pid == own_pid { return false; }
+    let cls = String::from_utf16_lossy(s.class_u16());
+    let is_shell = crate::view::is_shell(&cls);
+    let (visible, iconic, zoomed, has_caption) = unsafe {
+        (
+            IsWindowVisible(fg).as_bool(),
+            IsIconic(fg).as_bool(),
+            IsZoomed(fg).as_bool(),
+            (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) != 0,
+        )
+    };
+    let mut r = RECT::default();
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetWindowRect(fg, &mut r).is_err() } { return false; }
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+        return false;
+    }
+    looks_fullscreen(false, is_shell, visible, iconic, zoomed, has_caption, r, mi.rcMonitor)
+}
+
+/// 代际切换时复位模式，同时根据系统当前 Tab 按下状态保留 Owned 或建立 Passthrough，防止吞掉释放事件
+fn alt_sync_gen(tab: TabKey, tab_down_now: bool) -> (AltMode, TabKey) {
+    let next_tab = if !tab_down_now {
+        TabKey::Idle
+    } else if tab == TabKey::Owned {
+        TabKey::Owned
+    } else {
+        TabKey::Passthrough
+    };
+    (AltMode::Idle, next_tab)
+}
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION.fetch_add(1, SeqCst)
+}
+
+fn record_cancel(sid: u64) {
+    if sid == 0 { return; }
+    let mut buf = RECENT_CANCELS.lock().unwrap();
+    let idx = CANCEL_POS.fetch_add(1, SeqCst) % buf.len();
+    buf[idx] = sid;
+}
+
+fn push_alttab_ev(ev: AltTabEv) -> bool {
+    let t = TARGET.load(SeqCst);
+    if t == 0 { return false; }
+    let mut q = ALT_QUEUE.lock().unwrap();
+    if !q.push(ev) { return false; }
+    PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(0), LPARAM(0)).is_ok() };
+    if !ok {
+        q.rollback_back(ev);
+        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    }
+    ok
+}
+
+/// 当前是否仍有任一侧 Alt 键处于按下状态
+pub fn alt_still_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_LMENU.0 as i32) < 0 || GetAsyncKeyState(VK_RMENU.0 as i32) < 0 }
+}
+
+/// 指定会话 ID 是否曾被记录为 Alt+Esc 取消
+pub fn is_session_cancelled(sid: u64) -> bool {
+    if sid == 0 { return false; }
+    RECENT_CANCELS.lock().unwrap().contains(&sid)
+}
+
+/// 通知钩子线程指定切换会话已在 UI 侧结束（鼠标点选、回车提交、失焦/Esc 取消等），
+/// 使钩子在不松开 Alt 继续按 Tab 时可立即开启新会话，且松开 Alt 时不再多发陈旧 Up。
+pub fn mark_session_ended(sid: u64) {
+    if sid == 0 { return; }
+    let mut buf = RECENT_ENDED.lock().unwrap();
+    let idx = ENDED_POS.fetch_add(1, SeqCst) % buf.len();
+    buf[idx] = sid;
+}
+
+/// 指定会话 ID 是否已由 UI 侧标记为结束
+pub fn is_session_ended(sid: u64) -> bool {
+    if sid == 0 { return false; }
+    RECENT_ENDED.lock().unwrap().contains(&sid)
+}
 unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if n == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
@@ -129,6 +614,29 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let on = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let held = down && on(vk);
+            let alt_on = ALTTAB_ON.load(SeqCst);
+            let gen = ALT_GEN.load(SeqCst);
+            let mut tab_down_now = false;
+            let mut alt_down = false;
+            let mut other_alt_down = false;
+            let mut alt_seen_down = false;
+            if alt_on || TAB_KEY.get() != TabKey::Idle || ALT_SEEN_GEN.get() != gen {
+                tab_down_now = on(VK_TAB);
+                if ALT_SEEN_GEN.get() != gen {
+                    ALT_SEEN_GEN.set(gen);
+                    let (nm, nt) = alt_sync_gen(TAB_KEY.get(), tab_down_now);
+                    ALT_MODE.set(nm);
+                    TAB_KEY.set(nt);
+                    CUR_SESSION.set(0);
+                    ALT_SEEN_DOWN.set(false);
+                }
+                if alt_on || TAB_KEY.get() != TabKey::Idle {
+                    alt_down = on(VK_LMENU) || on(VK_RMENU);
+                    other_alt_down = if vk == VK_LMENU { on(VK_RMENU) } else if vk == VK_RMENU { on(VK_LMENU) } else { false };
+                    alt_seen_down = step_alt_seen(ALT_SEEN_DOWN.get(), vk, down, alt_down, other_alt_down);
+                    ALT_SEEN_DOWN.set(alt_seen_down);
+                }
+            }
             let ui = DOUBLE_UI.load(SeqCst);
             let mask = (0..4).fold(0u8, |m, i| if DOUBLE_IDS[i].load(SeqCst) != 0 { m | (1 << i) } else { m });
             if mask != 0 && ui != 0 {
@@ -174,6 +682,151 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // 没能补发时放行原来的松开，绝不让 Win 键卡在按下状态
                 if tap && release(vk) { return LRESULT(1); }
             }
+            if alt_on || TAB_KEY.get() != TabKey::Idle {
+                // 新一轮物理 Alt 从松开变为按下时同步复位遗留模式并清理残留周期，避免丢 Alt Up 后跨轮串号或误退让
+                if (vk == VK_LMENU || vk == VK_RMENU) && down && !alt_down {
+                    ALT_MODE.set(AltMode::Idle);
+                    let old = CUR_SESSION.replace(0);
+                    if old != 0 {
+                        ENDED_SESSION.set(old);
+                    }
+                }
+                let ctrl_or_win = [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN].into_iter().any(on);
+                let cur_local = CUR_SESSION.get();
+                let (rm, rc, re) = reset_finished_custom(
+                    ALT_MODE.get(),
+                    cur_local,
+                    ENDED_SESSION.get(),
+                    is_session_cancelled(cur_local),
+                    is_session_ended(cur_local),
+                );
+                ALT_MODE.set(rm);
+                CUR_SESSION.set(rc);
+                ENDED_SESSION.set(re);
+                let prev_tab = TAB_KEY.get();
+                // 主界面卡死时仅在物理 Tab 尚未被 Owned 的边界交还给系统，维持 Down/Up 对称
+                let fresh_alt_tab = alt_on && vk == VK_TAB && down && alt_down && !ctrl_or_win && prev_tab == TabKey::Idle;
+                let ui_hung = fresh_alt_tab && is_ui_hung_now();
+                if ui_hung {
+                    cancel_pending_queue();
+                    let old = CUR_SESSION.replace(0);
+                    if old != 0 {
+                        ENDED_SESSION.set(old);
+                        record_cancel(old);
+                    }
+                    ALT_MODE.set(AltMode::Idle);
+                }
+                let prev_mode = ALT_MODE.get();
+                let fg_snap = if fresh_alt_tab && alt_seen_down && !ui_hung { FgSnap::capture() } else { None };
+                let sys_switcher_fg = fg_snap.as_ref().is_some_and(FgSnap::is_system_switcher);
+                let yield_system = fresh_alt_tab
+                    && (!alt_seen_down
+                        || ui_hung
+                        || sys_switcher_fg
+                        || (SKIP_FULL.load(SeqCst) && prev_mode == AltMode::Idle && is_fg_fullscreen_for(fg_snap.as_ref())));
+                let (nm, nt, act) = alt_step(
+                    prev_mode,
+                    prev_tab,
+                    alt_on,
+                    false,
+                    yield_system,
+                    vk,
+                    down,
+                    alt_down,
+                    other_alt_down,
+                    ctrl_or_win,
+                    tab_down_now,
+                );
+                ALT_MODE.set(nm);
+                TAB_KEY.set(nt);
+                if nm == AltMode::System {
+                    ALT_SEEN_DOWN.set(false);
+                }
+                match act {
+                    AltDo::Pass => {
+                        if prev_mode == AltMode::Custom && nm != AltMode::Custom {
+                            let sid = CUR_SESSION.replace(0);
+                            if sid != 0 {
+                                ENDED_SESSION.set(sid);
+                                if nm == AltMode::System {
+                                    record_cancel(sid);
+                                    if !is_ui_hung_now() {
+                                        let _ = push_alttab_ev(AltTabEv::Cancel(sid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AltDo::Tap => {
+                        let cl = CUR_SESSION.get();
+                        let (sid, is_new) = match resolve_tap_decision(
+                            prev_mode,
+                            prev_tab,
+                            cl,
+                            ENDED_SESSION.get(),
+                            is_session_cancelled(cl),
+                            is_session_ended(cl),
+                        ) {
+                            TapDecision::Continue(s) => (s, false),
+                            TapDecision::StartNew => {
+                                if prev_mode == AltMode::Custom && cl != 0 {
+                                    ENDED_SESSION.set(cl);
+                                }
+                                (next_session_id(), true)
+                            }
+                            TapDecision::SwallowEnded => {
+                                ALT_MODE.set(AltMode::Idle);
+                                CUR_SESSION.set(0);
+                                if cl != 0 { ENDED_SESSION.set(cl); }
+                                TAB_KEY.set(TabKey::Owned);
+                                return LRESULT(1);
+                            }
+                        };
+                        let shift = on(VK_LSHIFT) || on(VK_RSHIFT);
+                        let delta = if shift { -1 } else { 1 };
+                        let now = GetTickCount64().max(1);
+                        if alt_tap() && push_alttab_ev(AltTabEv::Step { delta, sid, is_new, at: now }) {
+                            CUR_SESSION.set(sid);
+                            return LRESULT(1);
+                        }
+                        // 投递失败：首次按下回退 Passthrough 放行物理 Tab；已接管重复按键保持 Owned 维持 Down/Up 对称
+                        if prev_tab == TabKey::Idle {
+                            ALT_MODE.set(prev_mode);
+                            TAB_KEY.set(TabKey::Passthrough);
+                        } else {
+                            ALT_MODE.set(prev_mode);
+                            TAB_KEY.set(TabKey::Owned);
+                            return LRESULT(1);
+                        }
+                    }
+                    AltDo::Swallow => return LRESULT(1),
+                    AltDo::Cancel => {
+                        let sid = CUR_SESSION.replace(0);
+                        if sid == 0 {
+                            return CallNextHookEx(None, n, wp, lp);
+                        }
+                        ENDED_SESSION.set(sid);
+                        record_cancel(sid);
+                        if is_ui_hung_now() {
+                            return CallNextHookEx(None, n, wp, lp);
+                        }
+                        let _ = push_alttab_ev(AltTabEv::Cancel(sid));
+                        return LRESULT(1);
+                    }
+                    // 绝不吞掉 Alt 松开，以免修饰键卡住
+                    AltDo::Commit => {
+                        let sid = CUR_SESSION.replace(0);
+                        if !session_finished(sid, ENDED_SESSION.get(), is_session_cancelled(sid), is_session_ended(sid)) {
+                            ENDED_SESSION.set(sid);
+                            if is_ui_hung_now() {
+                                record_cancel(sid);
+                            } else {
+                                let _ = push_alttab_ev(AltTabEv::Up(sid));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     CallNextHookEx(None, n, wp, lp)
@@ -202,8 +855,15 @@ fn release(win: VIRTUAL_KEY) -> bool {
     unsafe { SendInput(&v, size_of::<INPUT>() as i32) == v.len() as u32 }
 }
 
+/// 注入带记号的 ALT_TAP 按下与松开，保留当前的 Alt/Shift 状态触发全局热键
+fn alt_tap() -> bool {
+    let mk = |f| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: ALT_TAP, dwFlags: f, dwExtraInfo: MARK, ..Default::default() } } };
+    let v = [mk(KEYBD_EVENT_FLAGS(0)), mk(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(&v, size_of::<INPUT>() as i32) == v.len() as u32 }
+}
+
 fn sync_hook(quiet: bool) {
-    let want = WIN_SOLO.load(SeqCst) || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0);
+    let want = WIN_SOLO.load(SeqCst) || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
     let id = THREAD.load(SeqCst);
     if want == (id != 0) { return; }
     if !want {
@@ -214,6 +874,12 @@ fn sync_hook(quiet: bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SOLO.set(false);
+        ALT_SEEN_GEN.set(ALT_GEN.load(SeqCst));
+        ALT_MODE.set(AltMode::Idle);
+        TAB_KEY.set(if GetAsyncKeyState(VK_TAB.0 as i32) < 0 { TabKey::Passthrough } else { TabKey::Idle });
+        CUR_SESSION.set(0);
+        ENDED_SESSION.set(0);
         let h = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
             Ok(h) => h,
             Err(e) => { if !quiet { crate::config::log(&format!("无法接管键盘快捷键: {e}")); } let _ = tx.send(0); return; }
@@ -223,6 +889,12 @@ fn sync_hook(quiet: bool) {
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let _ = tx.send(GetCurrentThreadId());
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
+        SOLO.set(false);
+        ALT_SEEN_GEN.set(ALT_GEN.load(SeqCst));
+        ALT_MODE.set(AltMode::Idle);
+        TAB_KEY.set(TabKey::Idle);
+        CUR_SESSION.set(0);
+        ENDED_SESSION.set(0);
         let _ = UnhookWindowsHookEx(h);
     });
     THREAD.store(rx.recv().unwrap_or(0), SeqCst);
@@ -247,6 +919,35 @@ pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], quiet
         if old_id != ids[i] || old_via != via[i] || old_sig != sigs[i] { DOUBLE_GEN[i].fetch_add(1, SeqCst); }
     }
     sync_hook(quiet);
+}
+
+/// 开关 Alt+Tab 窗口切换监听
+pub fn set_alt_tab(on: bool, quiet: bool) {
+    clear_alttab_queue();
+    if on { ui_heartbeat(); }
+    let prev = ALTTAB_ON.swap(on, SeqCst);
+    if prev != on {
+        ALT_GEN.fetch_add(1, SeqCst);
+    }
+    sync_hook(quiet);
+}
+
+pub fn set_alt_tab_skip_full(on: bool) { SKIP_FULL.store(on, SeqCst); }
+pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
+
+/// 退出前关闭所有监听并结束钩子线程
+pub fn stop() {
+    clear_alttab_queue();
+    WIN_SOLO.store(false, SeqCst);
+    for i in 0..4 {
+        DOUBLE_IDS[i].store(0, SeqCst);
+        DOUBLE_VIA_HK[i].store(false, SeqCst);
+        DOUBLE_SIG[i].store(0, SeqCst);
+        DOUBLE_GEN[i].fetch_add(1, SeqCst);
+    }
+    ALTTAB_ON.store(false, SeqCst);
+    ALT_GEN.fetch_add(1, SeqCst);
+    sync_hook(true);
 }
 
 #[cfg(test)]
@@ -317,6 +1018,414 @@ mod tests {
         assert_eq!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(0), true, false, 100), (Some(0), false, false, 140), (Some(0), true, false, 200), (Some(0), false, false, 240), (Some(0), true, false, 300), (Some(0), false, false, 340)], 1), [0, 0]);
         // Ctrl 后接 Alt 不触发
         assert!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(1), true, false, 100), (Some(1), false, false, 140)], 0b11).is_empty());
+    }
+
+    #[test]
+    fn alt_tab_state_machine() {
+        let run = |seq: &[(VIRTUAL_KEY, bool, bool, bool, bool)], switch_open: bool| {
+            let (mut m, mut t) = (AltMode::Idle, TabKey::Idle);
+            seq.iter()
+                .map(|&(vk, down, alt_down, other_alt, ctrl_win)| {
+                    let (nm, nt, act) = alt_step(m, t, true, switch_open, false, vk, down, alt_down, other_alt, ctrl_win, false);
+                    (m, t) = (nm, nt);
+                    act
+                })
+                .collect::<Vec<_>>()
+        };
+        // 普通 Alt+Tab 与按住连续 Tab
+        assert_eq!(
+            run(&[
+                (VK_LMENU, true, false, false, false),
+                (VK_TAB, true, true, false, false),
+                (VK_TAB, false, true, false, false),
+                (VK_TAB, true, true, false, false),
+                (VK_TAB, false, true, false, false),
+                (VK_LMENU, false, true, false, false),
+            ], false),
+            vec![AltDo::Pass, AltDo::Tap, AltDo::Swallow, AltDo::Tap, AltDo::Swallow, AltDo::Commit]
+        );
+        // Alt+Shift+Tab（Shift 不在 ctrl_win 里）
+        assert_eq!(
+            run(&[
+                (VK_LMENU, true, false, false, false),
+                (VK_LSHIFT, true, true, false, false),
+                (VK_TAB, true, true, false, false),
+                (VK_TAB, false, true, false, false),
+                (VK_LMENU, false, true, false, false),
+            ], false),
+            vec![AltDo::Pass, AltDo::Pass, AltDo::Tap, AltDo::Swallow, AltDo::Commit]
+        );
+        // Ctrl+Alt+Tab / Win+Tab / Alt+F 原样放行
+        assert_eq!(
+            run(&[
+                (VK_TAB, true, true, false, true),
+                (VK_TAB, false, true, false, true),
+                (VK_F, true, true, false, false),
+                (VK_F, false, true, false, false),
+            ], false),
+            vec![AltDo::Pass, AltDo::Pass, AltDo::Pass, AltDo::Pass]
+        );
+        // Alt+Esc 取消
+        assert_eq!(
+            run(&[
+                (VK_TAB, true, true, false, false),
+                (VK_ESCAPE, true, true, false, false),
+                (VK_TAB, false, true, false, false),
+            ], false),
+            vec![AltDo::Tap, AltDo::Cancel, AltDo::Swallow]
+        );
+        // 切换器已开着时按 Alt+Esc 仍可取消
+        assert_eq!(alt_step(AltMode::Idle, TabKey::Idle, true, true, false, VK_ESCAPE, true, true, false, false, false).2, AltDo::Cancel);
+        // 左右 Alt 同时按下再依次松开：仅最后一个松开时 Commit
+        assert_eq!(
+            run(&[
+                (VK_TAB, true, true, false, false),
+                (VK_TAB, false, true, false, false),
+                (VK_LMENU, false, true, true, false),
+                (VK_RMENU, false, true, false, false),
+            ], false),
+            vec![AltDo::Tap, AltDo::Swallow, AltDo::Pass, AltDo::Commit]
+        );
+        // 丢失 Alt 松开后，下一次非 Alt 事件自动复位
+        let (m, t, act1) = alt_step(AltMode::Custom, TabKey::Owned, true, false, false, VK_F, true, false, false, false, false);
+        assert_eq!((m, t, act1), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+        // Tab 仍按着且归属 Owned 时遇到 Tab Up，必须对称吞掉并复位
+        let (m, t, act2) = alt_step(AltMode::Custom, TabKey::Owned, true, false, false, VK_TAB, false, false, false, false, true);
+        assert_eq!((m, t, act2), (AltMode::Idle, TabKey::Idle, AltDo::Swallow));
+    }
+
+    #[test]
+    fn tab_down_up_symmetry_under_repeat_and_modifier_changes() {
+        // Alt+Tab 后按住 Ctrl 继续触发 Tab 自动重复：绝不能把首帧已吞的周期中途放给系统
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a1), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, true, true);
+        assert_eq!((m, t, a2), (AltMode::Custom, TabKey::Owned, AltDo::Swallow));
+        let (m, t, a3) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, true, true);
+        assert_eq!((m, t, a3), (AltMode::Custom, TabKey::Idle, AltDo::Swallow));
+
+        // 普通 Tab 先按下再按下 Alt 触发重复：已放行的周期必须全程放行
+        let (m, t, b1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, true, false, false, false, false);
+        assert_eq!((m, t, b1), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, b2) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, true);
+        assert_eq!((m, t, b2), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, b3) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, b3), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+
+        // 先松 Alt 再松 Tab：Commit 仍保留 TabKey::Owned，随后 Tab Up 对称吞掉
+        let (m, t, c1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, c1), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+        let (m, t, c2) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, true);
+        assert_eq!((m, t, c2), (AltMode::Idle, TabKey::Owned, AltDo::Commit));
+        let (m, t, c3) = alt_step(m, t, true, false, false, VK_TAB, false, false, false, false, true);
+        assert_eq!((m, t, c3), (AltMode::Idle, TabKey::Idle, AltDo::Swallow));
+    }
+
+    #[test]
+    fn fullscreen_yield_locks_entire_alt_cycle() {
+        // 首次全屏退让后，即使前台变化使 skip_full 变 false，连按 Tab / Esc 仍全放行直到最后一个 Alt 松开
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, true, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a1), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, a2), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, a3) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a3), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a4) = alt_step(m, t, true, false, false, VK_ESCAPE, true, true, false, false, true);
+        assert_eq!((m, t, a4), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        // 同轮未松 Alt 时再按 Tab 应重新进入正常周期前，先测试另一条连续系统退让后再松 Alt
+        let (m, t, b1) = alt_step(AltMode::System, TabKey::Idle, true, false, false, VK_LMENU, false, true, true, false, false);
+        assert_eq!((m, t, b1), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, b2) = alt_step(m, t, true, false, false, VK_RMENU, false, true, false, false, false);
+        assert_eq!((m, t, b2), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+        let (m, t, b3) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, b3), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+    }
+
+    #[test]
+    fn toggle_generation_resets_mode_without_sticking_tab() {
+        // 已停用 Alt+Tab（alt_on=false），但之前的 Tab 仍处于 Owned 按下态时，Tab Up 仍应被对称吞掉
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Owned, false, false, false, VK_TAB, false, false, false, false, true);
+        assert_eq!((m, t, a1), (AltMode::Idle, TabKey::Idle, AltDo::Swallow));
+        // 停用期间新的 Tab Down 不被拦截
+        let (m, t, a2) = alt_step(m, t, false, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a2), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+    }
+
+    #[test]
+    fn sync_gen_and_preheld_tab_never_steal_passthrough() {
+        assert_ne!(ALT_TAP, TAP);
+        assert!((0..4).all(|m| double_vk(m) != ALT_TAP));
+        assert_eq!(alt_sync_gen(TabKey::Idle, false), (AltMode::Idle, TabKey::Idle));
+        assert_eq!(alt_sync_gen(TabKey::Idle, true), (AltMode::Idle, TabKey::Passthrough));
+        assert_eq!(alt_sync_gen(TabKey::Passthrough, true), (AltMode::Idle, TabKey::Passthrough));
+        assert_eq!(alt_sync_gen(TabKey::Passthrough, false), (AltMode::Idle, TabKey::Idle));
+        assert_eq!(alt_sync_gen(TabKey::Owned, true), (AltMode::Idle, TabKey::Owned));
+        assert_eq!(alt_sync_gen(TabKey::Owned, false), (AltMode::Idle, TabKey::Idle));
+
+        // 启用钩子或代际切换前已按住 Tab：即使在 Idle 收到 Alt+Tab repeat，也必须全程 Passthrough 不吞 Up
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, true, true, false, false, true);
+        assert_eq!((m, t, a1), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, a2), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+        // 代际重置后已处于 Passthrough 的周期仍全程放行
+        let (m, t) = alt_sync_gen(TabKey::Passthrough, true);
+        let (m, t, b1) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, true);
+        assert_eq!((m, t, b1), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, b2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, b2), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+    }
+
+    #[test]
+    fn ui_unresponsive_triggers_system_fallback() {
+        // 正常活跃与未达阈值不误判
+        assert!(!is_ui_unresponsive(1000, 900, 0, false));
+        assert!(!is_ui_unresponsive(1000, 0, 0, false));
+        assert!(!is_ui_unresponsive(1399, 1000, 1000, false));
+        assert!(!is_ui_unresponsive(4499, 1000, 0, false));
+        // 系统判定无响应、未 ack 步进超时（>=400ms）、心跳超时（>=3500ms）均退让
+        assert!(is_ui_unresponsive(1000, 1000, 0, true));
+        assert!(is_ui_unresponsive(1400, 1000, 1000, false));
+        assert!(is_ui_unresponsive(4500, 1000, 0, false));
+        // 退让进入 System 后，整轮锁死放行并保持 TabKey::Passthrough 对称
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, true, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a1), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, a2), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, a3) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, false);
+        assert_eq!((m, t, a3), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+    }
+
+    #[test]
+    fn alttab_queue_tracks_pending_step_without_ack_race() {
+        let mut q = AltQueue::new();
+        assert_eq!(q.pending_step_at(), 0);
+        let s1 = AltTabEv::Step { delta: 1, sid: 11, is_new: true, at: 100 };
+        let s2 = AltTabEv::Step { delta: -1, sid: 11, is_new: false, at: 250 };
+        let up = AltTabEv::Up(11);
+        assert!(q.push(s1));
+        assert_eq!(q.pending_step_at(), 100);
+        assert!(q.push(s2));
+        assert!(q.push(up));
+        assert!(q.has_up(11));
+        assert!(!q.has_up(12));
+        // 弹出 s1 后，处理期间 s1 仍占住 pending_step_at，且队内 up 仍可见
+        assert_eq!(q.pop(), Some(s1));
+        assert_eq!(q.pending_step_at(), 100);
+        assert!(q.has_up(11));
+        // 完成 s1 后，自动顺延到队头未处理的 s2 时间戳
+        q.finish();
+        assert_eq!(q.pending_step_at(), 250);
+        // 弹出并完成 s2 后，仅剩 up，pending_step_at 归零
+        assert_eq!(q.pop(), Some(s2));
+        assert_eq!(q.pending_step_at(), 250);
+        q.finish();
+        assert_eq!(q.pending_step_at(), 0);
+        // 投递失败回滚队尾仅移除匹配元素
+        q.rollback_back(s1);
+        assert!(q.has_up(11));
+        q.rollback_back(up);
+        assert!(!q.has_up(11));
+        assert_eq!(q.pop(), None);
+        // 清空归零
+        assert!(q.push(s1));
+        q.clear();
+        assert_eq!(q.pending_step_at(), 0);
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn record_cancel_marks_hung_session_cancelled() {
+        let sid = 0xDEAD_BEEF_0001u64;
+        assert!(!is_session_cancelled(sid));
+        record_cancel(sid);
+        assert!(is_session_cancelled(sid));
+    }
+
+    #[test]
+    fn drain_pending_sids_collects_active_and_queued_sessions_and_clears() {
+        let mut q = AltQueue::new();
+        let sid1 = 101u64;
+        let sid2 = 202u64;
+        assert!(q.push(AltTabEv::Step { delta: 1, sid: sid1, is_new: true, at: 10 }));
+        assert!(q.push(AltTabEv::Up(sid1)));
+        assert!(q.push(AltTabEv::Step { delta: 1, sid: sid2, is_new: true, at: 20 }));
+        assert_eq!(q.pop(), Some(AltTabEv::Step { delta: 1, sid: sid1, is_new: true, at: 10 }));
+        let sids = q.drain_pending_sids();
+        assert_eq!(sids, vec![sid1, sid2]);
+        assert_eq!(q.pending_step_at(), 0);
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn unseen_alt_down_yields_entire_cycle_to_system() {
+        // 管理员窗口在前台时钩子漏掉了 Alt Down，长按重复（alt_down=true）不能误置 seen=true
+        let seen = step_alt_seen(false, VK_LMENU, true, true, false);
+        assert!(!seen);
+        // 弹出原生切换器后恢复收键，再按 Tab 必须整轮交给系统
+        let seen = step_alt_seen(seen, VK_TAB, true, true, false);
+        assert!(!seen);
+        let (m, t, a1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, !seen, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a1), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        // 同轮松开并继续按 Tab 仍放行给系统
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, a2), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, a3) = alt_step(m, t, true, false, !seen, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a3), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a4) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, a4), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        // 双侧 Alt 全松后复位
+        let seen = step_alt_seen(seen, VK_LMENU, false, true, false);
+        assert!(!seen);
+        let (m, t, a5) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, false);
+        assert_eq!((m, t, a5), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+
+        // 下一轮正常收到 Alt Down（!alt_down）后置 seen=true，正常接管
+        let seen = step_alt_seen(seen, VK_LMENU, true, false, false);
+        assert!(seen);
+        let (m, t, b1) = alt_step(m, t, true, false, !seen, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, b1), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+        // 双 Alt 同时按下后仅松开左侧，seen 仍应保持 true；松开右侧才清为 false
+        let seen = step_alt_seen(seen, VK_RMENU, true, true, true);
+        assert!(seen);
+        let seen = step_alt_seen(seen, VK_LMENU, false, true, true);
+        assert!(seen);
+        let seen = step_alt_seen(seen, VK_RMENU, false, true, false);
+        assert!(!seen);
+        // 丢失 Alt Up 后，非 Alt 键发现 !alt_down 自动清为 false
+        let seen = step_alt_seen(true, VK_F, true, false, false);
+        assert!(!seen);
+
+        // 跨权限窗口漏收上一轮 Alt Up 导致残留 seen_down == true，此时恢复收键遇到孤立 Tab Up 必须锁定 System 整轮退让
+        let (m, t, u1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, u1), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, u2) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, u2), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, u3) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, u3), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, u4) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, false);
+        assert_eq!((m, t, u4), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+
+        // 原生切换器前台类名识别与普通窗口排除（UTF-16 零堆分配）
+        let u16_of = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_system_switcher_class_u16(&u16_of("XamlExplorerHostIslandWindow")));
+        assert!(is_system_switcher_class_u16(&u16_of("MultitaskingViewFrame")));
+        assert!(is_system_switcher_class_u16(&u16_of("TaskSwitcherWnd")));
+        assert!(!is_system_switcher_class_u16(&u16_of("CabinetWClass")));
+        assert!(!is_system_switcher_class_u16(&u16_of("Chrome_WidgetWin_1")));
+    }
+
+    #[test]
+    fn custom_session_yields_to_system_on_ctrl_alt_tab_and_native_switcher() {
+        // 1. Custom + Idle 下按 Ctrl+Alt+Tab：转 System 放行系统并锁定整轮直到双 Alt 全松
+        let (m, t, a1) = alt_step(AltMode::Custom, TabKey::Idle, true, false, false, VK_TAB, true, true, false, true, false);
+        assert_eq!((m, t, a1), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, true, true);
+        assert_eq!((m, t, a2), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, a3) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, a3), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, a4) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, false);
+        assert_eq!((m, t, a4), (AltMode::Idle, TabKey::Passthrough, AltDo::Pass));
+
+        // 2. Custom + Idle 下收到孤立 Tab Up（alt_down=true）：转 System 退让
+        assert_eq!(
+            alt_step(AltMode::Custom, TabKey::Idle, true, false, false, VK_TAB, false, true, false, false, true),
+            (AltMode::System, TabKey::Idle, AltDo::Pass)
+        );
+
+        // 3. Custom + Idle 下前台已检测到原生切换器（skip_full=true）：转 System 退让
+        assert_eq!(
+            alt_step(AltMode::Custom, TabKey::Idle, true, false, true, VK_TAB, true, true, false, false, false),
+            (AltMode::System, TabKey::Passthrough, AltDo::Pass)
+        );
+
+        // 4. Idle + Idle 下按 Ctrl+Alt+Tab：同样锁定整轮 System，松开 Ctrl 保持 Alt 再按 Tab 仍放行
+        let (m, t, c1) = alt_step(AltMode::Idle, TabKey::Idle, true, false, false, VK_TAB, true, true, false, true, false);
+        assert_eq!((m, t, c1), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, c2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, true, true);
+        assert_eq!((m, t, c2), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, c3) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, c3), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        let (m, t, c4) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, c4), (AltMode::System, TabKey::Idle, AltDo::Pass));
+        let (m, t, c5) = alt_step(m, t, true, false, false, VK_LMENU, false, true, false, false, false);
+        assert_eq!((m, t, c5), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+        let (m, t, c6) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, c6), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+    }
+
+    #[test]
+    fn mark_session_ended_allows_restarting_while_alt_held() {
+        let sid = 0xCAFE_BABE_0001u64;
+        mark_session_ended(0);
+        assert!(!is_session_ended(0));
+        assert!(!is_session_ended(sid));
+        assert!(!session_finished(sid, 0, false, is_session_ended(sid)));
+
+        mark_session_ended(sid);
+        assert!(is_session_ended(sid));
+        assert!(session_finished(sid, 0, false, is_session_ended(sid)));
+
+        // 1. Custom + Idle + ended(S)：复位为 Idle 并清零会话号，新物理 Tab Down 分配新会话（StartNew）
+        let (rm, rc, re) = reset_finished_custom(AltMode::Custom, sid, 0, false, is_session_ended(sid));
+        assert_eq!((rm, rc, re), (AltMode::Idle, 0, sid));
+        let (m, t, act) = alt_step(rm, TabKey::Idle, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, act), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+        assert_eq!(resolve_tap_decision(rm, TabKey::Idle, rc, re, false, false), TapDecision::StartNew);
+
+        // 2. Custom + Owned + ended(S)：重复 Down 吞掉、对应 Up 吞掉、下次新物理 Down 开启新会话
+        let (rm, rc, re) = reset_finished_custom(AltMode::Custom, sid, 0, false, is_session_ended(sid));
+        assert_eq!((rm, rc, re), (AltMode::Idle, 0, sid));
+        let (m, t, r1) = alt_step(rm, TabKey::Owned, true, false, false, VK_TAB, true, true, false, false, true);
+        assert_eq!((m, t, r1), (AltMode::Idle, TabKey::Owned, AltDo::Swallow));
+        let (m, t, r2) = alt_step(m, t, true, false, false, VK_TAB, false, true, false, false, true);
+        assert_eq!((m, t, r2), (AltMode::Idle, TabKey::Idle, AltDo::Swallow));
+        let (m, t, r3) = alt_step(m, t, true, false, false, VK_TAB, true, true, false, false, false);
+        assert_eq!((m, t, r3), (AltMode::Custom, TabKey::Owned, AltDo::Tap));
+        assert_eq!(resolve_tap_decision(AltMode::Idle, TabKey::Idle, rc, re, false, false), TapDecision::StartNew);
+
+        // 3. 跨线程交错：第一次检查未结束（仍 Custom + Owned），AltDo::Tap 第二次检查发现 ended_ui=true 时绝不新建会话
+        assert_eq!(resolve_tap_decision(AltMode::Custom, TabKey::Owned, sid, 0, false, true), TapDecision::SwallowEnded);
+        assert_eq!(resolve_tap_decision(AltMode::Custom, TabKey::Idle, sid, 0, false, true), TapDecision::StartNew);
+        assert_eq!(resolve_tap_decision(AltMode::Custom, TabKey::Owned, sid, 0, false, false), TapDecision::Continue(sid));
+
+        // 4. UI 已结束后直接松开 Alt：复位为 Idle 后不再发出陈旧 Up(S)
+        let (rm, rc, re) = reset_finished_custom(AltMode::Custom, sid, 0, false, is_session_ended(sid));
+        assert_eq!((rm, rc, re), (AltMode::Idle, 0, sid));
+        assert_eq!(alt_step(rm, TabKey::Idle, true, false, false, VK_LMENU, false, true, false, false, false), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+    }
+
+    #[test]
+    fn new_alt_down_resets_stale_mode_and_preserves_tab() {
+        // 遗留 System / Custom 在新物理 Alt 按下（!alt_down）时复位为 Idle，但保留 Tab 归属
+        assert_eq!(alt_step(AltMode::System, TabKey::Idle, true, false, false, VK_LMENU, true, false, false, false, false), (AltMode::Idle, TabKey::Idle, AltDo::Pass));
+        assert_eq!(alt_step(AltMode::Custom, TabKey::Owned, true, false, false, VK_RMENU, true, false, false, false, true), (AltMode::Idle, TabKey::Owned, AltDo::Pass));
+        // 另一个 Alt 仍按着时不复位模式
+        assert_eq!(alt_step(AltMode::System, TabKey::Passthrough, true, false, false, VK_RMENU, true, true, true, false, true), (AltMode::System, TabKey::Passthrough, AltDo::Pass));
+        // AltMode::System 即使 switch_open 为真也不误发 Cancel/Commit
+        assert_eq!(alt_step(AltMode::System, TabKey::Idle, true, true, false, VK_ESCAPE, true, true, false, false, false).2, AltDo::Pass);
+        assert_eq!(alt_step(AltMode::System, TabKey::Idle, true, true, false, VK_LMENU, false, true, false, false, false).2, AltDo::Pass);
+    }
+
+    #[test]
+    fn fullscreen_detection_distinguishes_games_and_maximized() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let exact = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let max_over = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        let part = RECT { left: 100, top: 100, right: 1600, bottom: 900 };
+        // 独占 D3D/Vulkan 全屏
+        assert!(looks_fullscreen(true, false, false, true, false, true, part, mon));
+        // 无边框全屏游戏/视频
+        assert!(looks_fullscreen(false, false, true, false, false, false, exact, mon));
+        // 浏览器/播放器 F11 全屏（可能带 zoomed，但无标题栏）
+        assert!(looks_fullscreen(false, false, true, false, true, false, exact, mon));
+        // 普通最大化窗口（即使因自动隐藏无占位外扩覆盖整屏，只要有标题栏就不是全屏）
+        assert!(!looks_fullscreen(false, false, true, false, true, true, max_over, mon));
+        // 桌面/开始菜单外壳窗口不算全屏
+        assert!(!looks_fullscreen(false, true, true, false, false, false, exact, mon));
+        // 隐藏、最小化、未铺满屏幕
+        assert!(!looks_fullscreen(false, false, false, false, false, false, exact, mon));
+        assert!(!looks_fullscreen(false, false, true, true, false, false, exact, mon));
+        assert!(!looks_fullscreen(false, false, true, false, false, false, part, mon));
     }
 
     /// 真的按一下 Win 键，会影响当前桌面，只手动运行：cargo test live_tap -- --ignored

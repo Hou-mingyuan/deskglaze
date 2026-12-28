@@ -3,6 +3,7 @@
 //! 松手时仍转成 WM_DROPFILES，后面的处理与原来相同，也不会让拖出方一直等着。
 use crate::{emit, tasks, Ev};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use windows::core::{implement, Ref, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -10,12 +11,23 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_DROPFILES};
 
 /// 停多久切过去；一个应用有几个窗口时，继续停着每隔多久换下一个
 pub const FIRST: u32 = 500;
 pub const NEXT: u32 = 1200;
+
+/// 正拖着几个文件；拖的不是文件时是 0
+pub static FILES: AtomicUsize = AtomicUsize::new(0);
+/// 正从这个窗口往外拖：拖回它自己身上不算
+pub static MINE: AtomicIsize = AtomicIsize::new(0);
+unsafe fn count(d: &IDataObject) -> usize {
+    let Ok(mut m) = d.GetData(&hdrop()) else { return 1 };
+    let n = DragQueryFileW(HDROP(m.u.hGlobal.0), u32::MAX, None) as usize;
+    ReleaseStgMedium(&mut m);
+    n.max(1)
+}
 
 /// 正拖着东西停在某个应用上
 pub struct Spring { pub id: String, wins: Vec<isize>, n: usize }
@@ -54,6 +66,7 @@ impl Target {
     }
     fn over(&self, pt: &POINTL, e: *mut DROPEFFECT) {
         if !e.is_null() { unsafe { *e = effect(self.files.get(), *e); } }
+        if MINE.load(Relaxed) == self.hwnd { return; }
         let p = self.at(pt);
         emit(Ev::Over(self.hwnd, p.x, p.y));
     }
@@ -61,7 +74,8 @@ impl Target {
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        self.files.set(self.take && d.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&hdrop()) } == S_OK));
+        self.files.set(self.take && MINE.load(Relaxed) != self.hwnd && d.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&hdrop()) } == S_OK));
+        FILES.store(if self.files.get() { d.as_ref().map_or(0, |d| unsafe { count(d) }) } else { 0 }, Relaxed);
         self.over(pt, e);
         Ok(())
     }

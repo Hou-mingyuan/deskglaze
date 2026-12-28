@@ -32,12 +32,18 @@ impl App {
         if self.osd.as_ref().is_none_or(|o| o.scale != s) {
             let Ok(o) = Surface::bare(crate::SURF_CLASS, false, s) else { return };
             o.pass();
+            self.pop_fx();
+            self.osd_fade = crate::fade::Fade::new();
+            // 头一帧就看得见一些，跟手
+            if self.osd_fade.moving() { self.osd_fade.step(); }
             self.osd = Some(o);
         }
         let q = self.screen;
         let x = (crate::dock::cursor_pt().0 - q.left) as f32 / s;
         let (x, y) = spot(x, ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s), (self.cfg.bar_top(), self.cfg.bar_bot()), self.cfg.low());
+        let pose = self.osd_fade.pose(s);
         let Some(o) = &mut self.osd else { return };
+        o.fx.set(pose);
         let px = |v: f32| (v * s).round() as i32;
         o.place(q.left + px(x), q.top + px(y), px(SIZE.0 + 2.0 * EDGE), px(SIZE.1 + 2.0 * EDGE));
         o.draw(&self.g, |g| {

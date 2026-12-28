@@ -1,6 +1,6 @@
 //! 关于页的作者和贡献者：每次打开都向 GitHub 取最新的名单和头像，取到之前、取不到时用上次存下的。
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -62,9 +62,7 @@ pub fn refresh(ui: isize) {
     }
     let tell = move || unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PICS), LPARAM(0)); };
     let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-        let tmp = dir().join("tmp");
-        let _ = std::fs::create_dir_all(&tmp);
-        let new = crate::store::grab(&[API.into()], &tmp, 1 << 20, 10, "application/vnd.github+json", |b| parse(b).is_some()).ok();
+        let new = crate::store::grab(&[API.into()], &dir(), 1 << 20, 10, "application/vnd.github+json", |b| parse(b).is_some()).ok();
         let want: Vec<u64> = {
             let mut p = PEOPLE.lock().unwrap();
             if let Some(v) = new.as_ref().and_then(|(b, _)| parse(b)) { (p.list, p.when) = (v, Some(Instant::now())); } else { p.failed = true; }
@@ -74,25 +72,34 @@ pub fn refresh(ui: isize) {
         };
         if let Some((b, _)) = &new { let _ = crate::dist::write(&dir().join("list.json"), b); }
         tell();
-        for v in want.chunks(12) { faces(v, &tmp); tell(); }
-        let _ = std::fs::remove_dir_all(&tmp);
+        for v in want.chunks(12) { faces(v); tell(); }
         PEOPLE.lock().unwrap().loading = false;
         tell();
     }).is_ok();
     if !ok { PEOPLE.lock().unwrap().loading = false; }
 }
-/// 一个 curl 并行下载几个头像，网址里只有数字
-fn faces(v: &[u64], tmp: &Path) {
+/// 并行下载几个头像（进程内 WinHTTP），网址里只有数字
+fn faces(v: &[u64]) {
     #[cfg(feature = "shot")]
     if std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| "https://avatars.githubusercontent.com".contains(&b)) { return; }
-    let to: String = v.iter().map(|id| format!(" -o {id} \"https://avatars.githubusercontent.com/u/{id}?s=96\"")).collect();
-    let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {PIC}{to}"), tmp, 20, 96);
-    for id in v {
-        let Some(b) = std::fs::read(tmp.join(id.to_string())).ok().filter(|b| is_pic(b)) else { continue };
-        // 没换头像就不重写：文件时间变了会重新解码，头像会闪一下
-        if std::fs::read(pic(*id)).is_ok_and(|o| o == b) || crate::dist::write(&pic(*id), &b).is_ok() {
-            let mut p = PEOPLE.lock().unwrap();
-            if !p.pics.contains(id) { p.pics.push(*id); }
+    for chunk in v.chunks(6) {
+        let got: Vec<(u64, Option<Vec<u8>>)> = std::thread::scope(|s| {
+            let hs: Vec<_> = chunk.iter().map(|id| {
+                let id = *id;
+                s.spawn(move || {
+                    let b = crate::net::send(&crate::net::Req { method: "GET", url: &format!("https://avatars.githubusercontent.com/u/{id}?s=96"), headers: &[], body: None, max: PIC, connect_ms: 4000, secs: 12, redirects: 5 }, &|s| crate::net::is_https(s)).ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.body);
+                    (id, b)
+                })
+            }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or((0, None))).collect()
+        });
+        for (id, b) in got {
+            let Some(b) = b.filter(|b| is_pic(b)) else { continue };
+            // 没换头像就不重写：文件时间变了会重新解码，头像会闪一下
+            if std::fs::read(pic(id)).is_ok_and(|o| o == b) || crate::dist::write(&pic(id), &b).is_ok() {
+                let mut p = PEOPLE.lock().unwrap();
+                if !p.pics.contains(&id) { p.pics.push(id); }
+            }
         }
     }
 }

@@ -1,4 +1,6 @@
 target/
-# 只保留应急恢复脚本，exe 和插件副本不入库
+# 只保留应急恢复脚本和安装脚本，exe 和插件副本不入库
 dist/*
 !dist/*.cmd
+!dist/*.iss
+!dist/*.isl

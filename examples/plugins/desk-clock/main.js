@@ -28,6 +28,8 @@ function draw() {
 let grab = null;
 desk.on('layer', e => {
   if (e.type === 'wheel') { s.k = clamp(s.k + e.delta * 0.08, 0.7, 2.2); desk.storage.set('state', s); return draw(); }
+  // 和别的小组件一起对齐了：记下新位置
+  if (e.type === 'place') { s.x = e.x; s.y = e.y; desk.storage.set('state', s); return draw(); }
   if (e.button !== 0) return;
   if (e.type === 'down') grab = { x: e.x - s.x, y: e.y - s.y };
   // 拖动时只改位置，不用重画

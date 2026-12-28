@@ -9,6 +9,8 @@ pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// 插件定时器、面板定时器各响了几次
 static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// 拖桌面小组件时假装鼠标在哪
+pub static CURSOR: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 /// 假装每块屏都有全屏程序
 pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 假装在别的虚拟桌面上的窗口
@@ -16,11 +18,16 @@ static AWAY: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(vec![]);
 pub fn away(h: HWND) -> bool { AWAY.lock().unwrap().contains(&(h.0 as isize)) }
 
 /// 记录悬停相关事件的先后
-pub fn trace(e: &Ev) {
+pub fn trace(e: &Ev) -> Slow {
+    let slow = Slow(Instant::now(), format!("{e:?}").chars().take(60).collect());
     if let Ev::Timer(t @ (app::T_PLUG | app::T_PANEL)) = e { TICKS[(*t == app::T_PANEL) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-    if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return slow; }
     if matches!(e, Ev::Move(..) | Ev::Leave(_) | Ev::Timer(app::T_HOVER | app::T_LEAVE) | Ev::FullScreen) { config::log(&format!("{:?} {e:?}", START.elapsed())); }
+    slow
 }
+/// 处理完一个事件时，太慢的记下来
+pub struct Slow(Instant, String);
+impl Drop for Slow { fn drop(&mut self) { let t = self.0.elapsed().as_millis(); if t > 40 { config::log(&format!("事件慢 {t} ms: {}", self.1)); } } }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 thread_local! {
@@ -432,6 +439,12 @@ pub fn run() {
             "barw" => for t in ["↓0K/s  ↑0K/s", "↓9K/s  ↑1K/s", "↓120K/s  ↑35K/s", "↓88.8M/s  ↑12.5M/s"] {
                 with(|a| { for p in a.plugins.list.iter_mut().filter(|p| p.on && !p.wide.is_empty()) { p.bar.text = t.into(); } a.draw_bar(); say(format!("{t}: {:?}", a.plugins.list.iter().enumerate().filter(|p| p.1.on && !p.1.wide.is_empty()).map(|(i, _)| a.bar.rect(&bar::Hit::Plug(i)).w).collect::<Vec<_>>())); });
             },
+            // 左上角标志：左键、右键、再右键（收起）、右键，每一步开着的菜单
+            "winx" => for b in [0, 1, 1, 1] {
+                with(|a| { let r = a.bar.rect(&bar::Hit::Logo); a.bar_click(b, ((r.x + 4.0) * a.scale) as i32, 10); });
+                pump(300);
+                with(|a| say(format!("winx 按键={b} 菜单={:?}", a.pop.as_ref().map(|p| if let popup::Kind::Menu(v) = &p.kind { v.len() } else { 0 }))));
+            },
             "usermenu" => { with(|a| { let r = a.bar.rect(&bar::Hit::User); a.bar_click(0, ((r.x + 4.0) * a.scale) as i32, 10); }); pump(300); }
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
@@ -512,7 +525,33 @@ pub fn run() {
                 with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
             }
             // 插件的图层都在哪、多大
-            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, (l.surf.x, l.surf.y), l.surf.w, l.surf.h, l.surf.scale, l.surf.shown.get())).collect::<Vec<_>>()))),
+            // 拖桌面小组件：laydrag:插件/横,竖（逻辑像素）；laypick:插件,插件 选中；layalign:方式 对齐
+            "laydrag" => {
+                let (id, d) = v.split_once('/').unwrap_or((v, "0,0"));
+                let (dx, dy) = d.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0f32), y.parse().unwrap_or(0.0f32))).unwrap_or_default();
+                let mut at = None;
+                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2, a.scale)));
+                let Some((h, x, y, k)) = at else { say(format!("没有图层 {id}")); continue };
+                for i in 0..=14 {
+                    let t = (i as f32 / 12.0).min(1.0) * k;
+                    *CURSOR.lock().unwrap() = Some((x + (dx * t) as i32, y + (dy * t) as i32));
+                    with(|a| { a.layer_mouse(h, if i == 0 { "down" } else if i == 14 { "up" } else { "move" }, 0); });
+                    // 键没有真的按着，拖太久会被当成漏了松开
+                    pump(13);
+                }
+                *CURSOR.lock().unwrap() = None;
+                pump(400);
+            }
+            "laypick" => with(|a| for id in v.split(',') { if let Some(k) = a.layers.iter().position(|l| l.plug == id) { a.layer_pick(k); } }),
+            "layalign" => { with(|a| a.run(popup::Act::LayerAlign(v.parse().unwrap_or(0)))); pump(400); }
+            // 没有顶栏时 Dock 上的托盘。只改开关，不接管系统托盘
+            "docktray" => {
+                with(|a| { (a.cfg.tray_host, a.cfg.dock_tray) = (true, true); a.sync_dock(); });
+                pump(300);
+                with(|a| { say(format!("Dock {:?}", a.dock.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>())); if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::Tray) { a.dock_click(i); } });
+                pump(300);
+            }
             // 对插件做一个动作：plugact:标识/动作
             "plugact" => { let (id, x) = v.split_once('/').unwrap_or((v, "")); with(|a| a.plugins.act(a.ctl, id, x, "")); pump(900); }
             // 图层收滚轮：layerwheel:名字/格数
@@ -538,6 +577,140 @@ pub fn run() {
             "upd" => { with(|a| a.update_do(v.parse().unwrap_or(0), true)); let t = Instant::now(); let mut s = (true, String::new()); while s.0 && t.elapsed() < Duration::from_secs(200) { pump(100); with(|a| s = a.update_state(None)); } say(format!("{} 用时 {} ms", s.1, t.elapsed().as_millis())); }
             "updfake" => { with(|a| { a.update_state(Some(v == "1")); a.update_note(); }); pump(300); with(|a| { if let Some(p) = &a.toast { p.surf.save(&out.join("upd-toast.bmp")); } let s = a.update_state(None).1; say(s); }); }
             "updopen" => { with(|a| a.update_open(update::NOTE_SEE)); pump(300); }
+            // 拖设置窗口的滚动条：按住滑块拖到中间、底、顶，松手后再动、点滑块外面、拖到一半切走
+            "setrail" => {
+                let now = || { let mut o = (0.0, 0.0, false); with(|a| if let Some(p) = &a.prefs { o = (p.scroll.round(), p.max.round(), p.grip.is_some()) }); o };
+                let mut at = None;
+                with(|a| at = a.glide.rail.get().zip(a.prefs.as_ref().map(|p| (p.surf.hwnd.0 as isize, a.scale))));
+                let Some((r, (h, k))) = at else { say("设置：没有滚动条".into()); continue };
+                let (x, t) = (((r.x + 2.0) * k) as i32, r.thumb());
+                let y = |y: f32| (y * k) as i32;
+                let was = now();
+                emit(Ev::Move(h, x, y(t.y + 8.0))); emit(Ev::Down(h, 0, x, y(t.y + 8.0))); pump(60);
+                let held = now();
+                emit(Ev::Move(h, x - 200, y((r.top + r.bot) / 2.0))); pump(60);
+                let mid = now();
+                save("setrail");
+                emit(Ev::Move(h, x, y(r.bot + 300.0))); pump(60);
+                let end = now();
+                // 一帧之内连动几十次，只该画一次
+                LAP.set([0.0; 9]);
+                for i in 0..50 { emit(Ev::Move(h, x, y(r.bot - i as f32 * 4.0))); }
+                let burst = LAP.get()[4];
+                emit(Ev::Move(h, x, y(r.top - 300.0))); pump(60);
+                let top = now();
+                emit(Ev::Up(h, 0, x, y(r.top + 4.0))); pump(80);
+                emit(Ev::Move(h, x, y(r.bot - 20.0))); pump(60);
+                let free = now();
+                emit(Ev::Down(h, 0, x, y(r.bot - 20.0))); pump(60);
+                let jump = now();
+                emit(Ev::Blur(h)); pump(60);
+                emit(Ev::Move(h, x, y(r.top))); pump(60);
+                say(format!("设置滚动条：按下前 {was:?} 按住 {held:?} 中间 {mid:?} 到底 {end:?} 连动 50 次当场画 {burst} 次 到顶 {top:?} 松开后再动 {free:?} 点滑块下面 {jump:?} 切走后再动 {:?}", now()));
+                emit(Ev::Wheel(h, 1200)); pump(500);
+            }
+            // 设置窗口真的显示在屏幕上走一遍：打开、改大小、最小化再打开、显卡坏了、关闭淡出；各存一张屏幕上的样子
+            "setlive" => {
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| { a.prefs = None; });
+                pump(500);
+                let live = |n: &str| with(|a| if let Some(p) = &a.prefs {
+                    p.surf.save_screen(&out.join(format!("live-{n}.bmp")));
+                    let mut r = RECT::default();
+                    let _ = unsafe { GetWindowRect(p.surf.hwnd, &mut r) };
+                    let ex = unsafe { GetWindowLongW(p.surf.hwnd, GWL_EXSTYLE) } as u32;
+                    say(format!("上屏检查 {n}: 可见 {} 窗口 {}x{} 应为 {}x{} 直接上屏 {}", unsafe { IsWindowVisible(p.surf.hwnd).as_bool() }, r.right - r.left, r.bottom - r.top, p.surf.w, p.surf.h, ex & WS_EX_NOREDIRECTIONBITMAP.0 != 0));
+                } else { say(format!("上屏检查 {n}: 没有窗口")); });
+                with(|a| a.open_prefs()); pump(60); live("opening"); pump(700); live("open");
+                let was = { let mut w = (0.0, 0.0); with(|a| w = a.cfg.win); w };
+                with(|a| { a.cfg.win = (was.0.max(900.0) - 60.0, was.1.max(700.0) - 80.0); a.draw_prefs(); }); pump(300); live("small");
+                with(|a| { a.cfg.win = was; a.draw_prefs(); }); pump(300); live("back");
+                with(|a| if let Some(p) = &mut a.prefs { p.minimize(); }); pump(500); live("min");
+                with(|a| a.open_prefs()); pump(600); live("again");
+                with(|a| { a.g.lose(); a.draw_prefs(); a.repaint(); }); pump(500); live("lost");
+                // 关闭：淡出途中鼠标应当能穿过去
+                let mut at = POINT::default();
+                with(|a| if let Some(p) = &a.prefs { at = POINT { x: p.surf.x + p.surf.w / 2, y: p.surf.y + p.surf.h / 2 }; });
+                let mine = |p: POINT| unsafe {
+                    let h = WindowFromPoint(p);
+                    let mut id = 0;
+                    GetWindowThreadProcessId(h, Some(&mut id));
+                    // 被别的程序挡住时分不清，逐个往下找到自己的窗口为止
+                    let mut above = vec![];
+                    with(|a| if let Some(p) = &a.prefs { let mut w = p.surf.hwnd; while let Ok(x) = GetWindow(w, GW_HWNDPREV) { let mut r = RECT::default(); let _ = GetWindowRect(x, &mut r); if IsWindowVisible(x).as_bool() && crate::gfx::in_rect(at, r) { let mut o = 0; GetWindowThreadProcessId(x, Some(&mut o)); above.push(format!("{}{} ex {:x}", crate::tasks::class_of(x), if o == std::process::id() { "（自己）" } else { "" }, GetWindowLongW(x, GWL_EXSTYLE))); } w = x; } });
+                    say(format!("上屏检查 点到 {}，盖在上面的 {above:?}", crate::tasks::class_of(h)));
+                    id == std::process::id()
+                };
+                let open = mine(at);
+                with(|a| a.prefs = None);
+                pump(40);
+                say(format!("上屏检查 关闭: 开着时鼠标落在自己窗口上 {open}，淡出途中 {}（在淡出 {}）", mine(at), crate::fade::busy()));
+                pump(700);
+                say(format!("上屏检查 关闭后: 还在淡出 {}", crate::fade::busy()));
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 设置窗口真的显示在屏幕上，来回滚 v 秒，量每帧的工作时间和两帧之间实际隔了多久：setroll:秒数
+            "setroll" => {
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut h = 0;
+                with(|a| if let Some(p) = &mut a.prefs { p.scroll = 0.0; p.surf.show(true); h = p.surf.hwnd.0 as isize; });
+                pump(500);
+                LAP.set([0.0; 9]);
+                let (mut work, mut gap, t0, mut turn, mut last, mut d) = (vec![], vec![], Instant::now(), Instant::now(), None::<Instant>, -120);
+                while t0.elapsed().as_secs_f32() < v.parse().unwrap_or(4.0) {
+                    let t = Instant::now();
+                    if turn.elapsed().as_millis() >= 60 { turn = Instant::now(); emit(Ev::Wheel(h, d)); }
+                    let mut m = MSG::default();
+                    unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                    let mut busy = false;
+                    with(|a| { if a.animating() { busy = true; a.tick(); } if let Some(p) = &a.prefs { if d < 0 && p.scroll >= p.max { d = 120; } else if d > 0 && p.scroll <= 0.0 { d = -120; } } });
+                    if busy { work.push(t.elapsed().as_secs_f32() * 1000.0); }
+                    crate::vsync();
+                    let now = Instant::now();
+                    if let Some(l) = last.filter(|_| busy) { gap.push((now - l).as_secs_f32() * 1000.0); }
+                    last = busy.then_some(now);
+                }
+                let (l, k) = (LAP.get(), work.len().max(1));
+                work.sort_by(f32::total_cmp); gap.sort_by(f32::total_cmp);
+                let at = |v: &[f32], q: f32| v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                let per = |i: usize| l[i] / k as f32;
+                let mean = gap.iter().sum::<f32>() / gap.len().max(1) as f32;
+                let mut size = (0, 0, 0.0);
+                with(|a| if let Some(p) = &a.prefs { size = (p.surf.w, p.surf.h, p.max) });
+                say(format!("上屏滚动 {size:?}: {k} 帧 约 {:.0} fps；间隔 中位 {:.1} P95 {:.1} 最长 {:.1}；工作 中位 {:.1} P95 {:.1} 最慢 {:.1}；每帧 排版 {:.2} 绑定 {:.2} 绘制 {:.2} 底板 {:.2} 收尾 {:.2} 取像素 {:.2} 提交 {:.2}", 1000.0 / mean.max(0.1), at(&gap, 0.5), at(&gap, 0.95), at(&gap, 1.0), at(&work, 0.5), at(&work, 0.95), at(&work, 1.0), per(0), per(7), per(1), per(6), per(8), per(2), per(3)));
+                with(|a| if let Some(p) = &a.prefs { p.surf.show(false); });
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 滚轮把商店从头滚到底再滚回来，按正式主循环的节奏走，量每一帧多慢：storeroll:遍数
+            "storeroll" => for n in 1..=v.parse().unwrap_or(2) {
+                let mut h = 0;
+                with(|a| if let Some(p) = &mut a.prefs { p.scroll = 0.0; h = p.surf.hwnd.0 as isize; });
+                pump(300);
+                for (way, d) in [("往下", -120), ("往上", 120)] {
+                    LAP.set([0.0; 9]);
+                    let (mut all, mut tick, mut slow, t0, mut turn) = (vec![], vec![], (0.0f32, [0.0f32; 9]), Instant::now(), Instant::now());
+                    let mut idle = 0;
+                    while t0.elapsed().as_millis() < 5000 && idle < 3 {
+                        let (t, l0) = (Instant::now(), LAP.get());
+                        if turn.elapsed().as_millis() >= 60 { turn = Instant::now(); emit(Ev::Wheel(h, d)); }
+                        let mut m = MSG::default();
+                        unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                        let (mut busy, t1) = (false, Instant::now());
+                        with(|a| { if a.animating() { busy = true; a.tick(); } if let Some(p) = &a.prefs { if t0.elapsed().as_millis() > 300 && (d < 0 && p.scroll >= p.max || d > 0 && p.scroll <= 0.0) { idle += 1; } } });
+                        let c = t.elapsed().as_secs_f32() * 1000.0;
+                        if c > 60.0 { say(format!("长停顿 {c:.0} ms：消息 {:.0}，动画 {:.0}", c - t1.elapsed().as_secs_f32() * 1000.0, t1.elapsed().as_secs_f32() * 1000.0)); }
+                        if busy { all.push(c); tick.push(t1.elapsed().as_secs_f32() * 1000.0); if c > slow.0 { let l = LAP.get(); slow = (c, std::array::from_fn(|i| l[i] - l0[i])); } }
+                        crate::vsync();
+                    }
+                    let (l, k) = (LAP.get(), all.len().max(1));
+                    let late = all.iter().filter(|c| **c > 7.0).count();
+                    all.sort_by(f32::total_cmp); tick.sort_by(f32::total_cmp);
+                    let at = |v: &[f32], q: f32| v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                    let per = |i: usize| l[i] / k as f32;
+                    say(format!("商店{way}{n}: {k} 帧画了 {} 次；每帧 中位 {:.1} P95 {:.1} 最慢 {:.1} ms，超过 7 ms 的 {late} 帧；其中动画 中位 {:.1}；平均每帧 排版 {:.2} 绑定 {:.2} 绘制 {:.2}（底板 {:.2}）收尾 {:.2} 取像素 {:.2} 提交 {:.2}；最慢那帧 {:.1?}", l[4], at(&all, 0.5), at(&all, 0.95), at(&all, 1.0), at(&tick, 0.5), per(0), per(7), per(1), per(6), per(8), per(2), per(3), slow.1));
+                }
+            },
             // 在线安装：等清单或下载结束，最多 v 秒
             "store" => {
                 with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
@@ -599,6 +772,16 @@ pub fn run() {
                 say(format!("拖动: 之前 {p0:.1?} 拖着时 {d:?} 位置未变 {p1:.1?} 松手后 {:.1?} 仍展开 {} 拖动结束 {}", media::get(|n| n.position()), i.open, i.drag.is_none()));
             }),
             // 把展开 / 收起过程隔几帧存下来
+            // 等插件拨了 Dock 上的图标，连着拍下来：dockfilm:名字
+            "dockfilm" => {
+                let t = Instant::now();
+                let mut on = false;
+                while !on && t.elapsed() < Duration::from_secs(12) { pump(4); with(|a| on = a.dock.poked() > 0); }
+                say(format!("拨了={on}，等了 {} ms", t.elapsed().as_millis()));
+                for k in 0..12 { with(|a| { a.dock.surf.save(&out.join(format!("{v}{k:02}-dock.bmp"))); for l in &a.layers { l.surf.save(&out.join(format!("{v}{k:02}-layer.bmp"))); } }); pump(50); }
+                pump(700);
+                with(|a| say(format!("停稳: 还在晃的={} 动画={}", a.dock.poked(), a.dock.moving(&a.cfg))));
+            }
             "islefilm" => {
                 with(|a| if let Some(i) = &mut a.island { i.open = v.starts_with('o'); a.island_update(); });
                 for k in 0..10 { pump(38); with(|a| if let Some(i) = &a.island { i.surf.save(&out.join(format!("{v}{k}-island.bmp"))); }); }
@@ -1063,14 +1246,14 @@ pub fn run() {
                     with(|a| h = a.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
                     // 找最长的一页来滚
                     let (mut long, mut most) = (0usize, 0.0f32);
-                    for i in (0..11usize).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
+                    for i in (0..settings::PLUG).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
                     with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(long))));
                     pump(400);
                     run(&format!("滚轮（第{long}页，可滚 {most:.0}）"), 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, -120)); });
                     run("滚回", 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, 120)); });
                     // 找一个无害的开关：角标、农历、秒
                     let safe = |a: &popup::Act| matches!(a, popup::Act::Toggle("badges" | "lunar" | "secs" | "clock_lunar" | "stack" | "glance" | "tray_drag"));
-                    for i in (0..11usize).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
+                    for i in (0..settings::PLUG).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
                     for k in ["开关", "开关还原"] { run(k, 500, &mut || click(&safe)); }
                     // 鼠标在页面上划过：每次移动的处理耗时
                     let (mut sz, mut mv) = ((0, 0), vec![]);
@@ -1206,6 +1389,29 @@ pub fn run() {
                 let _ = OpenClipboard(None);
                 if let Ok(h) = GetClipboardData(15) { let d = HDROP(h.0); for i in 0..DragQueryFileW(d, u32::MAX, None) { let mut b = [0u16; 260]; let k = DragQueryFileW(d, i, Some(&mut b)); v.push(String::from_utf16_lossy(&b[..k as usize])); } }
                 let _ = CloseClipboard();
+                // 标了「不要记录」的网址不能读出来
+                tasks::copy_text("https://example.com/secret");
+                let seen = tasks::clip_note();
+                let _ = OpenClipboard(None);
+                let m = windows::Win32::System::Memory::GlobalAlloc(windows::Win32::System::Memory::GMEM_MOVEABLE, 4).unwrap();
+                let _ = SetClipboardData(RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing")), Some(HANDLE(m.0)));
+                let _ = CloseClipboard();
+                let barred = tasks::clip_note();
+                // 别的线程占着时复制要报失败，放开后能成功
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let (up, ready) = std::sync::mpsc::channel::<bool>();
+                let t = std::thread::spawn(move || {
+                    // 同一个进程不带窗口去占是拦不住的：在隔离的窗口站里开一张桌面、建一个窗口来占
+                    #[link(name = "user32")]
+                    unsafe extern "system" { fn CreateDesktopW(n: *const u16, a: *const u8, b: *const u8, f: u32, m: u32, s: *const u8) -> isize; fn SetThreadDesktop(d: isize) -> i32; }
+                    SetThreadDesktop(CreateDesktopW(windows::core::w!("hold").as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1FF, std::ptr::null()));
+                    let h = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).ok();
+                    let ok = h.is_some() && OpenClipboard(h).is_ok(); let _ = up.send(ok); let _ = rx.recv(); let _ = CloseClipboard(); });
+                let held = ready.recv();
+                let busy = (tasks::copy_text("x"), tasks::copy_files(&["C:\\x".into()]));
+                let _ = tx.send(());
+                let _ = t.join();
+                say(format!("普通网址 {seen:?}；标记后 {barred:?}；被占用 {held:?} 时复制 {busy:?}；放开后 {}", tasks::copy_text("x")));
                 SetProcessWindowStation(old);
                 say(format!("文字往返 {a:?}；放文件后文字 {b:?}；文件往返 {v:?}"));
             },
@@ -1227,7 +1433,7 @@ pub fn run() {
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
             }
-            "clips" => { with(|a| { a.isle.clips = vec!["https://example.com/a/very/long/path?query=1".into(), "第一行\n    第二行，带缩进".into(), "短".into(), "四".into(), "五".into()]; if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             "mon" => {
                 let s = monitor::SNAP.lock().unwrap().clone().unwrap_or_default();
@@ -1379,6 +1585,10 @@ pub fn run() {
             }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
+            // 后台查中转站里的文件还在不在，走真实的消息
+            "islegone" => { with(|a| { island::gone_for(a, true); }); pump(1500); with(|a| say(format!("不在的文件 {} 个，应为 1", island::gone_for(a, false)))); }
+            // 岛的操作逐条核对
+            "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
             // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面
@@ -1474,6 +1684,25 @@ pub fn run() {
             }
             // 改设置：set:apps_view=2
             "set" => { let (k, v) = v.split_once('=').unwrap_or((v, "1")); with(|a| { let old = a.cfg.clone(); if let Some(x) = a.cfg.pick(k) { *x.0 = v.parse().unwrap_or(0); } if let Some(x) = a.cfg.num(k) { *x.0 = v.parse().unwrap_or(0.0); } if let Some(x) = a.cfg.flag(k) { *x = v == "1"; } a.apply(&old); }); pump(200); }
+            // WebDAV 走一遍：填好、上传、改掉设置、恢复。v 是本机测试服务器的地址
+            "dav" => {
+                let idle = || { let t = Instant::now(); while !dav::state().busy.is_empty() && t.elapsed().as_secs() < 30 { pump(50); } pump(300); };
+                with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(10))); });
+                for (k, t) in [(dav::URL, v), (dav::USER, "u"), (dav::PASS, "p")] {
+                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(|s| *s = t.into()); a.commit(); }));
+                }
+                say(format!("存下来的: {}", std::fs::read_to_string(out.join("webdav.ini")).unwrap_or_default().replace("\r", "").replace('\n', " ")));
+                with(|a| { a.cfg.icon = 61.0; a.run(popup::Act::Dav(0)); });
+                idle();
+                say(format!("上传: {}", backup::LAST.lock().unwrap()));
+                with(|a| { let old = a.cfg.clone(); a.cfg.icon = 33.0; a.apply(&old); a.run(popup::Act::Dav(1)); });
+                pump(100);
+                save("dav-ask");
+                with(|a| a.run(popup::Act::Dav(2)));
+                idle();
+                with(|a| say(format!("恢复: {}；图标大小 33 → {}", backup::LAST.lock().unwrap(), a.cfg.icon)));
+                save("dav-done");
+            }
             // 激活面板后键盘焦点应在面板上，输入应进入搜索框
             "type" => {
                 let mut h = 0;
@@ -1748,7 +1977,7 @@ pub fn run() {
             "pull" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 let mut q = None;
-                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h.min(6.0) / 2.0) * a.scale) as i32)); } });
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + if n[0] == 0 { r.h / 2.0 } else { r.h.min(6.0) / 2.0 }) * a.scale) as i32)); } });
                 let state = || { let mut s = String::new(); with(|a| if let Some(p) = &a.prefs { s = format!("位置 {},{} 大小 {}x{} 存 {:?} 最大化 {}", p.surf.x, p.surf.y, p.surf.w, p.surf.h, a.cfg.win, p.zoom); }); s };
                 let Some((h, x, y)) = q else { return say("没有这条边".into()) };
                 let was = state();
@@ -1756,6 +1985,29 @@ pub fn run() {
                 with(|a| if let Some(p) = &mut a.prefs { p.grab.0 -= n[1]; p.grab.1 -= n[2]; });
                 emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
                 say(format!("拖 {v}: {was} → {}", state()));
+            }
+            // 鼠标移到应用面板的应用、搜索框、空白处和右键菜单上，看光标是不是小手
+            "hand" => {
+                with(|a| a.command(":apps:3", "")); pump(2500);
+                let see = |n: &str, f: &dyn Fn(&popup::Act) -> bool, sub: bool| {
+                    let mut q = None;
+                    with(|a| if let Some(p) = if sub { a.sub.as_ref() } else { a.pop.as_ref() } { q = p.hits.iter().rev().find(|x| f(&x.1)).map(|x| (p.surf.hwnd.0 as isize, ((x.0.x + x.0.w / 2.0) * a.scale) as i32, ((x.0.y + x.0.h / 2.0) * a.scale) as i32)); });
+                    let Some((h, x, y)) = q else { return say(format!("{n}: 没找到")) };
+                    emit(Ev::Move(h, x, y)); pump(150);
+                    say(format!("{n}: 小手 {}", settings::cursor(h) == windows::Win32::UI::WindowsAndMessaging::IDC_HAND));
+                    if n == "应用" { emit(Ev::Down(h, 1, x, y)); emit(Ev::Up(h, 1, x, y)); pump(400); }
+                };
+                see("搜索框", &|a| matches!(a, popup::Act::AppsFocus), false);
+                see("应用", &|a| matches!(a, popup::Act::App(_)), false);
+                see("右键菜单", &|_| true, true);
+            }
+            // 点开设置窗口里的第一个下拉菜单，看它出现在哪
+            "setdrop" => {
+                let mut q = None;
+                with(|a| if let Some(p) = &a.prefs { q = p.find(&|a| matches!(a, popup::Act::Drop(..))).map(|r| (p.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); });
+                let Some((h, x, y)) = q else { return say("这一页没有下拉菜单".into()) };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(200);
+                with(|a| say(format!("下拉菜单: 按钮在 {:?} 菜单在 {:?}", a.prefs.as_ref().map(|p| (p.surf.x + x, p.surf.y + y)), a.sub.as_ref().map(|p| (p.surf.x, p.surf.y, p.surf.w, p.surf.h)))));
             }
             // 按键送到设置窗口：keys:^F abc 等。↓↑⏎⎋⌫ 是方向键、回车、Esc、退格，^ 是 Ctrl+F
             "keys" => {

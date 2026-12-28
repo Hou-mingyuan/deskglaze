@@ -109,6 +109,9 @@ pub fn stop() {
 fn quit() { if let Some(a) = find() { unsafe { let _ = PostMessageW(Some(a), WM_DO, WPARAM(Op::Quit as usize), LPARAM(0)); } } }
 
 pub fn installed() -> bool { folder().is_some_and(|d| d.join(EXE).exists()) }
+/// 当前用户自己启用过助手，卸载时才需要提权清理。Program Files 里的文件是整台电脑共用的，光有它不算
+pub fn needs_uninstall() -> bool { find().is_some() || tasked() }
+fn tasked() -> bool { task_name().is_some_and(|n| schtasks(&["/query", "/tn", &n])) }
 
 fn run_task() -> bool { installed() && task_name().is_some_and(|n| schtasks(&["/run", "/tn", &n])) }
 
@@ -129,7 +132,8 @@ fn elevate(arg: &str) -> bool {
         r.is_ok() && c == 0
     }
 }
-pub fn remove() { elevate("--admin-uninstall"); }
+/// 返回有没有清理干净；UAC 被取消也算没有
+pub fn remove() -> bool { if raised() { uninstall().is_some() } else { elevate("--admin-uninstall") } }
 /// 换成当前版本的助手。取消了也没关系，旧的还在
 pub fn update() { if elevate("--admin-install") { run_task(); } }
 
@@ -170,7 +174,16 @@ pub fn user_sid() -> Option<String> {
     }
 }
 /// 每个用户一个任务
-fn task_name() -> Option<String> { user_sid().map(|s| format!("DeskGlaze Admin Helper {s}")) }
+fn task_name() -> Option<String> { user_sid().map(|s| format!("{TASK}{s}")) }
+const TASK: &str = "DeskGlaze Admin Helper ";
+/// 还有没有用户登记着助手的任务。系统把每个任务存成一个同名文件，提权后才读得到；读不到就当还有
+fn shared() -> bool {
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() { return true; }
+    std::fs::read_dir(PathBuf::from(String::from_utf16_lossy(&b[..n])).join("Tasks"))
+        .map_or(true, |d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(TASK)))
+}
 
 fn task_xml(sid: &str, exe: &str) -> String {
     let exe = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -227,8 +240,11 @@ fn install() -> Option<()> {
 }
 
 fn uninstall() -> Option<()> {
+    quit();
     let dir = folder()?;
-    schtasks(&["/delete", "/f", "/tn", &task_name()?]);
+    if !schtasks(&["/delete", "/f", "/tn", &task_name()?]) && tasked() { return None; }
+    // 别的用户还在用，文件留给他
+    if shared() { return Some(()); }
     let exe = dir.join(EXE);
     if exe.exists() { retry(|| std::fs::remove_file(&exe))?; }
     // 只删空目录

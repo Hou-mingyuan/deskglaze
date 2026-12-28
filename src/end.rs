@@ -29,6 +29,13 @@ fn spared(exe: &str) -> bool {
     let n = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     matches!(n.as_str(), "" | "explorer.exe" | "applicationframehost.exe" | "deskglaze-admin.exe")
 }
+/// 资源监视里能不能给出「结束」：结束了会黑屏、注销或让系统不正常的都不给。name 不带 .exe
+pub fn safe(name: &str) -> bool {
+    let n = name.to_lowercase();
+    !n.is_empty() && !matches!(n.as_str(), "explorer" | "applicationframehost" | "deskglaze" | "deskglaze-admin" | "system" | "registry" | "secure system" | "memory compression"
+        | "smss" | "csrss" | "wininit" | "winlogon" | "services" | "lsass" | "lsaiso" | "svchost" | "dwm" | "fontdrvhost" | "logonui" | "userinit" | "sihost" | "ctfmon" | "taskhostw" | "conhost" | "dllhost"
+        | "runtimebroker" | "shellexperiencehost" | "startmenuexperiencehost" | "shellhost" | "searchhost" | "textinputhost" | "audiodg" | "wudfhost" | "spoolsv" | "wmiprvse" | "msmpeng" | "nissrv" | "securityhealthservice" | "taskmgr")
+}
 /// 这些窗口背后可以结束的进程
 pub fn targets(wins: &[isize]) -> Vec<Proc> {
     let mut v: Vec<Proc> = vec![];
@@ -69,6 +76,11 @@ mod tests {
         assert_eq!(c.wait().unwrap().code(), Some(1));
         // 已经退出的不算失败
         assert_eq!(kill(&[(c.id(), t)]), 0);
+    }
+    #[test]
+    fn spares_system() {
+        assert!(!safe("csrss") && !safe("DWM") && !safe("System") && !safe("svchost") && !safe("DeskGlaze") && !safe(""));
+        assert!(safe("chrome") && safe("WeChat"));
     }
     #[test]
     fn spares_shell() {

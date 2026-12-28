@@ -114,9 +114,9 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool }
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false, under: 0.0 } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -139,27 +139,29 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
+        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
+        desk_ink = false, isle_multi = false, dock_tray = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
-        hide_wait = 0.4, 0.0, 3.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
+        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
         group_icon = 48.0, 32.0, 80.0; group_gap = 12.0, 0.0, 36.0; group_radius = 0.45, 0.0, 1.0; group_alpha = 0.82, 0.0, 1.0;
-        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
+        switcher_w = 208.0, 140.0, 320.0; switcher_cols = 5.0, 2.0, 8.0; switcher_rows = 3.0, 1.0, 6.0; switcher_gap = 10.0, 4.0, 24.0; switcher_alpha = 0.80, 0.0, 1.0; switcher_radius = 0.0, 0.0, 32.0; switcher_delay = 180.0, 50.0, 500.0;
+        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; shadow_dist = 1.0, 0.0, 3.0; shadow_angle = 90.0, 0.0, 360.0; lens_power = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4; finish = 0, 9;
+        render = 0, 4; finish = 0, 9; win_btn = 0, 2;
     }
 }
 
@@ -218,9 +220,9 @@ impl Opts {
     /// 顶栏实际材质：(风格, 不透明度)
     pub fn bar_look(&self) -> (u8, f32) { if self.bar_style == 0 { (self.style, self.alpha) } else { (self.bar_style - 1, self.bar_alpha) } }
     /// 是否有任何地方用到系统模糊；都不用时不创建合成器，最省内存
-    pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR || [self.panel_style, self.apps_style].iter().any(|s| (1..=2).contains(s)) }
+    pub fn needs_glass(&self) -> bool { self.style != SOLID || self.bar_look().0 < CLEAR || [self.panel_style, self.apps_style, self.switcher_style].iter().any(|s| (1..=2).contains(s)) }
     /// 有没有任何地方用液态玻璃
-    pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || self.panel_style == LIQUID + 1 || self.apps_style == LIQUID + 1 }
+    pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || [self.panel_style, self.apps_style, self.switcher_style].contains(&(LIQUID + 1)) }
     /// 正在处理的这块屏上有没有顶栏 / Dock
     pub fn bar_on(&self) -> bool { self.bar && !self.no_bar }
     pub fn dock_on(&self) -> bool { self.dock && !self.no_dock }
@@ -230,6 +232,8 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
+    /// 底边的 Dock 会把壁纸折射进玻璃边缘（真玻璃没开时）
+    pub fn dock_bends(&self) -> bool { self.dock_on() && self.dock_pos == 0 && self.style == LIQUID }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
     /// 任务栏按窗口显示带标题的按钮
@@ -238,7 +242,8 @@ impl Opts {
     pub fn low(&self) -> bool { self.bar_on() && self.bar_pos == 1 }
     /// 屏幕顶边 / 底边被顶栏占用的高度
     pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
-    pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
+    /// 没隐藏系统任务栏时，Dock 和面板都叠在它上面
+    pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { self.under } }
     /// 顶部占位是否随最大化或全屏状态变化。
     pub fn dynamic_top(&self) -> bool { self.bar_on() && !self.low() && self.bar_autohide && self.bar_hide_when == 1 }
     /// 最大化时才收起的顶栏，平时给桌面图标留位。临时唤出不挤压最大化窗口。
@@ -344,7 +349,18 @@ impl Config {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
         crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
-        match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+        let mut c = match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() };
+        c.settle();
+        c
+    }
+    /// 固定项和自定义图标里写着 Scoop 版本文件夹的，换成更新后不变的路径（见 tasks::steady）
+    pub fn settle(&mut self) {
+        use crate::tasks::steady;
+        let mut moved = false;
+        for p in &mut self.pins { let t = steady(&p.target).into_owned(); if t != p.target { (p.target, moved) = (t, true); } }
+        // 更新后重新固定过的，换完就成了两份
+        if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args) { v.push(p); } } self.pins = v; }
+        for i in &mut self.icons { let k = steady(&i.0).into_owned(); if k != i.0 { i.0 = if i.0 == i.0.to_lowercase() { k.to_lowercase() } else { k }; } }
     }
     fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
     /// 只取语言设置，给用完就退出的子进程用
@@ -760,6 +776,41 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alt_tab_defaults() {
+        let d = Config::default();
+        assert!(!d.alt_tab);
+        assert!(!d.alt_tab_skip_full);
+        assert!(d.switcher_delay_on);
+        assert!(!d.switcher_here);
+        assert_eq!(d.switcher_delay, 180.0);
+        assert!(Config::parse("alt_tab=1").alt_tab);
+        assert!(Config::parse("alt_tab_skip_full=1").alt_tab_skip_full);
+        assert!(Config::parse("switcher_here=1").switcher_here);
+        assert!(!look_ok("alt_tab", "1"));
+        assert!(!look_ok("alt_tab_skip_full", "1"));
+        assert!(!look_ok("switcher_delay_on", "0"));
+        assert!(!look_ok("switcher_delay", "250"));
+        assert!(!look_ok("switcher_here", "1"));
+        assert_eq!((d.switcher_w, d.switcher_cols, d.switcher_rows, d.switcher_gap), (208.0, 5.0, 3.0, 10.0));
+        assert_eq!((d.switcher_style, d.switcher_alpha, d.switcher_radius), (0, 0.80, 0.0));
+        // 旧配置中残留的 switcher_h 会被自动忽略，不影响解析
+        let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_here=1\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
+        let rt = Config::parse(&c.text());
+        assert!(rt.alt_tab_skip_full);
+        assert!(!rt.switcher_delay_on);
+        assert!(rt.switcher_here);
+        assert_eq!(rt.switcher_delay, 240.0);
+        assert_eq!(rt.switcher_w, 260.0);
+        assert_eq!(rt.switcher_cols, 6.0);
+        assert_eq!(rt.switcher_rows, 4.0);
+        assert_eq!(rt.switcher_gap, 14.0);
+        assert_eq!((rt.switcher_style, rt.switcher_alpha, rt.switcher_radius), (2, 0.65, 18.0));
+        assert!(rt.any_liquid() && rt.needs_glass());
+        let clamped = Config::parse("switcher_w=999\nswitcher_cols=1\nswitcher_rows=99\nswitcher_gap=0\nswitcher_delay=10\n");
+        assert_eq!((clamped.switcher_w, clamped.switcher_cols, clamped.switcher_rows, clamped.switcher_gap, clamped.switcher_delay), (320.0, 2.0, 6.0, 4.0, 50.0));
+        assert_eq!(Config::parse("switcher_delay=999").switcher_delay, 500.0);
+    }
     #[test]
     fn old_config() {
         let c = Config::parse("icon=28\nmagnify=1\nglass=1\nseconds=1\npin=文件资源管理器|C:\\Windows\\explorer.exe\n");

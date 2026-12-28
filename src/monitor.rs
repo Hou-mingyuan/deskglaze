@@ -15,7 +15,7 @@ use windows::Win32::System::SystemInformation::*;
 const KEEP: usize = 60;
 
 #[derive(Clone, Default)]
-pub struct Proc { pub name: String, pub cpu: f32, pub mem: u64 }
+pub struct Proc { pub name: String, pub cpu: f32, pub mem: u64, /** 主人自己开的那些进程，能从面板里结束 */ pub ids: Vec<crate::end::Proc> }
 #[derive(Clone, Default)]
 pub struct Snap {
     pub cpu: VecDeque<f32>,
@@ -198,7 +198,7 @@ impl Sampler {
         // SystemProcessInformation：变长记录首尾相接
         let Some(len) = query(5, &mut self.buf) else { return };
         let base = self.buf.as_ptr() as *const u8;
-        let (mut at, mut pids, mut by) = (0usize, HashMap::new(), HashMap::<String, (f32, u64)>::new());
+        let (mut at, mut pids, mut by) = (0usize, HashMap::new(), HashMap::<String, (f32, u64, Vec<crate::end::Proc>)>::new());
         let cores = self.cores.len().max(1) as f64;
         while at + 184 <= len {
             let g = |o: usize| unsafe { (base.add(at + o) as *const u64).read_unaligned() };
@@ -212,6 +212,8 @@ impl Sampler {
                 let e = by.entry(name).or_default();
                 e.0 += (used as f64 / 1e7 / dt / cores * 100.0) as f32;
                 e.1 += mem;
+                // 启动时间用来核对编号没被别的进程用了。会话 0 里是系统服务，不列进来
+                if (g(96) >> 32) as u32 != 0 && pid as u32 != std::process::id() { e.2.push((pid as u32, g(32))); }
                 pids.insert(pid, time);
             }
             if next == 0 { break; }
@@ -219,7 +221,7 @@ impl Sampler {
         }
         self.pids = pids;
         self.out.count = self.pids.len();
-        self.out.procs = by.into_iter().map(|(name, (cpu, mem))| Proc { name, cpu: cpu.min(100.0), mem }).collect();
+        self.out.procs = by.into_iter().map(|(name, (cpu, mem, ids))| Proc { ids: if crate::end::safe(&name) { ids } else { vec![] }, name, cpu: cpu.min(100.0), mem }).collect();
     }
 }
 
@@ -323,23 +325,39 @@ impl app::App {
         let b = self.battery_card(g, R::new(x0, y, cw, 0.0));
         if b > 0.0 { y += b; }
         // 占用最多的应用
-        let list = R::new(x0, y, cw, 34.0 + 6.0 * 24.0 + 4.0);
+        // 屏幕矮的话少列几个，保证下面的按钮还在屏幕里
+        let tall = (self.screen.bottom - self.screen.top) as f32 / self.scale;
+        let rows = ((tall - 90.0 - y - 88.0) / 24.0).floor().clamp(6.0, 10.0);
+        let list = R::new(x0, y, cw, 34.0 + rows * 24.0 + 4.0);
         g.fill(list, g.soft(12.0), g.card());
         g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
+        // 选中的底色滑过去
+        if !g.dry.get() { g.fill(R::new(p.go.at("#tab", list.x + cw - 156.0 + p.tab as f32 * 74.0), y + 6.0, 70.0, 22.0), 11.0, g.accent); }
         for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
             let q = R::new(list.x + cw - 156.0 + i as f32 * 74.0, y + 6.0, 70.0, 22.0);
-            if p.tab == i { g.fill(q, 11.0, g.accent); } else if over(q) { g.fill(q, 11.0, g.hover()); }
+            if p.tab != i && over(q) { g.fill(q, 11.0, g.hover()); }
             g.text(t, q, 11.5, p.tab == i, Al::C, if p.tab == i { rgba(0xFFFFFF, 1.0) } else { fg });
             hits.push((q, Act::Tab(i)));
         }
         let mut v: Vec<&Proc> = s.procs.iter().collect();
         if p.tab == 0 { v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))); } else { v.sort_by(|a, b| b.mem.cmp(&a.mem)); }
-        for (i, q) in v.into_iter().take(6).enumerate() {
+        let turn = p.turn(g, &p.tab.to_string(), R { y: y + 32.0, h: list.h - 32.0, ..list });
+        for (i, q) in v.into_iter().take(rows as usize).enumerate() {
             let r = R::new(list.x + 12.0, y + 34.0 + i as f32 * 24.0, cw - 24.0, 24.0);
-            g.text(&q.name, R { w: r.w - 160.0, ..r }, 12.5, false, Al::L, fg);
+            g.text(&q.name, R { w: r.w - 180.0, ..r }, 12.5, false, Al::L, fg);
+            if !q.ids.is_empty() {
+                let b = R::new(r.x + r.w - 172.0, r.y + 2.0, 20.0, 20.0);
+                let hot = over(b);
+                if hot { g.fill(b, 10.0, rgba(0xFF453A, 0.18)); }
+                g.glyph(0xE711, b, 9.0, if hot { rgba(0xFF453A, 1.0) } else { fg2 });
+                // 先问一句再结束
+                let name: String = if q.name.chars().count() > 20 { q.name.chars().take(19).chain(['…']).collect() } else { q.name.clone() };
+                hits.push((b, Act::Confirm(t!("menu.end.ask", name), Box::new(Act::End(q.name.clone(), q.ids.clone())))));
+            }
             g.text(&format!("{:.1}%", q.cpu), R::new(r.x + r.w - 150.0, r.y, 64.0, 24.0), 12.0, p.tab == 0, Al::R, if p.tab == 0 { fg } else { fg2 });
             g.text(&size(q.mem), R::new(r.x + r.w - 82.0, r.y, 82.0, 24.0), 12.0, p.tab == 1, Al::R, if p.tab == 1 { fg } else { fg2 });
         }
+        if turn < 1.0 { g.unlayer(); }
         y += list.h + 8.0;
         for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);

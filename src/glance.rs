@@ -63,6 +63,8 @@ mod tests {
                 println!("最小化={min} 位置 {r:?}，应为 {:?}，中间颜色 {:06X}", (want.l, want.t, want.r, want.b), c.0);
                 assert!((r.left as f32 - want.l).abs() < 3.0 && (r.top as f32 - want.t).abs() < 3.0 && (r.right as f32 - want.r).abs() < 3.0 && (r.bottom as f32 - want.b).abs() < 3.0);
                 assert_eq!(c.0, 0x2040C0);
+                // 宽高必须和窗口画面完全一样，差一个像素整幅都会被缩放、发糊
+                assert_eq!(((r.right - r.left) as f32, (r.bottom - r.top) as f32), (want.r - want.l, want.b - want.t));
                 // 真窗口没有被激活或还原
                 assert!(IsIconic(src).as_bool() == min && GetForegroundWindow() != src);
                 let h = g.hwnd; drop(g);

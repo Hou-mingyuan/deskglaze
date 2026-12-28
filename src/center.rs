@@ -111,10 +111,20 @@ impl App {
             g.text(t!("notes.empty"), R::new(x, y + 46.0, W, 20.0), 12.5, false, Al::C, g.fg2());
             y += 84.0 + GAP;
         }
+        // 每张卡片现在画在哪：别的卡片删掉、收起后滑过去补位。y 不含滚动
+        let slide = |k: String, y: f32, from: f32| {
+            let (key, to) = (k, y + p.scroll);
+            // 展开一组时，新露出来的从这一组的位置散开
+            if !p.go.has(&key) && p.tall.get() > 0.0 && from != y { p.go.put(&key, from + p.scroll); }
+            p.go.at(&key, to) - p.scroll
+        };
         for v in groups(&list) {
+            let first = y;
             let key = group_key(v[0]).to_string();
             let open = v.len() > 1 && self.note_open.contains(&key);
             if open {
+                let real = y;
+                y = slide(format!("g{key}"), y, y);
                 g.text(&v[0].app, R::new(x + 14.0, y, W - 150.0, 28.0), 13.0, true, Al::L, g.fg());
                 for (k, (t, a)) in [(t!("notes.clear"), Act::NoteDelMany(v.iter().map(|n| n.id).collect())), (t!("notes.collapse"), Act::NoteGroup(key.clone()))].into_iter().enumerate() {
                     let r = R::new(x + W - 60.0 - k as f32 * 62.0, y + 1.0, 56.0, 26.0);
@@ -123,13 +133,17 @@ impl App {
                     g.text(t, r, 12.0, false, Al::C, g.fg());
                     if let Some(q) = vis(r) { hits.push((q, a)); }
                 }
-                y += 28.0 + 8.0;
+                y = real + 28.0 + 8.0;
             }
+            let mut down = y;
             for (k, n) in v.iter().enumerate() {
                 if k > 0 && !open { break; }
+                let y = down;
                 let more = if open { 0 } else { v.len() - 1 };
                 let body = self.lines(g, n, if more > 0 { 2 } else { 4 }, W - 82.0);
                 let h = 48.0 + body.len() as f32 * 17.0 + if more > 0 { 20.0 } else { 0.0 } + if body.is_empty() { 8.0 } else { 6.0 };
+                let real = y;
+                let y = slide(format!("n{}", n.id), real, first);
                 let r = R::new(x, y, W, h);
                 let under = more.min(2) as f32;
                 if y + h + 16.0 > top && y < bot {
@@ -167,8 +181,9 @@ impl App {
                     for (i, l) in body.iter().enumerate() { g.text(l, R::new(tx, y + 45.0 + i as f32 * 17.0, tw, 18.0), 12.5, false, Al::L, g.fg()); }
                     if more > 0 { g.text(&t!("notes.more", more), R::new(tx, y + h - 24.0, tw, 18.0), 11.0, false, Al::L, g.fg2()); }
                 }
-                y += h + under * 7.0 + GAP;
+                down = real + h + under * 7.0 + GAP;
             }
+            y = down;
         }
         g.clip(None);
         let used = y + p.scroll - GAP;
@@ -178,7 +193,11 @@ impl App {
             let k = vh / (vh + max);
             g.fill(R::new(M + W + 4.0, top + vh * (1.0 - k) * p.scroll / max, 4.0, vh * k), 2.0, g.fg2());
         }
-        (W, used.min(bot) - M, max)
+        // 卡片还在往上滑时先不缩短，免得下面的被切掉；停稳后一次收到位
+        let mut tall = used.min(bot) - M;
+        if p.go.sliding() { tall = tall.max(p.tall.get()); }
+        p.tall.set(tall);
+        (W, tall, max)
     }
 
     pub fn clock(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
@@ -221,9 +240,17 @@ impl App {
         let prev = { let k = k - 1; days(k.div_euclid(12), k.rem_euclid(12) + 1) };
         // 固定六行，翻月时面板高度不跳动
         let rh = if lunar { 40.0 } else { 30.0 };
+        // 翻月：新的一页从翻的方向滑过来，同时淡入
+        let view = R::new(x0 - 6.0, y - 2.0, w - 24.0, 6.0 * rh + 4.0);
+        let (turn, dx) = if g.dry.get() { (1.0, 0.0) } else {
+            let to = p.month as f32 * 36.0;
+            (p.go.page(&p.month.to_string()), (to - p.go.at("#month", to)).clamp(-36.0, 36.0))
+        };
+        if turn < 1.0 { g.sheer(view, turn); }
+        g.clip(Some(view));
         for c in 0..42 {
             let d = c - first + 1;
-            let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * rh, cw, rh - 2.0);
+            let r = R::new(x0 + (c % 7) as f32 * cw + dx, y + (c / 7) as f32 * rh, cw, rh - 2.0);
             let today = p.month == 0 && d == t.wDay as i32;
             if today { g.circle(r.x + cw / 2.0, r.y + r.h / 2.0, r.h / 2.0, rgba(0xFF3B30, 1.0)); }
             // 鼠标指着的那一天；登记一下这一格，鼠标换了格子才会重画
@@ -239,6 +266,8 @@ impl App {
             let c = if today { col } else if fest { C { a: col.a, ..g.accent } } else { C { a: col.a * 0.6, ..col } };
             g.text(&t, R::new(r.x, r.y + 20.0, r.w, 13.0), 9.5, false, Al::C, c);
         }
+        g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         (w, y + 6.0 * rh + 8.0 - M, 0.0)
     }
 }

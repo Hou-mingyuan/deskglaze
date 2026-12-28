@@ -13,8 +13,11 @@ import { sha } from './lib/util.mjs';
 const root = path.resolve(import.meta.dirname, '../..'), vectors = JSON.parse(fs.readFileSync(path.join(root, 'tests/fixtures/vectors.json'), 'utf8')), K = newKey(), NOW = 1798264900;
 class World {
   constructor() { Object.assign(this, { rel: {}, cnb: {}, up: {}, n: 0, top: null, files: null, down: null, serials: 0 }); }
-  publish(tag, more = {}) {
-    const files = Object.fromEntries(['x64', 'arm64'].map(a => [`DeskGlaze-${tag}-${a}.zip`, Buffer.from(`${tag} ${a}`)]));
+  publish(tag, { setup = true, ...more } = {}) {
+    const files = Object.fromEntries([
+      ...['x64', 'arm64'].map(a => [`DeskGlaze-${tag}-${a}.zip`, Buffer.from(`${tag} ${a}`)]),
+      ...(setup ? [[`DeskGlaze-${tag}-setup.exe`, Buffer.from(`${tag} setup`)]] : []),
+    ]);
     this.rel[tag] = { files, json: { tag_name: tag, draft: false, prerelease: false, published_at: '2026-12-26T00:00:00Z', body: '## 新\n- **一**\n- 二', assets: Object.entries(files).map(([name, b]) => ({ name, size: b.length, digest: 'sha256:' + sha(b) })), ...more } };
     this.top = tag;
   }
@@ -46,10 +49,13 @@ test('首发、重跑、发新版', async () => {
   const w = new World(); w.publish('v0.2.4');
   await assert.rejects(w.go({ tag: 'v0.2.4' }), /--init/);
   await w.go({ tag: 'v0.2.4', init: true });
-  assert.deepEqual([w.live.version, w.live.serial, w.live.notes, w.live.body, w.cnb['v0.2.4'].latest, Object.keys(w.cnb['v0.2.4'].files).length], ['0.2.4', 1, ['一', '二'], w.rel['v0.2.4'].json.body, 'true', 2]);
+  assert.deepEqual([w.live.version, w.live.serial, w.live.notes, w.live.body, w.cnb['v0.2.4'].latest, Object.keys(w.cnb['v0.2.4'].files).length], ['0.2.4', 1, ['一', '二'], w.rel['v0.2.4'].json.body, 'true', 3]);
+  assert.deepEqual(Object.keys(w.live.assets).sort(), ['arm64', 'x64']);
   // 重跑什么都不变
   const n = w.n; await w.go({ tag: 'v0.2.4' }); assert.deepEqual([w.n, w.serials], [n, 1]);
-  w.publish('v0.2.5'); await w.go({ tag: 'v0.2.5' }); assert.deepEqual([w.live.version, w.live.serial], ['0.2.5', 2]);
+  w.publish('v0.2.5'); await w.go({ tag: 'v0.2.5' }); assert.deepEqual([w.live.version, w.live.serial, Object.keys(w.cnb['v0.2.5'].files).length], ['0.2.5', 2, 3]);
+  // 旧版本没有安装包时同样可以发布/回退
+  w.publish('v0.2.4', { setup: false });
   await assert.rejects(w.go({ tag: 'v0.2.4' }), /revoked/);
   // 撤下后可以指回旧版本；撤下的记录续签时不会丢
   await w.go({ tag: 'v0.2.4', revoked: ['0.2.5'] }); assert.deepEqual([w.live.version, w.live.revoked, w.live.serial], ['0.2.4', ['0.2.5'], 3]);
@@ -59,14 +65,20 @@ test('CNB 中断后重跑，补上同一份', async () => {
   const w = new World(); w.publish('v0.2.4'); w.down = 'channel-v1';
   await assert.rejects(w.go({ tag: 'v0.2.4', init: true }));
   assert.equal(w.serials, 1);
+  delete w.cnb['v0.2.4'].files['DeskGlaze-v0.2.4-setup.exe'];
   w.down = null; await w.go({ mirror: true });
-  assert.deepEqual([w.serials, w.cnb['channel-v1'].files['app-v1.json'].equals(w.files['app-v1.json'])], [1, true]);
+  assert.deepEqual([w.serials, !!w.cnb['v0.2.4'].files['DeskGlaze-v0.2.4-setup.exe'], w.cnb['channel-v1'].files['app-v1.json'].equals(w.files['app-v1.json'])], [1, true, true]);
 });
 test('不对的都停下', async () => {
   const bad = async (more, re, f = () => {}) => { const w = new World(); w.publish('v0.2.4', more); f(w); await assert.rejects(w.go({ tag: 'v0.2.4', init: true }), re); assert.deepEqual([w.files, w.cnb['channel-v1']], [null, undefined]); };
   await bad({ prerelease: true }, /正式/); await bad({ assets: [] }, /没有/);
   await bad({}, /摘要/, w => { w.rel['v0.2.4'].files['DeskGlaze-v0.2.4-arm64.zip'] = Buffer.from('v0.2.4 armXX'); });
+  await bad({}, /摘要/, w => { w.rel['v0.2.4'].files['DeskGlaze-v0.2.4-setup.exe'] = Buffer.from('v0.2.4 bad setup'); });
   const w = new World(); w.publish('v0.2.4'); await w.go({ tag: 'v0.2.4', init: true });
+  const alt = Buffer.from('v0.2.4 setup2');
+  w.rel['v0.2.4'].files['DeskGlaze-v0.2.4-setup.exe'] = alt;
+  Object.assign(w.rel['v0.2.4'].json.assets[2], { size: alt.length, digest: 'sha256:' + sha(alt) });
+  await assert.rejects(w.go({ tag: 'v0.2.4' }), /内容不同/);
   w.rel['v0.2.4'].files['DeskGlaze-v0.2.4-x64.zip'] = Buffer.from('v0.2.4 xXX'); w.rel['v0.2.4'].json.assets[0].digest = 'sha256:' + sha(Buffer.from('v0.2.4 xXX'));
   await assert.rejects(w.go({ tag: 'v0.2.4' }), /换过内容/);
   await assert.rejects(w.go({ tag: 'v0.2.4', key: loadKey(newKey().b64) }), /不是一对/);

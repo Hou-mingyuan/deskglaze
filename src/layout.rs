@@ -14,7 +14,7 @@ fn taskbar(c: &mut Config, h: f32, view: u8) {
     c.bar_icon = 16.0;
 }
 
-pub const LAYOUTS: [Layout; 12] = [
+pub const LAYOUTS: [Layout; 13] = [
     Layout { name: "macOS", note: "layout.macos.note", put: |_| {} },
     Layout { name: "Windows 11", note: "layout.win11.note", put: |c| { taskbar(c, 48.0, 3); zones(c, "", "start,tasks", "plugins,tray,ime,status,clock,notif"); } },
     Layout { name: "Windows 10", note: "layout.win10.note", put: |c| { taskbar(c, 40.0, 4); zones(c, "start,tasks", "", "plugins,tray,ime,status,clock,notif"); } },
@@ -39,12 +39,16 @@ pub const LAYOUTS: [Layout; 12] = [
         (c.icon, c.gap, c.margin, c.magnify, c.bar_h, c.bar_font, c.bar_icon, c.apps_view, c.apps_icon) = (64.0, 14.0, 10.0, false, 38.0, 14.0, 18.0, 2, 72.0);
     } },
     Layout { name: "layout.compact", note: "layout.compact.note", put: |c| { taskbar(c, 30.0, 5); c.bar_icon = 14.0; zones(c, "start,tasks", "", RIGHT); } },
+    // 留着 Windows 自己的任务栏，不要我们的顶栏，Dock 叠在它上面
+    Layout { name: "layout.system", note: "layout.system.note", put: |c| (c.bar, c.hide_taskbar) = (false, false) },
 ];
 
 impl Layout {
     pub fn put(&self, c: &mut Config) {
         // 先回到同一起点，切换来回结果一致
         let d = Opts::default();
+        // 从「系统任务栏」换出来：重新由我们的栏代替它。别的情况不动这个开关
+        if !c.bar && !c.hide_taskbar { c.hide_taskbar = true; }
         // 圆角归风格管；只有从贴边直角的布局换出来时，才恢复成风格原本的
         if c.margin == 0.0 && c.radius == 0.0 { c.radius = crate::settings::style_radius(c).unwrap_or(d.radius); }
         (c.bar, c.bar_pos, c.bar_h, c.bar_w, c.bar_font, c.bar_icon, c.logo) = (true, 0, d.bar_h, 100.0, d.bar_font, d.bar_icon, 0);
@@ -67,12 +71,14 @@ impl Layout {
         use crate::{glide::hop, settings::card_icon};
         let mut c = Config { first_run: false, ..Default::default() };
         self.put(&mut c);
+        // 系统任务栏照 Windows 11 的样子画
+        if !c.bar { (c.bar, c.bar_pos, c.bar_h) = (true, 1, 48.0); zones(&mut c, "", "start,tasks", "tray,ime,status,clock"); }
         let plate = if g.dark { rgba(0x1E1E22, 0.66) } else { rgba(0xF6F6F8, 0.70) };
         let ink = if g.dark { rgba(0xFFFFFF, 0.92) } else { rgba(0, 0.74) };
         let h = (c.bar_h * 0.32).max(10.0);
         // 示意窗口：标题栏三个圆点，左边一条侧栏，右边几行字
         let (l, r) = (if c.dock_pos == 1 { 34.0 } else { 26.0 }, if c.dock_pos == 2 { 34.0 } else { 26.0 });
-        let (t, d) = (if c.low() { 10.0 } else { h + 8.0 }, if c.low() { h + 10.0 } else if c.dock && c.dock_pos == 0 && !c.autohide { 34.0 } else { 14.0 });
+        let (t, d) = (if c.low() { 10.0 } else { h + 8.0 }, if c.low() { h + if c.dock { 34.0 } else { 10.0 } } else if c.dock && c.dock_pos == 0 && !c.autohide { 34.0 } else { 14.0 });
         let win = R::new(b.x + l, b.y + t, b.w - l - r, b.h - t - d);
         let (paper, line) = if g.dark { (rgba(0x2A2A2E, 0.96), rgba(0xFFFFFF, 0.16)) } else { (rgba(0xFFFFFF, 0.96), rgba(0, 0.12)) };
         for i in 1..=5 { let i = i as f32 * 1.3; g.stroke(R::new(win.x - i, win.y - i + 1.5, win.w + 2.0 * i, win.h + 2.0 * i), 5.0 + i, rgba(0, 0.05 * (1.0 - i / 8.0)), 1.5); }
@@ -121,7 +127,7 @@ impl Layout {
             let n = n.min(((span - 6.0) / step) as usize);
             let len = (n as f32 * step + 4.0).max(span * c.dock_w / 100.0);
             // 会自动隐藏的平时只露一条边，指着时滑出来
-            let m = c.margin * 0.5 - if c.autohide { (t - 3.0) * (1.0 - k) } else { 0.0 };
+            let m = c.margin * 0.5 + if c.low() { h } else { 0.0 } - if c.autohide { (t - 3.0) * (1.0 - k) } else { 0.0 };
             let d = match c.dock_pos { 0 => R::new(b.x + (b.w - len) / 2.0, b.y + b.h - t - m, len, t), 1 => R::new(b.x + m, b.y + top + (span - len) / 2.0, t, len), _ => R::new(b.x + b.w - t - m, b.y + top + (span - len) / 2.0, t, len) };
             let rad = t * c.radius;
             back.frost(g, d, rad, 1.0);
@@ -150,7 +156,9 @@ mod tests {
             assert_eq!((c.style, c.alpha, c.pins.len()), (1, 0.05, 1));
             // 总有办法打开应用面板
             assert!(c.has("start") || (c.dock && c.apps_button), "{}", l.name);
-            assert!(c.has("clock"), "{}", l.name);
+            // 时钟在我们的栏上，或者在留着的系统任务栏上
+            assert!(c.has("clock") || !c.hide_taskbar, "{}", l.name);
+            assert_eq!(c.hide_taskbar, l.name != "layout.system");
             assert_eq!(Config::parse(&c.text()), c);
         }
     }

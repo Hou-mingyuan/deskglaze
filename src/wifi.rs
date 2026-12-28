@@ -383,8 +383,10 @@ impl app::App {
         }
         if let Some(on) = st.on {
             let s = R::new(x0 + cw - 42.0, b.y + 3.5, 40.0, 21.0);
-            g.fill(s, 10.5, if on { g.accent } else { g.track() });
-            g.knob(R::new(s.x + if on { 15.0 } else { 2.0 }, s.y + 2.0, 23.0, 17.0));
+            let k = if g.dry.get() { 1.0 } else { p.go.at("#on", on as u8 as f32).clamp(0.0, 1.0) };
+            if k < 1.0 { g.fill(s, 10.5, g.track()); }
+            if k > 0.0 { let a = g.accent; g.fill(s, 10.5, C { a: a.a * k, ..a }); }
+            g.knob(R::new(s.x + 2.0 + 13.0 * k, s.y + 2.0, 23.0, 17.0));
             hits.push((s.inset(-4.0), Act::Wlan(Do::Power)));
         }
         let mut y = M + 46.0;
@@ -421,6 +423,8 @@ impl app::App {
                 let see = all.min(TALL.min((sh - 260.0).max(120.0)));
                 max = all - see;
                 let area = R::new(x0, y, cw, see);
+                // 展开、收起输密码的那一行：列表淡入
+                let turn = p.turn(g, p.page.as_deref().unwrap_or(""), area);
                 g.clip(Some(area));
                 // 只有露出来的部分能点
                 let mut hit = |r: R, d: Do| { let (t, b) = (r.y.max(area.y), (r.y + r.h).min(area.y + area.h)); if b > t { hits.push((R { y: t, h: b - t, ..r }, Act::Wlan(d))); } };
@@ -496,6 +500,7 @@ impl app::App {
                     }
                 }
                 g.clip(None);
+                if turn < 1.0 { g.unlayer(); }
                 y += see + 6.0;
             }
         }

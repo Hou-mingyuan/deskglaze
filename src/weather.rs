@@ -32,14 +32,12 @@ pub fn get(city: &str) -> Option<Now> {
     st.now.clone()
 }
 
-fn curl(url: &str) -> Option<String> { crate::plugin::exec(&format!("curl.exe -sf --max-time 10 \"{url}\""), &crate::config::dir(), 12, 64).ok() }
 fn fetch(city: &str, spot: Option<(f64, f64)>) -> Option<((f64, f64), Now)> {
     let spot = match spot {
         Some(s) => s,
-        // 城市名百分号编码，引号等字符不会影响命令行
-        None => { let j = curl(&format!("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name={}", crate::media::enc(city)))?; (num(&j, "latitude")?, num(&j, "longitude")?) }
+        None => { let j = crate::net::text(&format!("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name={}", crate::media::enc(city)), 1 << 20, 10, &[])?; (num(&j, "latitude")?, num(&j, "longitude")?) }
     };
-    let j = curl(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code,is_day", spot.0, spot.1))?;
+    let j = crate::net::text(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code,is_day", spot.0, spot.1), 1 << 20, 10, &[])?;
     Some((spot, parse(&j)?))
 }
 fn parse(j: &str) -> Option<Now> {

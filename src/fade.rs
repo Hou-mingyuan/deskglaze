@@ -3,7 +3,7 @@
 use crate::gfx::Surface;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Dwm::*;
 
 /// 打开、关闭各用多少秒；滑多远（逻辑像素）
@@ -41,6 +41,12 @@ impl Fade {
         self.out = true;
         self.last = None;
     }
+    /// 直接置为完全显示，跳过淡入动画
+    pub fn snap(&mut self) {
+        self.t = 1.0;
+        self.out = false;
+        self.last = None;
+    }
     pub fn step(&mut self) {
         // 第一帧往往很慢（正在画内容），不能算进动画里，否则一上来就跳掉一截
         // 但也不能从零开始：那样点下去的头一帧什么都看不见，显得不跟手
@@ -57,13 +63,36 @@ impl Fade {
     }
 }
 
+/// 判断两次 DWM 缩略图属性是否完全一致，一致时跳过 DwmUpdateThumbnailProperties
+pub fn same_thumb_props(a: &DWM_THUMBNAIL_PROPERTIES, b: &DWM_THUMBNAIL_PROPERTIES) -> bool {
+    // DWM_THUMBNAIL_PROPERTIES 为 packed(1)，先拷贝到局部变量避免未对齐引用
+    let (af, ar, ao, av) = (a.dwFlags, a.rcDestination, a.opacity, a.fVisible);
+    let (bf, br, bo, bv) = (b.dwFlags, b.rcDestination, b.opacity, b.fVisible);
+    af == bf && ar == br && ao == bo && av == bv
+}
+
 /// 面板里的窗口缩略图：由系统直接画，不跟随面板的不透明度，要单独设
 pub struct Thumb { id: isize, src: HWND, at: DWM_THUMBNAIL_PROPERTIES }
 impl Thumb {
     pub fn new(id: isize, src: HWND, at: DWM_THUMBNAIL_PROPERTIES) -> Thumb { Thumb { id, src, at } }
-    pub fn fade(&self, a: f32) {
-        let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: (a * 255.0) as u8, ..Default::default() };
-        unsafe { let _ = DwmUpdateThumbnailProperties(self.id, &p); }
+    pub fn src(&self) -> HWND { self.src }
+    pub fn query_size(&self) -> Option<SIZE> { unsafe { DwmQueryThumbnailSourceSize(self.id).ok() } }
+    pub fn update(&mut self, at: DWM_THUMBNAIL_PROPERTIES) -> bool {
+        if same_thumb_props(&self.at, &at) { return true; }
+        if unsafe { DwmUpdateThumbnailProperties(self.id, &at) }.is_ok() {
+            self.at = at;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn fade(&mut self, a: f32) {
+        let op = (a * 255.0) as u8;
+        if self.at.opacity == op { return; }
+        let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: op, ..Default::default() };
+        if unsafe { DwmUpdateThumbnailProperties(self.id, &p) }.is_ok() {
+            self.at.opacity = op;
+        }
     }
     fn onto(&self, h: HWND, a: f32) -> Option<Thumb> {
         unsafe {
@@ -97,7 +126,7 @@ pub fn tick() {
             x.fade.step();
             let (a, dx, dy) = x.fade.pose(x.surf.scale);
             x.surf.pose(a, dx, dy);
-            for t in &x.thumbs { t.fade(a); }
+            for t in &mut x.thumbs { t.fade(a); }
         }
         let (dead, live) = g.drain(..).partition(|x| x.fade.gone());
         *g = live;
@@ -144,5 +173,22 @@ mod tests {
         assert!(!Fade::new().moving());
         f.enter(true);
         assert!(!f.moving() && f.pose(1.0) == (1.0, 0, 0));
+    }
+
+    #[test]
+    fn same_thumb_props_detects_changes() {
+        use windows::Win32::Foundation::RECT;
+        let base = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+            rcDestination: RECT { left: 10, top: 20, right: 210, bottom: 140 },
+            opacity: 255,
+            fVisible: true.into(),
+            ..Default::default()
+        };
+        assert!(same_thumb_props(&base, &base));
+        let moved = DWM_THUMBNAIL_PROPERTIES { rcDestination: RECT { left: 11, ..base.rcDestination }, ..base };
+        assert!(!same_thumb_props(&base, &moved));
+        let faded = DWM_THUMBNAIL_PROPERTIES { opacity: 128, ..base };
+        assert!(!same_thumb_props(&base, &faded));
     }
 }

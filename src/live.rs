@@ -24,7 +24,7 @@ pub(crate) const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -143,12 +143,14 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     }
     e
 }
+/// 放在哪块屏：见 view::tag；写 null 是主位
+fn screen(o: &JsonObject) -> String { word(o, "screen").chars().take(40).collect() }
 /// 图层：没写的不动，v 是 null 就拿掉
 fn layer(m: &JsonObject) -> crate::layer::Put {
     let name = word(m, "name").chars().take(40).collect();
     let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
     let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
-    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), gone: false }
+    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -215,6 +217,10 @@ pub fn parse(s: &str) -> Option<Msg> {
             return Some(Msg { id, what: What::Hints(rev as u32, k, items) });
         }
         "layer" => What::Layer(layer(&o)),
+        "poke" => {
+            let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-1000.0, 1000.0));
+            What::Poke(word(&o, "n").parse().ok()?, n("x").zip(n("y")), screen(&o))
+        }
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -367,11 +373,19 @@ mod tests {
         assert!(bare("true") && !bare("false"));
     }
     #[test]
+    fn pokes() {
+        let p = |s: &str| parse(&format!(r#"{{"t":"poke","id":"a",{s}}}"#)).map(|m| match m.what { What::Poke(n, by, on) => { assert_eq!(on, if s.contains("screen") { "ab" } else { "" }); (n, by) } x => panic!("{x:?}") });
+        assert_eq!((p(r#""n":3,"x":5,"y":-9999"#), p(r#""n":3,"x":null,"y":null"#)), (Some((3, Some((5.0, -1000.0)))), Some((3, None))));
+        assert_eq!(p(r#""n":3,"x":1,"y":2,"screen":"ab""#), Some((3, Some((1.0, 2.0)))));
+        assert!(p(r#""n":-1,"x":1,"y":1"#).is_none() && p(r#""x":1,"y":1"#).is_none());
+    }
+    #[test]
     fn layers() {
         let l = |s: &str| match parse(&format!(r#"{{"t":"layer","id":"a","name":"p","v":{s}}}"#)).unwrap().what { What::Layer(l) => l, x => panic!("{x:?}") };
         let a = l(r#"{"x":5,"draw":["circle 1 1 1 fg","circle 2 2 2 fg"],"hit":false}"#);
         assert_eq!((a.x, a.y, a.draw.as_ref().unwrap().len(), a.hit, a.gone), (Some(5.0), None, 2, Some(false), false));
         assert!(l("null").gone);
+        assert_eq!((a.screen, l(r#"{"screen":"ab"}"#).screen, l(r#"{"screen":null}"#).screen), (None, Some("ab".into()), Some(String::new())));
         let g = l(r#"{"level":"desktop","glass":18}"#);
         assert_eq!((g.near, l(r#"{"near":160}"#).near), (None, Some(160.0)));
         assert_eq!(l(r#"{"near":4000}"#).near, Some(4000.0));

@@ -1602,6 +1602,17 @@ impl App {
         let all = self.apps_all();
         choices(&all, q, &self.cfg, &self.used).first().map(|k| all[*k].target.clone())
     }
+    /// 换了分类、开合文件夹：下面的内容整块淡入。返回进度，小于 1 时画完要 unlayer
+    fn page_in(&self, g: &Gfx, p: &Popup, id: &str, view: R) -> f32 {
+        p.turn(g, &format!("{}/{id}/{}", self.view(), p.folder.as_deref().filter(|_| self.apps_folder_active(p)).unwrap_or("")), view)
+    }
+    /// 展开的文件夹：打开时从小一点长到原大
+    fn folder_in(&self, g: &Gfx, area: R, k: f32, f: impl FnOnce() -> f32) -> f32 {
+        let mut max = 0.0;
+        g.zoom((area.x + area.w / 2.0, area.y + area.h / 2.0), 0.94 + 0.06 * ((k - 0.35) / 0.65).clamp(0.0, 1.0), || max = f());
+        if k < 1.0 { g.unlayer(); }
+        max
+    }
     /// 给分组勾选应用：点一下放进去，再点一下移出来，各种面板样式共用
     fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, name: &str) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
@@ -1626,6 +1637,7 @@ impl App {
         if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
+        let turn = self.page_in(g, p, "pick", R::new(M, top, w, bot - top));
         g.clip(Some(R::new(M, top, w, bot - top)));
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(x0 + (i % cols) as f32 * cw, top - p.scroll + (i / cols) as f32 * ch, cw, ch);
@@ -1646,6 +1658,7 @@ impl App {
             }
         }
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1691,9 +1704,11 @@ impl App {
         let (top, bot) = (M + 68.0, foot.y - 4.0);
         geo.viewport = R::new(M, top, w, (bot - top).max(0.0));
         let all = self.apps_all();
+        let area = R::new(M, top, w, (bot - top).max(0.0));
+        let turn = self.page_in(g, p, &p.tab.to_string(), area);
         if self.apps_folder_active(p) {
             if let Some(fname) = p.folder.as_deref() {
-                let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, (bot - top).max(0.0)), fname);
+                let fmax = self.folder_in(g, area, turn, || self.draw_folder_overlay(g, p, hits, geo, &all, area, fname));
                 return (w, h, fmax);
             }
         }
@@ -1826,6 +1841,7 @@ impl App {
         }
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - bot).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1861,6 +1877,12 @@ impl App {
             R::new(M + 14.0, (M + 16.0 + cats.len() as f32 * lh).min(last), side - 22.0, lh - 4.0)
         };
         self.group_add(g, p, hits, geo, add_r, (M, foot.y), add_r.w, add_r.x, true);
+        // 选中的那一格底色滑过去
+        if query(p).is_empty() && !g.dry.get() && !cats.is_empty() {
+            let y = p.go.at("#side", M + 14.0 + sel as f32 * lh);
+            let r = R::new(M + 10.0, y, side - 14.0, lh - 2.0);
+            if y + r.h <= last && !(own.contains(&sel) && renaming(p) == Some(cats[sel].0.as_str())) { g.fill(r, 9.0, g.accent); }
+        }
         for (i, c) in cats.iter().enumerate() {
             let r = R::new(M + 10.0, M + 14.0 + i as f32 * lh, side - 14.0, lh - 2.0);
             if r.y + r.h > last { break; }
@@ -1876,7 +1898,7 @@ impl App {
             let on = i == sel && query(p).is_empty();
             let row_hot = !dragging && r.has(mx, my);
             let show_btns = is_own && (row_hot || (on && !dragging));
-            if on { g.fill(r, 9.0, g.accent); } else if row_hot { g.fill(r, 9.0, g.hover()); }
+            if !on && row_hot { g.fill(r, 9.0, g.hover()); }
             let q = R::new(r.x + 8.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
             g.fill(q, 6.0, rgba(c.2, 1.0));
             g.glyph(c.1, q, 12.0, rgba(0xFFFFFF, 1.0));
@@ -1932,7 +1954,9 @@ impl App {
             _ => None,
         });
         let is_all_cat = query(p).is_empty() && all_cat == Some(sel);
-        g.clip(Some(R::new(M + side + 4.0, top, w - side - 4.0, bot - top)));
+        let view = R::new(M + side + 4.0, top, w - side - 4.0, bot - top);
+        let turn = self.page_in(g, p, &sel.to_string(), view);
+        g.clip(Some(view));
         if let Some(gn) = &active_name {
             if !g.dry.get() {
                 geo.groups.push(GroupSecGeo { group_idx: sel - own.start, name: gn.clone(), header: R::default(), body: R::new(x0, top, iw, (bot - top).max(0.0)), count: ids.len(), fold: false, sidebar: false, grid: false });
@@ -1961,6 +1985,7 @@ impl App {
         self.seek_rows(g, p, hits, geo, (x0, iw), &mut y, (top, bot));
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - bot).max(0.0);
         scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
@@ -1993,10 +2018,11 @@ impl App {
         self.app_switch(g, p, hits, geo, R::new(s.x + s.w + 8.0, y0, 34.0, 34.0));
 
         g.fill(t, 15.0, g.track());
+        if query(p).is_empty() && !g.dry.get() { g.knob(R::new(p.go.at("#tab", t.x + c.apps_tab as f32 * tw / 5.0), t.y, tw / 5.0, 30.0).inset(2.0)); }
         for (i, n) in TABS.map(tr).into_iter().enumerate() {
             let r = R::new(t.x + i as f32 * tw / 5.0, t.y, tw / 5.0, 30.0);
             let on = query(p).is_empty() && c.apps_tab == i as u8;
-            if on { g.knob(r.inset(2.0)); } else if r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
+            if !on && r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
             g.text(n, r, 12.5, on, Al::C, if on { g.on_knob() } else { g.fg() });
             hits.push((r, Act::AppsTab(i as u8)));
         }
@@ -2006,9 +2032,11 @@ impl App {
         geo.viewport = R::new(M, top, w, vh.max(0.0));
         let all = self.apps_all();
         let own = c.apps_tab == 4 && query(p).is_empty();
+        let area = R::new(M, top, w, vh.max(0.0));
+        let turn = self.page_in(g, p, &c.apps_tab.to_string(), area);
         if self.apps_folder_active(p) {
             if let Some(fname) = p.folder.as_deref() {
-                let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, vh.max(0.0)), fname);
+                let fmax = self.folder_in(g, area, turn, || self.draw_folder_overlay(g, p, hits, geo, &all, area, fname));
                 return (w, h, fmax);
             }
         }
@@ -2063,7 +2091,12 @@ impl App {
                     y += 30.0;
                 }
                 let by = y;
-                if !fold {
+                // 折叠、展开分组：高度慢慢变，下面的跟着挪
+                let rows_h = ids.len().div_ceil(cols) as f32 * ch + if own && ids.is_empty() { 34.0 } else { 0.0 };
+                let tall = if own { p.go.at(&format!("fold {title}"), if fold { 0.0 } else { rows_h }) } else { rows_h };
+                let part = own && tall != if fold { 0.0 } else { rows_h };
+                if part { g.clip(Some(R::new(M, by, w, tall))); }
+                if !fold || part {
                     if own && ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, gw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
                     for (i, a) in ids.iter().map(|i| &all[*i]).enumerate() {
                         let r = R::new(x0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch);
@@ -2082,6 +2115,7 @@ impl App {
                     }
                     y += ids.len().div_ceil(cols) as f32 * ch;
                 }
+                if part { g.clip(None); y = by + tall; }
                 if own && !g.dry.get() {
                     geo.groups.push(GroupSecGeo { group_idx: k, name: title.clone(), header: hr, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
                 }
@@ -2098,6 +2132,7 @@ impl App {
         }
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
+        if turn < 1.0 { g.unlayer(); }
         let max = (y + p.scroll - top - vh).max(0.0);
         if strip {
             let lh = ((vh - 8.0) / jump.len() as f32).min(17.0);
@@ -2125,6 +2160,13 @@ impl Rail {
         let h = (vh * vh / (vh + self.max) - 6.0).max(28.0).min(vh);
         R::new(self.x, self.top + (vh - 6.0 - h).max(0.0) * (self.at / self.max).clamp(0.0, 1.0), 4.0, h)
     }
+    /// 画滑块：平时是 c 的颜色，鼠标移上来或拖着时变粗变深
+    pub fn draw(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, c: C) {
+        let (t, hot) = (self.thumb(), p.grip.is_some() || p.apps_drag.is_none() && self.zone().has(p.mouse.0, p.mouse.1));
+        if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, c); }
+        // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的东西
+        hits.push((self.zone(), Act::None));
+    }
     /// 按得到的范围，比看见的宽
     pub fn zone(&self) -> R { R::new(self.x - 5.0, self.top, 14.0, self.bot - self.top) }
     /// 在 y 处按下：抓住滑块的哪里；按在滑块外面时抓正中，滑块会直接过来
@@ -2138,10 +2180,7 @@ impl Rail {
 }
 fn scrollbar(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: Rail) {
     if r.max <= 0.0 { return; }
-    let (t, hot) = (r.thumb(), p.grip.is_some() || p.apps_drag.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
-    if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, g.fg2()); }
-    // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的应用
-    hits.push((r.zone(), Act::None));
+    r.draw(g, p, hits, g.fg2());
     geo.rail = Some(r);
 }
 

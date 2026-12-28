@@ -61,6 +61,8 @@ fn old_pics() -> PathBuf { crate::config::dir().join("store-cache") }
 fn pic_dir() -> PathBuf { if dist::on(Role::Store) { crate::config::dir().join("store-images-v2") } else { old_pics() } }
 /// 图片在本地的缓存文件，以校验值命名
 pub fn pic(f: &File) -> PathBuf { pic_dir().join(format!("{}{}", f.sha, &f.name[f.name.len() - 4..])) }
+/// 是不是商店的图片：只有设置窗口会显示它们
+pub fn is_pic(file: &str) -> bool { let f = Path::new(file); f.parent().is_some_and(|d| d == pic_dir()) }
 fn tmp_dir() -> PathBuf { crate::config::dir().join("plugins-tmp") }
 /// 文件夹名、文件名都只允许这些字符：既不会跑出插件目录，也不会影响命令行
 pub fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }
@@ -238,17 +240,23 @@ fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<
 /// size 是文件多大：大的多给些时间，按每秒 32 KB 算；连不上、卡住不动的仍然很快换下一个地址
 fn load(v: &[String], dir: &Path, size: usize, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7 + (size >> 15) as u32, "application/vnd.github.raw", good) }
 /// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
-pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
+pub fn grab(v: &[String], _dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
     let mut bad = false;
     for (i, u) in v.iter().enumerate() {
         // 自检：模拟连不上某些地址
         #[cfg(feature = "shot")]
         if dist::fixtures().is_some() || std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
-        let _ = std::fs::remove_file(dir.join("download"));
-        // 只允许 https，跳转后也一样
-        let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
-        if r.is_err() { continue; }
-        match std::fs::read(dir.join("download")) { Ok(b) if good(&b) => { let _ = std::fs::remove_file(dir.join("download")); return Ok((b, i)); } _ => bad = true }
+        if !crate::net::is_https(u) { continue; }
+        let r = crate::net::send(
+            &crate::net::Req { method: "GET", url: u, headers: &[("Accept", kind)], body: None, max, connect_ms: 4000, secs, redirects: 5 },
+            &|s| crate::net::is_https(s),
+        );
+        if let Ok(r) = r {
+            if (200..300).contains(&r.status) {
+                if good(&r.body) { return Ok((r.body, i)); }
+                bad = true;
+            }
+        }
     }
     Err(if bad { t!("store.err.sha") } else { t!("store.err.net") }.into())
 }
@@ -293,7 +301,7 @@ pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> b
     }
     true
 }
-/// 一个 curl 并行下载几张图片，核对后才放进缓存
+/// 并行下载几张图片（进程内 WinHTTP），核对后才放进缓存
 fn pics(mut left: Vec<Want>) {
     let d = pic_dir();
     let _ = std::fs::create_dir_all(&d);
@@ -313,11 +321,12 @@ fn pics(mut left: Vec<Want>) {
         if v.is_empty() { break; }
         #[cfg(feature = "shot")]
         if let Ok(b) = std::env::var("DESKGLAZE_BLOCK") { if v.iter().any(|x| x.0.contains(&b)) { std::thread::sleep(Duration::from_millis(400)); continue; } }
-        let to: String = v.iter().map(|(u, f)| format!(" -o {}.part \"{u}\"", f.sha)).collect();
-        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {PIC}{to}"), &d, 20, 96);
-        for (_, f) in v {
-            let p = d.join(format!("{}.part", f.sha));
-            if std::fs::read(&p).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) { let _ = std::fs::rename(&p, pic(f)); } else { let _ = std::fs::remove_file(&p); }
+        let got: Vec<Option<Vec<u8>>> = std::thread::scope(|s| {
+            let hs: Vec<_> = v.iter().map(|(u, _)| s.spawn(move || crate::net::send(&crate::net::Req { method: "GET", url: u, headers: &[], body: None, max: PIC, connect_ms: 4000, secs: 12, redirects: 5 }, &|s| crate::net::is_https(s)).ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.body))).collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for ((_, f), b) in v.iter().zip(got) {
+            if let Some(b) = b.filter(|b| b.len() == f.size && sha(b) == f.sha) { let _ = dist::write(&pic(f), &b); }
         }
         mark(&mut left);
     }

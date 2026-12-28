@@ -680,6 +680,23 @@ fn q_dir(a: &App, id: &str) -> std::path::PathBuf { a.plugins.list.iter().find(|
 
 /// 按宽度折行，最多 max 行，放不下时末尾加省略号
 pub fn wrap(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> Vec<String> { fold(s, w, max, |t| g.width(t, size, false)) }
+/// 同 wrap，但记住结果：给一长串卡片滚动时用，断行要逐字量宽度，每帧重来会卡
+pub fn wrap_kept(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> std::rc::Rc<Vec<String>> {
+    use std::hash::{Hash, Hasher};
+    thread_local! { static KEPT: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<String>>>> = Default::default(); }
+    let mut k = std::hash::DefaultHasher::new();
+    (s, size.to_bits(), w.to_bits(), max, g.font).hash(&mut k);
+    let k = k.finish();
+    KEPT.with(|m| {
+        if let Some(v) = m.borrow().get(&k) { return v.clone(); }
+        let v = std::rc::Rc::new(wrap(g, s, size, w, max));
+        let mut m = m.borrow_mut();
+        // 拉窗口大小时宽度一直在变
+        if m.len() >= 300 { m.clear(); }
+        m.insert(k, v.clone());
+        v
+    })
+}
 fn fold(s: &str, w: f32, max: usize, width: impl Fn(&str) -> f32) -> Vec<String> {
     // 英文单词、数字、网址这类连着写的字；中日韩文字可以在任意处断开
     let word = |c: char| !c.is_whitespace() && (c as u32) < 0x2E80;

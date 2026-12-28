@@ -14,6 +14,7 @@ mod canvas;
 mod catalog;
 mod center;
 mod config;
+mod dav;
 mod desk;
 mod dist;
 mod dock;
@@ -22,14 +23,17 @@ mod fade;
 mod feedback;
 mod end;
 mod fan;
+mod flyout;
 mod fx;
 mod gear;
 mod glance;
 mod gfx;
+mod hang;
 mod glide;
 mod helper;
 mod iconset;
 mod hot;
+mod install;
 mod island;
 mod jshost;
 mod jump;
@@ -41,6 +45,7 @@ mod media;
 mod migrate;
 mod monitor;
 mod ncm;
+mod net;
 mod news;
 mod panel;
 mod people;
@@ -50,17 +55,23 @@ mod pinyin;
 mod live;
 mod plog;
 mod plugin;
+mod seam;
+mod shape;
 mod seek;
 mod popup;
 mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
 mod shot;
+mod smart;
 mod sys;
 mod taskbar;
 mod tile;
 mod startpins;
 mod store;
+mod swap;
+mod switcher;
+mod wincard;
 mod update;
 mod user;
 mod uwp;
@@ -136,6 +147,8 @@ pub const NOTE_PRESS: usize = 28;
 /// 窗口不经过我们就最小化了，替身已顶上；动画开始往图标里收（见 fx.rs）
 pub const NOTE_SHRUNK: usize = 29;
 pub const NOTE_PEEK: usize = 30;
+/// 动画播到头，真窗口露出来了：可以盖缝了（见 seam.rs）
+pub const NOTE_SEAM: usize = 65;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
@@ -146,6 +159,9 @@ pub const NOTE_NICS: usize = 26;
 pub const NOTE_BADGE: usize = 27;
 pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
+/// 后台枚举好了窗口 / 查好了输入法
+pub const NOTE_WINS: usize = 62;
+pub const NOTE_IME: usize = 63;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
 /// 不抢焦点的面板开着时，点到了别处或按了 Esc
@@ -154,6 +170,10 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
+/// 中转站里哪些文件已经不在了，查好了
+pub const NOTE_SHELF: usize = 64;
+/// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
+pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -168,6 +188,9 @@ pub enum Ev {
     Wheel(isize, i32),
     Key(isize, u16),
     Char(isize, u16),
+    AltTabStep(isize, u64, bool),
+    AltTabUp(u64),
+    AltTabCancel(u64),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -191,6 +214,8 @@ pub enum Ev {
     /// 新窗口已被藏住，等着做打开动画
     Born(isize),
     Dirty,
+    /// 前台窗口动了。true：最大化、最小化、进出全屏，或换了前台
+    Shape(bool),
     Display,
     Theme,
     /// 系统的文本大小可能变了
@@ -238,11 +263,29 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDBLCLK => emit(Ev::Dbl(id, x, y)),
         WM_MOUSEWHEEL => emit(Ev::Wheel(id, (wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
+        WM_SYSKEYDOWN if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_ESCAPE | VK_RETURN | VK_DELETE | VK_TAB) {
+                emit(Ev::Key(id, wp.0 as u16));
+            } else {
+                return DefWindowProcW(h, m, wp, lp);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_MENU | VK_LMENU | VK_RMENU) && !winkey::alt_still_down() {
+                emit(Ev::AltTabUp(0));
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        WM_CLOSE if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            emit(Ev::AltTabCancel(0));
+            return LRESULT(0);
+        }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
         WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
+        WM_NCHITTEST if popup::see_through(id, x, y) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => {
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
@@ -270,19 +313,31 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (hook, created) = MSGS.with(|m| *m.borrow());
     match m {
-        WM_TIMER => emit(Ev::Timer(wp.0)),
+        WM_TIMER => { emit(Ev::Timer(wp.0)); winkey::ui_heartbeat(); }
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
+        WM_NOTE if wp.0 == NOTE_SEAM => seam::check(),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_ALTTAB => {
+            while let Some(ev) = winkey::pop_alttab_event() {
+                match ev {
+                    winkey::AltTabEv::Step { delta, sid, is_new, .. } => emit(Ev::AltTabStep(delta, sid, is_new)),
+                    winkey::AltTabEv::Up(sid) => emit(Ev::AltTabUp(sid)),
+                    winkey::AltTabEv::Cancel(sid) => emit(Ev::AltTabCancel(sid)),
+                }
+                winkey::finish_alttab_event();
+            }
+        }
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
-            if wp.0 as u32 == ABN_STATECHANGE { emit(Ev::TaskbarState) }
+            // Explorer 重排 AppBar 时可能只通知位置变化。延迟核对工作区，不在回调里重新登记。
+            if matches!(wp.0 as u32, ABN_STATECHANGE | ABN_POSCHANGED) { emit(Ev::TaskbarState) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
@@ -295,8 +350,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
-        WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(false); } }
+        WM_ENDSESSION => { if wp.0 != 0 { sys::mic_restore(); shutdown_clean(false); } }
         WM_CLOSE => {
+            sys::mic_restore();
             shutdown_clean(true);
             // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
             if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }
@@ -320,6 +376,7 @@ fn shutdown_clean(keep_shots: bool) {
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
     lens::set(false, HWND::default());
+    winkey::stop();
     fx::stop();
     tray::stop();
     notify::quit();
@@ -360,6 +417,12 @@ pub fn watch_windows(genie: bool, wobble: bool) {
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
+/// 向主线程投递一次异步白边遮缝补刷通知（不依赖神奇效果是否开启），返回是否投递成功
+pub fn notify_seam() -> bool {
+    let Some(&ctl) = APP_CTL.get() else { return false };
+    unsafe { PostMessageW(Some(HWND(ctl as _)), WM_NOTE, WPARAM(NOTE_SEAM), LPARAM(0)).is_ok() }
+}
+
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
 }
@@ -381,14 +444,8 @@ fn main() {
         Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
-        Some("--restore") => {
-            migrate::close_old();
-            if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
-            taskbar::restore(true);
-            fx::rescue();
-            notify::quit();
-            return;
-        }
+        Some("--restore") => { install::restore(); return; }
+        Some("--uninstall") => std::process::exit(install::uninstall()),
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
         Some("--open") => {
             let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
@@ -401,6 +458,7 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        install::sync_version();
         if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
@@ -435,6 +493,7 @@ unsafe fn run() -> windows::core::Result<()> {
     APP.with(|c| *c.borrow_mut() = Some(a));
     let _ = RegisterShellHookWindow(ctl);
     SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    shape::start();
     emit(Ev::Dirty);
     #[cfg(feature = "shot")]
     { shot::run(); shutdown_clean(false); return Ok(()); }
@@ -451,6 +510,8 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
+            // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理
+            while APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.beat_rests())) && GetQueueStatus(QS_ALLINPUT) == 0 { vsync(); }
         } else {
             if !GetMessageW(&mut m, None, 0, 0).as_bool() { return Ok(()); }
             let _ = TranslateMessage(&m);

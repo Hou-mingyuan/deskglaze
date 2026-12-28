@@ -6,7 +6,6 @@
 //! - 从哪里下载不影响信不信：大小和 SHA-256 都以清单为准
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -262,46 +261,19 @@ fn known(u: &str, own: &str) -> bool {
     const HOSTS: [&str; 9] = ["cnb.cool", "asset.cnb.cool", "github.com", "api.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "cdn.jsdelivr.net", "fastly.jsdelivr.net"];
     host(u).is_some_and(|h| HOSTS.contains(&h) || crate::store::mirrors(0, "").iter().filter_map(|m| host(m)).any(|m| m == h) || crate::store::custom(own).as_deref().and_then(host) == Some(h))
 }
-/// 响应头里最后一段的状态码和跳转地址（经代理时前面还有一段）
-fn head(s: &str) -> Option<(u16, Option<String>)> {
-    let mut o = None;
-    for l in s.lines() {
-        if l.starts_with("HTTP/") { o = Some((l.split_whitespace().nth(1)?.parse().ok()?, None)); } else if let (Some((k, v)), Some(o)) = (l.split_once(':'), &mut o) { if k.eq_ignore_ascii_case("location") { o.1 = Some(v.trim().to_string()); } }
-    }
-    o
-}
-/// 取一个地址。参数逐个传给系统自带的 curl，不经过命令行拼接；临时文件各用各的
+/// 取一个地址。进程内 WinHTTP，每一跳都核对主机白名单，只走 https；不拉外部进程
 pub fn pull(url: &str, max: usize, secs: u32, kind: &str, own: &str) -> Result<Vec<u8>, String> {
     #[cfg(feature = "shot")]
     if let Some(d) = fixtures() {
         let p = d.join(url.trim_start_matches("https://").split('?').next().unwrap_or_default());
         return std::fs::read(p).ok().filter(|b| b.len() <= max).ok_or_else(|| "测试数据里没有".into());
     }
-    let d = crate::config::dir().join("net-tmp");
-    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    let n = unique();
-    let (out, hdr) = (d.join(format!("{n}.bin")), d.join(format!("{n}.txt")));
-    let (mut u, t) = (url.to_string(), Instant::now());
-    let r = (|| {
-        for _ in 0..5 {
-            if !known(&u, own) { return Err(format!("不认得的主机 {}", host(&u).unwrap_or("?"))); }
-            let left = (secs as u64).checked_sub(t.elapsed().as_secs()).filter(|s| *s > 0).ok_or("超时")?;
-            for f in [&out, &hdr] { let _ = std::fs::remove_file(f); }
-            let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\curl.exe");
-            let ok = std::process::Command::new(sys).args(["-q", "-g", "-s", "--proto", "=https", "--connect-timeout", "3", "--speed-limit", "4096", "--speed-time", "12", "--max-time", &left.to_string(), "--max-filesize", &max.to_string(), "-H", &format!("Accept: {kind}"), "-D"])
-                .arg(&hdr).arg("-o").arg(&out).arg("--").arg(&u).creation_flags(0x0800_0000)
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
-            let (code, to) = std::fs::read_to_string(&hdr).ok().and_then(|s| head(&s)).ok_or_else(|| format!("连不上（{}）", ok.code().unwrap_or(-1)))?;
-            match (code, to) {
-                (200, _) if !ok.success() => return Err(format!("没有下载完（{}）", ok.code().unwrap_or(-1))),
-                (200, _) => return if std::fs::metadata(&out).is_ok_and(|m| m.len() <= max as u64) { std::fs::read(&out).map_err(|e| e.to_string()) } else { Err("太大".into()) },
-                (301 | 302 | 303 | 307 | 308, Some(x)) => u = if x.starts_with('/') && !x.starts_with("//") { format!("https://{}{x}", host(&u).unwrap_or_default()) } else { x },
-                _ => return Err(format!("返回 {code}")),
-            }
-        }
-        Err("跳转太多".to_string())
-    })();
-    for f in [&out, &hdr] { let _ = std::fs::remove_file(f); }
+    let t = Instant::now();
+    if !known(url, own) { return Err(format!("不认得的主机 {}", host(url).unwrap_or("?"))); }
+    let r = crate::net::send(
+        &crate::net::Req { method: "GET", url, headers: &[("Accept", kind)], body: None, max, connect_ms: 3000, secs, redirects: 4 },
+        &|u| known(u, own),
+    ).and_then(|r| if r.status == 200 { Ok(r.body) } else { Err(format!("返回 {}", r.status)) });
     // 只记主机：路径和参数里可能有临时凭据
     if let Err(e) = &r { crate::config::log(&format!("下载 {} 失败: {e}，{} ms", host(url).unwrap_or("?"), t.elapsed().as_millis())); }
     r
@@ -482,8 +454,6 @@ pub mod tests {
         for u in ["https://cnb.cool/a", "https://asset.cnb.cool/x?y", "https://github.com", "https://gh-proxy.com/https://raw.githubusercontent.com/x"] { assert!(known(u, ""), "{u}"); }
         for u in ["http://cnb.cool/a", "https://cnb.cool.evil.com/a", "https://a@cnb.cool/", "https://evil.com/cnb.cool", "//cnb.cool", "https://cnb.cool:1/"] { assert!(!known(u, ""), "{u}"); }
         assert!(known("https://x.example.org/https://github.com/a", "https://x.example.org") && !known("https://x.example.org/a", ""));
-        assert_eq!(head("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 302 Found\r\nLocation: https://asset.cnb.cool/a\r\n\r\n"), Some((302, Some("https://asset.cnb.cool/a".into()))));
-        assert_eq!((head("HTTP/2 200 \r\nx: y\r\n"), head("")), (Some((200, None)), None));
     }
     #[test]
     fn order_of_places() {
