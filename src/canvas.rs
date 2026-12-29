@@ -7,18 +7,21 @@ pub const MAX: usize = 500;
 const POINTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Ink { Rgb(u32), Fg, Fg2, Accent, Track }
+pub enum Ink { Rgb(u32), Rgba(u32), Fg, Fg2, Accent, Track }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { L, C, R }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Rect([f32; 5], Ink), Line([f32; 5], Ink), Circle([f32; 3], Ink), /** x y 半径 粗细 比例 */ Ring([f32; 5], Ink),
-    Text([f32; 5], Side, Ink, String), Poly(f32, Ink, Vec<(f32, f32)>), Icon([f32; 3], u32, Ink),
+    Text([f32; 5], Side, Ink, String, bool), Poly(f32, Ink, Vec<(f32, f32)>), Icon([f32; 3], u32, Ink),
     /** x y 宽 高 圆角 文件名 */ Img([f32; 5], String),
     /** x y 宽 高 列数 行数 第几格 文件名 [顺时针角度]：一张图里排好许多格，只画其中一格；宽写成负数是左右翻转 */ Sprite([f32; 7], String, f32),
 }
 
 fn ink(s: &str) -> Option<Ink> {
+    if let Some(h) = s.strip_prefix('#').filter(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Some(Ink::Rgba(u32::from_str_radix(h, 16).ok()?));
+    }
     Some(match s { "fg" => Ink::Fg, "fg2" => Ink::Fg2, "accent" => Ink::Accent, "track" => Ink::Track, _ => Ink::Rgb(crate::plugin::hex(s.strip_prefix('#').filter(|h| h.len() == 6)?)?) })
 }
 fn op(s: &str) -> Option<Op> {
@@ -32,13 +35,13 @@ fn op(s: &str) -> Option<Op> {
         "line" => Op::Line(nums!(5), ink(word()?)?),
         "circle" => Op::Circle(nums!(3), ink(word()?)?),
         "ring" => Op::Ring(nums!(5), ink(word()?)?),
-        "text" => {
+        style @ ("text" | "bold") => {
             let a = nums!(5);
             let side = match word()? { "l" => Side::L, "c" => Side::C, "r" => Side::R, _ => return None };
             let c = ink(word()?)?;
             let t: String = r.trim().chars().filter(|c| !c.is_control()).take(100).collect();
             if t.is_empty() { return None; }
-            Op::Text(a, side, c, t)
+            Op::Text(a, side, c, t, style == "bold")
         }
         "poly" => {
             let (w, c) = (num(word())?, ink(word()?)?);
@@ -67,7 +70,11 @@ pub fn parse(s: &str) -> Vec<Op> { s.split(';').filter_map(op).take(MAX).collect
 
 /// 整张动作图要多大的：取整到 2 的幂，忽大忽小时不会每帧重新读一份
 fn sheet([_, _, w, h, c, r, _]: &[f32; 7], k: f32) -> i32 { (((w.abs() * c.floor()).max(h * r.floor()) * k).ceil().clamp(64.0, 2048.0) as u32).next_power_of_two() as i32 }
-fn photo([_, _, w, h, _]: &[f32; 5], k: f32) -> i32 { (w.max(*h) * k).ceil().clamp(8.0, 512.0) as i32 }
+/// 图片要多大的：小的照实，大的往上取整成几档，慢慢放大时不会每个大小都读一份。只会取大，不会变糊
+fn photo([_, _, w, h, _]: &[f32; 5], k: f32) -> i32 {
+    let n = (w.max(*h) * k).ceil().clamp(8.0, 512.0) as u32;
+    n.next_multiple_of(match n { 0..=32 => 1, 33..=128 => 8, 129..=256 => 16, _ => 32 }) as i32
+}
 /// 画这些指令要用到的图片：(文件名, 大小)
 pub fn pics(v: &[Op], k: f32, scale: f32) -> impl Iterator<Item = (&str, i32)> {
     v.iter().filter_map(move |o| match o { Op::Img(a, f) if a[2] > 0.0 && a[3] > 0.0 => Some((f.as_str(), photo(a, k * scale))), Op::Sprite(a, f, _) => Some((f.as_str(), sheet(a, k * scale))), _ => None })
@@ -75,7 +82,7 @@ pub fn pics(v: &[Op], k: f32, scale: f32) -> impl Iterator<Item = (&str, i32)> {
 /// 画在 r 里，k 是逻辑坐标到界面坐标的倍数
 pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], mut pic: impl FnMut(&str, i32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
     if g.dry.get() { return; }
-    let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
+    let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Rgba(x) => rgba(x >> 8, (x & 255) as f32 / 255.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
     let (x, y) = (|v: f32| r.x + v * k, |v: f32| r.y + v * k);
     // 字号取整到半档，动画里不会攒下一堆字体
     let size = |n: f32| ((n * k).clamp(4.0, 120.0) * 2.0).round() / 2.0;
@@ -87,7 +94,7 @@ pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], mut pic: impl FnMut(&st
             Op::Line([a, b, a2, b2, w], i) => g.poly(&[(x(*a), y(*b)), (x(*a2), y(*b2))], c(*i), thick(*w)),
             Op::Circle([a, b, n], i) => if *n > 0.0 { g.circle(x(*a), y(*b), n * k, c(*i)) },
             Op::Ring([a, b, n, w, p], i) => if *n > 0.0 && *p > 0.0 { g.arc((x(*a), y(*b)), n * k, *p, c(*i), thick(*w)) },
-            Op::Text([a, b, w, h, n], s, i, t) => g.text(t, R::new(x(*a), y(*b), (w * k).max(1.0), (h * k).max(1.0)), size(*n), false, match s { Side::L => Al::L, Side::C => Al::C, Side::R => Al::R }, c(*i)),
+            Op::Text([a, b, w, h, n], s, i, t, bold) => g.text(t, R::new(x(*a), y(*b), (w * k).max(1.0), (h * k).max(1.0)), size(*n), *bold, match s { Side::L => Al::L, Side::C => Al::C, Side::R => Al::R }, c(*i)),
             Op::Poly(w, i, p) => g.poly(&p.iter().map(|p| (x(p.0), y(p.1))).collect::<Vec<_>>(), c(*i), thick(*w)),
             Op::Icon([a, b, n], q, i) => { let n = size(*n); g.glyph(*q, R::new(x(*a) - n * 0.2, y(*b) - n * 0.2, n * 1.4, n * 1.4), n, c(*i)) }
             Op::Sprite(q, f, deg) => if let Some(bm) = pic(f, sheet(q, k * scale)) {
@@ -112,7 +119,10 @@ mod tests {
     #[test]
     fn ops() {
         assert_eq!(parse("rect 0 0 10 10 4 #FF0000; circle 5 5 2 fg"), [Op::Rect([0.0, 0.0, 10.0, 10.0, 4.0], Ink::Rgb(0xFF0000)), Op::Circle([5.0, 5.0, 2.0], Ink::Fg)]);
-        assert_eq!(parse("text 0 1 50 20 12 c accent 你好 世界"), [Op::Text([0.0, 1.0, 50.0, 20.0, 12.0], Side::C, Ink::Accent, "你好 世界".into())]);
+        assert_eq!(ink("#00aaFF80"), Some(Ink::Rgba(0x00AAFF80)));
+        assert_eq!(ink("#00aaFFGG"), None);
+        assert!(matches!(parse("bold 0 0 40 30 14 c accent 19").as_slice(), [Op::Text(_, _, _, _, true)]));
+        assert_eq!(parse("text 0 1 50 20 12 c accent 你好 世界"), [Op::Text([0.0, 1.0, 50.0, 20.0, 12.0], Side::C, Ink::Accent, "你好 世界".into(), false)]);
         assert_eq!(parse("poly 2 track 0 0 5 5 9 1"), [Op::Poly(2.0, Ink::Track, vec![(0.0, 0.0), (5.0, 5.0), (9.0, 1.0)])]);
         assert_eq!(parse("icon 1 2 16 E916 fg2"), [Op::Icon([1.0, 2.0, 16.0], 0xE916, Ink::Fg2)]);
         assert_eq!(parse("img 1 2 20 20 4 logo.png; img 1 2 20 20 4 ../bad.png"), [Op::Img([1.0, 2.0, 20.0, 20.0, 4.0], "logo.png".into())]);
@@ -129,7 +139,12 @@ mod tests {
         );
         // 累计旋转很多圈后，先转 f32 再取余会丢掉当前角度。
         assert_eq!(parse("sprite 0 0 -20 10 4 2 7 a.png 36000000090"), parse("sprite 0 0 -20 10 4 2 7 a.png 90"));
-        assert_eq!(pics(&parse("sprite 0 0 20 10 4 2 7 a.png; rect 0 0 1 1 1 fg; img 0 0 30 20 0 b.png"), 1.0, 1.5).collect::<Vec<_>>(), [("a.png", 128), ("b.png", 45)]);
+        assert_eq!(pics(&parse("sprite 0 0 20 10 4 2 7 a.png; rect 0 0 1 1 1 fg; img 0 0 30 20 0 b.png"), 1.0, 1.5).collect::<Vec<_>>(), [("a.png", 128), ("b.png", 48)]);
+        // 逐像素放大也只有几十档，每档都不小于要画的
+        let all: Vec<i32> = (1..700).map(|n| photo(&[0.0, 0.0, n as f32, 1.0, 0.0], 1.0)).collect();
+        assert!(all.iter().zip(1..).all(|(p, n)| (n.clamp(8, 512)..=(n * 5 / 4).clamp(8, 512)).contains(p)) && all.is_sorted());
+        let set: std::collections::BTreeSet<i32> = all.into_iter().collect();
+        assert!(set.len() < 60 && set.iter().map(|n| n * n * 4).sum::<i32>() < 8 << 20);
         // 写错的那条跳过，不影响别的
         assert_eq!(parse("; blob 1; rect 1 2 3; circle NaN 1 1 fg; circle inf 1 1 fg; circle 1 1 1 red; circle 1 1 1 #12; poly 1 fg 1 1 2; poly 1 fg 1 1; text 0 0 1 1 9 l fg ; line 0 0 1 1 1 fg").len(), 1);
         assert_eq!(parse("circle 9e9 -9e9 1 fg"), [Op::Circle([4000.0, -4000.0, 1.0], Ink::Fg)]);

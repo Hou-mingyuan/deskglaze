@@ -66,7 +66,7 @@ mod tests {
     use super::*;
     #[test]
     fn kills_only_the_same_process() {
-        let run = || std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let run = || crate::sys::test_command("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let mut c = run();
         let t = born(&open(c.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap()).unwrap();
         // 启动时间对不上：编号被别人用了，不能动

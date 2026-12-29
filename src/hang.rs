@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn tells_where_it_stopped() {
         use std::io::BufRead;
-        let mut c = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "hang::tests::stuck_child", "--nocapture"])
+        let mut c = crate::sys::test_command(std::env::current_exe().unwrap()).args(["--exact", "hang::tests::stuck_child", "--nocapture"])
             .env("DESKGLAZE_TEST_STUCK", "1").stdout(std::process::Stdio::piped()).spawn().unwrap();
         let tid = std::io::BufReader::new(c.stdout.take().unwrap()).lines().map_while(|l| l.ok()).find_map(|l| l.split("tid=").nth(1).and_then(|t| t.trim().parse().ok())).unwrap();
         std::thread::sleep(Duration::from_millis(300));

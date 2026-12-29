@@ -3,6 +3,8 @@
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
 #[macro_use]
 mod lang;
+mod pace;
+use pace::vsync;
 mod layer;
 mod admin;
 mod app;
@@ -11,6 +13,7 @@ mod backup;
 mod bar;
 mod beat;
 mod canvas;
+mod caldav;
 mod catalog;
 mod center;
 mod config;
@@ -22,6 +25,7 @@ mod drop;
 mod fade;
 mod feedback;
 mod end;
+mod input;
 mod fan;
 mod flyout;
 mod fx;
@@ -39,7 +43,6 @@ mod jshost;
 mod jump;
 mod launcher;
 mod layout;
-mod lens;
 mod lunar;
 mod media;
 mod migrate;
@@ -48,6 +51,7 @@ mod ncm;
 mod net;
 mod news;
 mod panel;
+mod peek;
 mod people;
 mod notify;
 mod osd;
@@ -81,6 +85,8 @@ mod weather;
 mod wifi;
 mod winkey;
 mod quiet;
+mod slots;
+mod compat;
 mod tasks;
 mod tray;
 
@@ -88,26 +94,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
-
-/// 等到屏幕下一次刷新。Windows 11 有专门的节拍可等，比等一次合成提交准；没有时照旧
-pub fn vsync() {
-    type Wait = unsafe extern "system" fn(u32, *const core::ffi::c_void, u32) -> u32;
-    static CLOCK: std::sync::OnceLock<Option<Wait>> = std::sync::OnceLock::new();
-    let clock = CLOCK.get_or_init(|| unsafe {
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        if std::env::var("DESKGLAZE_PACE").as_deref() == Ok("flush") { return None; }
-        let f = GetProcAddress(LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?, windows::core::s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(f))
-    });
-    unsafe {
-        match clock {
-            // 返回 0 是到点了；别的（超时、出错）就按旧办法等，免得空转
-            Some(f) if f(0, std::ptr::null(), 100) == 0 => {}
-            _ => if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
-        }
-    }
-}
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -138,7 +124,6 @@ pub const NOTE_WALL: usize = 13;
 pub const NOTE_ADMIN: usize = 14;
 pub const NOTE_NET: usize = 15;
 pub const NOTE_APPS: usize = 16;
-pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
@@ -151,7 +136,6 @@ pub const NOTE_PEEK: usize = 30;
 pub const NOTE_SEAM: usize = 65;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
-pub const NOTE_GLASS: usize = 23;
 pub const NOTE_WIFI: usize = 24;
 pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
@@ -162,6 +146,8 @@ pub const NOTE_UPDATE: usize = 40;
 /// 后台枚举好了窗口 / 查好了输入法
 pub const NOTE_WINS: usize = 62;
 pub const NOTE_IME: usize = 63;
+pub const NOTE_CALENDAR: usize = 43;
+pub const NOTE_PRIVACY: usize = 66;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
 /// 不抢焦点的面板开着时，点到了别处或按了 Esc
@@ -172,14 +158,18 @@ pub const NOTE_HOT: usize = 41;
 pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
+pub const NOTE_DESKTOP_CLICK: usize = 67;
+pub const NOTE_CHAT_PREVIEW: usize = 68;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
+pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
 
 #[derive(Debug)]
 pub enum Ev {
+    ImeFallback(isize),
     Move(isize, i32, i32),
     Leave(isize),
     Down(isize, u8, i32, i32),
@@ -195,8 +185,9 @@ pub enum Ev {
     Focus(isize),
     Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
+    ShellDrop(isize, Vec<&'static str>, i32, i32),
     /// 从别处拖着东西经过 / 离开（或已放下），见 drop.rs
-    Over(isize, i32, i32),
+    Over(isize, i32, i32, bool),
     Out(isize),
     /// 开始菜单、搜索这类系统面板出现了
     Start,
@@ -253,6 +244,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // 开发版测试钩子：锁屏时用消息模拟鼠标，系统会立刻判定「已离开」，需要忽略
         WM_MOUSELEAVE if cfg!(debug_assertions) && std::env::var_os("DESKGLAZE_HOLD").is_some() => {}
+        WM_IME_FALLBACK => emit(Ev::ImeFallback(id)),
         WM_MOUSELEAVE => emit(Ev::Leave(id)),
         WM_LBUTTONDOWN => emit(Ev::Down(id, 0, x, y)),
         WM_RBUTTONDOWN => emit(Ev::Down(id, 1, x, y)),
@@ -367,6 +359,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 fn shutdown_clean(keep_shots: bool) {
+    fx::desktop_clicks(false);
+    desk::restore_visibility(None);
     if !cfg!(feature = "shot") {
         if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
     }
@@ -375,7 +369,6 @@ fn shutdown_clean(keep_shots: bool) {
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
-    lens::set(false, HWND::default());
     winkey::stop();
     fx::stop();
     tray::stop();
@@ -403,7 +396,11 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
     }
 }
 /// 窗口动画需要的系统事件；关掉对应开关就不监听
-pub fn watch_windows(genie: bool, wobble: bool) {
+pub fn watch_windows(cfg: &config::Opts, active: bool) {
+    notify::preview::watch(cfg, active);
+    let (genie, wobble) = (active && cfg.genie_enabled(), active && cfg.wobble);
+    fx::configure(cfg);
+    if taskbar::safe_graphics() { return; }
     thread_local! { static HOOKS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0; 2]) }; }
     let mut v = HOOKS.get();
     for (h, (on, ev)) in v.iter_mut().zip([(genie, EVENT_SYSTEM_CAPTURESTART), (wobble, EVENT_SYSTEM_MOVESIZESTART)]) {
@@ -414,6 +411,7 @@ pub fn watch_windows(genie: bool, wobble: bool) {
     }
     HOOKS.set(v);
     if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
+    if !genie && !wobble { fx::rest(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
@@ -433,15 +431,21 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
-        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
-        Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
+        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).map(String::as_str)); } return; }
+        Some("--apps" | "--app-icons") => {
+            unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+            helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
+            return;
+        }
+        // 抓窗口预览，见 peek.rs
+        Some("--shots") => { peek::child(); return; }
         Some("--start-pins") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } startpins::child(); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         // 换回更新前的插件，见 docs/distribution.md
         Some("--restore-plugin") => { lang::set(config::Config::pick_lang()); catalog::restore(args.get(1).map(String::as_str)); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--admin-update") => { admin::update(); return; }
-        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
+        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) if k == "task-manager" => helper::pick_file(true), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file(false) } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => { install::restore(); return; }
@@ -457,9 +461,18 @@ fn main() {
     unsafe {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
-        if !migrate::run() { return; }
-        install::sync_version();
-        if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
+        // An isolated development preview must not migrate login entries or an installed copy.
+        let preview = cfg!(debug_assertions) && args.first().is_some_and(|a| a == "--island-preview");
+        if !preview {
+            if !migrate::run() { return; }
+            install::sync_version();
+        }
+        if args.first().is_some_and(|a| a == autostart::ARG) {
+            autostart::wait_shell();
+            // 登录时在创建图形设备前就开始守护，覆盖初始化期间的驱动异常。
+            taskbar::spawn_watchdog();
+        }
+        if taskbar::safe_graphics() { config::log("登录启动遇到访问冲突，本次使用软件绘制，暂停窗口动画"); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));
@@ -473,15 +486,30 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
     unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None) }
 }
 
+/// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。
+unsafe fn pump_frame(m: &mut MSG) -> bool {
+    let start = std::time::Instant::now();
+    let budget = glide::first_dt() * 0.4;
+    while PeekMessageW(m, None, 0, 0, PM_REMOVE).as_bool() {
+        if m.message == WM_QUIT { return false; }
+        let _ = TranslateMessage(m);
+        DispatchMessageW(m);
+        if start.elapsed().as_secs_f32() >= budget { break; }
+    }
+    true
+}
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
+    desk::restore_visibility(None);
     fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
-    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
     unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;
@@ -503,11 +531,7 @@ unsafe fn run() -> windows::core::Result<()> {
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                if m.message == WM_QUIT { return Ok(()); }
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+            if !pump_frame(&mut m) { return Ok(()); }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

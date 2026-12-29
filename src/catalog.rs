@@ -15,7 +15,7 @@ use std::time::Duration;
 const BIG: usize = 24 << 20;
 /// 一个插件解压后总共最多多少；单个文件不另外限制
 const TOTAL: usize = 20 << 20;
-const PERMS: [&str; 7] = ["net", "run", "window", "media", "layer", "layout", "ipc"];
+const PERMS: &[&str] = plugin::PERMISSIONS;
 const CAPS: [&str; 9] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot", "icons"];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -128,6 +128,9 @@ impl StoreDoc {
     fn offers(&self, e: &Entry, p: &Pick) -> bool { self.bad(&e.id, &p.pack.sha).is_none() && self.plugins.iter().any(|x| x.id == e.id && x.releases.iter().any(|r| r.package.sha256 == p.pack.sha)) }
 }
 
+#[path = "olds.rs"]
+pub mod olds;
+
 // ---------- 收据 ----------
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -155,7 +158,15 @@ pub fn compare(root: &Path, e: &mut Entry) -> Have {
     let slip = receipt(root, &e.id);
     // 有收据却对不上：装好以后主人改过。没有收据的多半是有收据以前装的旧版，说不准
     let known = slip.is_some();
-    let Some(r) = slip.filter(|r| r.intact(root)) else { e.touched = known; return Have::Edited };
+    let Some(r) = slip.filter(|r| r.intact(root)) else {
+        // No trustworthy permission history. Show all requested permissions
+        // alongside the overwrite warning, including for pre-receipt installs.
+        if let Some(p) = &mut e.pick {
+            p.more = e.perms.iter().chain(p.caps.iter().filter(|x| *x != "js")).cloned().collect();
+        }
+        e.touched = known;
+        return Have::Edited;
+    };
     if let Some(p) = &mut e.pick { p.more = e.perms.iter().filter(|x| !r.permissions.contains(x)).chain(p.caps.iter().filter(|x| *x != "js" && !r.capabilities.contains(x))).cloned().collect(); }
     let v = crate::update::ver;
     // 目录退回到旧版本时不跟着降级；被撤销的由调用者放行
@@ -237,6 +248,8 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
     put().map_err(clean)?;
     let had = dst.exists();
     r.backup = had.then(|| name.clone());
+    // 收据马上要换成新的，先把换下来那个的留一份
+    let was = receipt(root, &r.id);
     let job = jobs(root).join(format!("{}.json", r.id));
     dist::write(&job, &serde_json::to_vec(&Job { stage: name, receipt: r.clone() }).map_err(|e| e.to_string())?).map_err(clean)?;
     let done = (|| {
@@ -250,6 +263,7 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
         let _ = std::fs::remove_file(&job);
         return Err(clean(x));
     }
+    if let Some(n) = &r.backup { olds::note(root, n, was); }
     // 收据没写成的也留着记录，下次启动时补上
     save(root, &r).map_err(io)?;
     let _ = std::fs::remove_file(&job);
@@ -281,6 +295,7 @@ fn back(root: &Path, id: &str) -> Result<(), String> {
     let aside = old.join(format!("{id}-back-{}", dist::now()));
     if dst.exists() { mv(&dst, &aside).map_err(io)?; }
     if let Some(f) = from { if let Err(x) = mv(&f, &dst) { let _ = mv(&aside, &dst); return Err(io(x)); } }
+    olds::note(root, &aside.file_name().unwrap_or_default().to_string_lossy(), Some(r.clone()));
     std::fs::remove_file(slip(root, id)).map_err(io)
 }
 /// --restore-plugin 插件：不联网，先列出会改动哪些文件，主人确认了才做
@@ -401,6 +416,40 @@ mod tests {
         let p = doc(|_| {}).list("zh").remove(0).pick.unwrap();
         assert_eq!((p.links("js-clock", &p.pack.name, 1, "").len(), p.links("js-clock", "icon.png", 1, "").len()), (1, 3));
     }
+    #[test]
+    fn island_upgrade_requires_permission_and_keeps_old_files() {
+        for with_receipt in [true,false] {
+            let root = room(if with_receipt {"isle-old"} else {"isle-unknown"});
+            let old = vec![file("plugin.ini","name=Island\nplace=island\nflash_idle={@idle}\nset=idle | Idle | switch 1")];
+            let new = vec![file("plugin.ini","name=Island\napi=10\nprovides=island-host\npermissions=island,media\njs=main.js"),file("main.js","// provider")];
+            let mut e = entry("1.1.0", &new);
+            e.id = "island".into();
+            e.api = 10;
+            e.perms = vec!["island".into(), "media".into()];
+            let mut prev = entry("1.0.0",&old);
+            prev.id = e.id.clone();
+            prev.perms.clear();
+            if with_receipt { put(&root,&prev,&old).unwrap(); } else {
+                std::fs::create_dir_all(home(&root,&e.id)).unwrap();
+                std::fs::write(home(&root,&e.id).join("plugin.ini"), &old[0].1).unwrap();
+            }
+            let settings = "plugin=island\nset=island|idle|1\nset=island|:order|calendar,clock\nset=island|shape|1\n";
+            std::fs::write(root.join("config.ini"), settings).unwrap();
+            assert_eq!(have(&root,&mut e), if with_receipt {Have::Differs} else {Have::Edited});
+            assert!(e.newer("") && doubt(&e));
+            assert!(e.pick.as_ref().unwrap().more.contains(&"media".to_string()));
+            assert!(!home(&root,&e.id).join("main.js").exists());
+            put(&root,&e,&new).unwrap();
+            assert_eq!(have(&root,&mut e),Have::Same);
+            assert_eq!(std::fs::read_to_string(root.join("config.ini")).unwrap(),settings);
+            assert_eq!(olds(&root),1);
+            let cfg=crate::config::Config::parse(settings);
+            assert_eq!(cfg.val("island","idle"),Some("1"));
+            assert_eq!(cfg.val(plugin::ISLE_PREFS,plugin::ISLE_ORDER),Some("calendar,clock"));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     #[test]
     fn install_update_restore() {
         let root = room("flow");
